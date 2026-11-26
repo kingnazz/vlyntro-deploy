@@ -1,11 +1,14 @@
-import os, json, sqlite3, hmac, hashlib, base64, secrets, re, html, datetime, urllib.request, urllib.parse
+import os, json, sqlite3, hmac, hashlib, base64, re, datetime, threading, urllib.request, urllib.parse
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from dashboard import esc, metric, render_host
+from inventory import Monitor
 
 KINDS = {'applications':'applicationId','compose':'composeId','postgres':'postgresId','mysql':'mysqlId','mariadb':'mariadbId','mongo':'mongoId','redis':'redisId','libsql':'libsqlId'}
 STATES = ('Demo','Awaiting purchase','Purchased','Production','Suspended','Archived')
 
-def esc(v): return html.escape(str(v or ''), quote=True)
 def flatten(projects):
     if not isinstance(projects,list): raise ValueError('Unexpected project response')
     out=[]
@@ -47,18 +50,29 @@ def db():
 def update(id,state,expires):
     if state not in STATES or not re.fullmatch(r'[a-z]+:[A-Za-z0-9_-]{1,128}',id): raise ValueError('Invalid record')
     if expires: datetime.date.fromisoformat(expires)
-    with db() as c:
+    with closing(db()) as c, c:
         c.execute('INSERT INTO lifecycle VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, expires=excluded.expires',(id,state,expires))
         c.execute('INSERT INTO audit VALUES (?,?,?,?)',(datetime.datetime.now(datetime.timezone.utc).isoformat(),id,state,expires))
 
 def load():
     demo=os.getenv('DEMO_MODE')=='1'
     if demo: items,servers=sample()
-    else: items,servers=flatten(fetch('project.all')),safe_servers(fetch('server.all'))
+    elif provider_configured(): items,servers=flatten(fetch('project.all')),safe_servers(fetch('server.all'))
+    else: items,servers=[],[]
     return items,servers,demo
 
-def render(items,servers,demo,csrf,error=''):
-    with db() as c: meta={r[0]:r[1:] for r in c.execute('SELECT * FROM lifecycle')}; audit=c.execute('SELECT at,id,state,expires FROM audit ORDER BY rowid DESC LIMIT 10').fetchall()
+def provider_configured():
+    return all(os.getenv(key) for key in ('DOKPLOY_URL', 'DOKPLOY_API_KEY'))
+
+
+def render(items, servers, demo, csrf, error='', host=''):
+    provider = demo or provider_configured()
+    if provider:
+        with closing(db()) as conn:
+            meta = {row[0]: row[1:] for row in conn.execute('SELECT * FROM lifecycle')}
+            audit = conn.execute('SELECT at,id,state,expires FROM audit ORDER BY rowid DESC LIMIT 10').fetchall()
+    else:
+        meta, audit = {}, []
     names={s['id']:s['name'] for s in servers}
     rows=[]
     for i in items:
@@ -68,13 +82,43 @@ def render(items,servers,demo,csrf,error=''):
         if expires and state in ('Demo','Awaiting purchase'):
             days=(datetime.date.fromisoformat(expires)-datetime.date.today()).days
             if days<=7: due=f'<small class="warning">'+('Expired' if days<0 else f'Due in {days} days')+'</small>'
-        rows.append(f'''<tr><td><strong>{esc(i['name'])}</strong><small>{esc(i['project'])} / {esc(i['environment'])}</small></td><td>{esc(i['kind'])}</td><td>{esc(names.get(i['server'],'Not reported'))}</td><td><span class="pill">{esc(i['runtime'])}</span></td><td><form method="post" action="/lifecycle"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="id" value="{esc(i['id'])}"><select name="state" required>{opts}</select><input name="expires" type="date" value="{esc(expires)}" aria-label="Demo expiration"><button>Save</button></form>{due}</td></tr>''')
-    cards=''.join(f'<div class="metric"><small>{label}</small><b>{value}</b></div>' for label,value in [('Projects',len({i['project'] for i in items})),('Services',len(items)),('Servers',len(servers)),('Demo services',sum(meta.get(i['id'],('',))[0] in ('Demo','Awaiting purchase') for i in items))])
-    serverrows=''.join(f'<div class="server"><strong>{esc(s["name"])}</strong><small>{esc(s["type"])}</small></div>' for s in servers) or '<p>No servers returned.</p>'
-    history=''.join(f'<li>{esc(at[:19])} UTC · {esc(id)} → {esc(state)} {esc(exp)}</li>' for at,id,state,exp in audit) or '<li>No changes yet.</li>'
-    return f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vlyntro Deploy</title><link rel="stylesheet" href="/style.css"><body><aside><div class="brand"><span>V</span> Vlyntro <small>DEPLOY</small></div><a href="/">Overview</a><a href="#services">Services</a><a href="#servers">Servers</a><a href="#audit">Activity</a><p>CONTROL PLANE / V0.1</p></aside><main><header><div><small>INFRASTRUCTURE / OVERVIEW</small><h1>Deployment control</h1><p>Manage your project inventory and customer lifecycle.</p></div><a class="refresh" href="/">Refresh inventory</a></header><div class="notice">{'EXAMPLE DATA ONLY' if demo else 'READ-ONLY INFRASTRUCTURE ACCESS'} · Lifecycle changes are labels only. No services are stopped, moved or deleted.</div>{'<div class="notice warning">'+esc(error)+'</div>' if error else ''}<section class="metrics">{cards}</section><section id="services"><h2>Project services</h2><p>Classify deployments and track demo expiry.</p><div class="scroll"><table><thead><tr><th>Service / project</th><th>Type</th><th>Server</th><th>Provider status</th><th>Lifecycle / expiry</th></tr></thead><tbody>{''.join(rows) or '<tr><td colspan="5">No inventory available.</td></tr>'}</tbody></table></div></section><section id="servers"><h2>Servers</h2>{serverrows}</section><section id="audit"><h2>Recent lifecycle activity</h2><ul>{history}</ul></section></main></body></html>'''
+        rows.append(f'''<tr><td><strong>{esc(i['name'])}</strong><small>{esc(i['project'])} / {esc(i['environment'])}</small></td><td>{esc(i['kind'])}</td><td>{esc(names.get(i['server'],'Not reported'))}</td><td><span class="pill">{esc(i['runtime'])}</span></td><td><form method="post" action="/lifecycle"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="id" value="{esc(i['id'])}"><select name="state" aria-label="Lifecycle state" required>{opts}</select><input name="expires" type="date" value="{esc(expires)}" aria-label="Demo expiration"><button>Save</button></form>{due}</td></tr>''')
+    cards = ''.join(metric(label, value) for label, value in [
+        ('Projects', len({i['project'] for i in items})), ('Services', len(items)),
+        ('Servers', len(servers)),
+        ('Demo services', sum(meta.get(i['id'], ('',))[0] in ('Demo', 'Awaiting purchase') for i in items)),
+    ])
+    serverrows = ''.join(
+        f'<div class="server"><strong>{esc(server["name"])}</strong><small>{esc(server["type"])}</small></div>'
+        for server in servers
+    ) or '<p>No servers returned.</p>'
+    activity = ''.join(f'<li>{esc(at[:19])} UTC · {esc(id)} → {esc(state)} {esc(exp)}</li>'
+                       for at, id, state, exp in audit) or '<li>No changes yet.</li>'
+    provider_sections = f'''<section class="metrics" aria-label="Provider inventory">{cards}</section>
+      <section id="services"><h2>Project services</h2><p>Classify deployments and track demo expiry.</p>
+      <div class="scroll" tabindex="0" role="region" aria-label="Project services"><table><thead><tr>
+      <th scope="col">Service / project</th><th scope="col">Type</th><th scope="col">Server</th>
+      <th scope="col">Provider status</th><th scope="col">Lifecycle / expiry</th></tr></thead>
+      <tbody>{''.join(rows) or '<tr><td colspan="5">No inventory available.</td></tr>'}</tbody></table></div></section>
+      <section id="servers"><h2>Provider servers</h2>{serverrows}</section>
+      <section id="audit"><h2>Recent lifecycle activity</h2><ul>{activity}</ul></section>''' if provider else ''
+    host_nav = ('<a href="#health">Health</a><a href="#containers">Containers</a>'
+                '<a href="#history">History</a><a href="#inventory">Inventory</a>') if 'id="health"' in host else ''
+    provider_nav = '<a href="#services">Services</a><a href="#servers">Servers</a><a href="#audit">Lifecycle</a>' if provider else ''
+    notice = '<div class="notice">EXAMPLE DATA ONLY</div>' if demo else ''
+    alert = f'<div class="notice warning" role="status">{esc(error)}</div>' if error else ''
+    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>Vlyntro Deploy</title><link rel="stylesheet" href="/style.css"></head>
+      <body><a href="#overview" class="skip">Skip to content</a><aside><div class="brand"><span aria-hidden="true">V</span>
+      <div>Vlyntro <strong>Deploy</strong></div></div><nav aria-label="Dashboard">
+      <a href="#overview" class="overview-link">Overview</a>{host_nav}{provider_nav}</nav></aside>
+      <main id="overview"><header><div><h1>Infrastructure overview</h1><p>Read-only deployment monitoring</p></div>
+      <a class="refresh" href="/">Refresh</a></header>{notice}{alert}{host}{provider_sections}</main></body></html>'''
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+    monitor = None
+
     def authorized(self):
         expected='Basic '+base64.b64encode(('admin:'+os.environ['ADMIN_PASSWORD']).encode()).decode()
         return hmac.compare_digest(self.headers.get('Authorization','').encode(),expected.encode())
@@ -93,10 +137,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path!='/': return self.respond(404,'Not found','text/plain')
         try: items,servers,demo=load();error=''
         except Exception: items,servers,demo=[],[],False;error='Inventory unavailable. Check Dokploy connectivity and API configuration.'
-        self.respond(200 if not error else 503,render(items,servers,demo,self.csrf(),error))
+        host = ''
+        if self.monitor:
+            snapshot, releases, status = self.monitor.view()
+            host = render_host(snapshot, releases, status)
+        self.respond(503 if error or (self.monitor and not snapshot) else 200,
+                     render(items, servers, demo, self.csrf(), error, host))
     def do_POST(self):
         if not self.guard():return
-        if self.path!='/lifecycle':return self.respond(404,'Not found','text/plain')
+        if self.path!='/lifecycle' or not (provider_configured() or os.getenv('DEMO_MODE') == '1'):return self.respond(404,'Not found','text/plain')
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=4096 or self.headers.get_content_type()!='application/x-www-form-urlencoded':raise ValueError()
@@ -115,8 +164,25 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     for key in ('ADMIN_PASSWORD','CSRF_SECRET'):
         if len(os.getenv(key,''))<32: raise SystemExit(key+' must be at least 32 characters')
-    if os.getenv('DEMO_MODE')!='1' and not all(os.getenv(k) for k in ('DOKPLOY_URL','DOKPLOY_API_KEY')): raise SystemExit('Configure Dokploy or explicitly enable DEMO_MODE=1')
-    Path(os.getenv('DB_PATH','data/deploy.db')).parent.mkdir(parents=True,exist_ok=True)
-    with db(): pass
-    ThreadingHTTPServer((os.getenv('BIND_HOST','127.0.0.1'),int(os.getenv('PORT','8080'))),Handler).serve_forever()
+    demo = os.getenv('DEMO_MODE') == '1'
+    snapshot_path = os.getenv('INVENTORY_FILE')
+    if demo and snapshot_path:
+        raise SystemExit('Use a separate process and database for demo mode')
+    if not (demo or snapshot_path or provider_configured()):
+        raise SystemExit('Configure INVENTORY_FILE, Dokploy, or DEMO_MODE=1')
+    db_path = os.getenv('DB_PATH', 'data/deploy.db')
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    with closing(db()):
+        pass
+    stop = threading.Event()
+    if snapshot_path:
+        monitor = Monitor(snapshot_path, db_path)
+        monitor.refresh()
+        Handler.monitor = monitor
+        threading.Thread(target=monitor.run, args=(stop,), daemon=True).start()
+    try:
+        with ThreadingHTTPServer((os.getenv('BIND_HOST','127.0.0.1'), int(os.getenv('PORT','8080'))), Handler) as server:
+            server.serve_forever()
+    finally:
+        stop.set()
 if __name__=='__main__': main()

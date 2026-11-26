@@ -103,3 +103,6 @@ rehearsals, see the [Phase 2 operator runbook](docs/phase-2.md).
 
 Install the pinned requirements before running Python tests
 (`python3 -m venv .venv` followed by `.venv/bin/pip install -r requirements.txt`).
+
+The [read-only browser dashboard](https://deploy.vlyntro.com/) now uses
+Cloudflare Access with MFA. The SSH preview remains available for operators.

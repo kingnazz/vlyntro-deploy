@@ -2,11 +2,19 @@
 
 ## Cloudflare Access activation
 
-The existing Cloudflare account manages `vlyntro.com`. Its Zero Trust onboarding
-stops on **Activate Zero Trust Free** and requires a payment method plus
-authorization for usage beyond the free limits. The account owner must complete
-that activation if they accept the billing terms. The existing SSH-only preview
-remains available while Zero Trust is inactive.
+The vlyntro-dev deployment is live at `https://deploy.vlyntro.com` in
+read-only mode. The owner is the sole approved Access identity. The Access
+application requires an authenticator app or security key and uses a one-hour
+session. The dedicated tunnel validates the application JWT before forwarding,
+and the origin checks the same assertion independently. Neither container
+publishes a port. The original SSH-only preview stays available.
+
+The rollout verified the public Access redirect, the MFA enrollment gate,
+anonymous origin denial, a healthy connector, and the original workload IDs.
+The authorized owner completes first-time MFA enrollment in their browser.
+
+For a new Cloudflare account, complete Zero Trust activation first. Cloudflare
+may require a billing method and authorization for usage beyond free limits.
 
 After activation, use this order:
 

@@ -68,6 +68,24 @@ def container_inventory():
     return sorted(containers, key=lambda row: row['name'])
 
 
+def compose_projects():
+    output = command('docker', 'compose', 'ls', '--all', '--format', 'json')
+    return [{'name': row['Name'], 'status': row['Status']} for row in json.loads(output)
+            if re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', row['Name'])]
+
+
+def container_stats():
+    output = command('docker', 'stats', '--no-stream', '--format', '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}')
+    usage = {}
+    units = {'B': 1, 'KiB': 1024, 'MiB': 1024**2, 'GiB': 1024**3, 'TiB': 1024**4}
+    for line in output.splitlines():
+        name, cpu, mem = line.split('\t')
+        measured = re.fullmatch(r'(\d+(?:\.\d+)?)([A-Za-z]+)', mem.split(' / ', 1)[0])
+        if measured and measured[2] in units and re.fullmatch(r'\d+(?:\.\d+)?%', cpu):
+            usage[name] = {'cpu_percent': float(cpu[:-1]), 'memory_bytes': int(float(measured[1]) * units[measured[2]])}
+    return usage
+
+
 def repository_inventory(roots):
     repos = []
     for root in roots:
@@ -281,7 +299,7 @@ def collect(config, runtime=True):
     if runtime:
         if 'caddy' in config:
             sources['domains'] = lambda: caddy_routes(config['caddy']['container'], config['caddy']['config'])
-        sources.update(containers=container_inventory, volumes=lambda: [
+        sources.update(containers=container_inventory, projects=compose_projects, volumes=lambda: [
             {'name': name, 'driver': driver, 'scope': scope}
             for line in command('docker', 'volume', 'ls', '--format', '{{.Name}}\t{{.Driver}}\t{{.Scope}}').splitlines()
             for name, driver, scope in (line.split('\t'),)
@@ -291,7 +309,14 @@ def collect(config, runtime=True):
             snapshot[key] = get()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             snapshot['errors'].append(key)
+    usage = {}
+    if any(row['state'] == 'running' for row in snapshot.get('containers', [])):
+        try:
+            usage = container_stats()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            snapshot['errors'].append('container resource usage')
     for row in snapshot.get('containers', []):
+        row.update(usage.get(row['name'], {}))
         row['databases'] = config.get('database_catalogs', {}).get(row['name'], []) if row['database'] else []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         snapshot['probes'] = list(pool.map(probe, config.get('probes', [])))

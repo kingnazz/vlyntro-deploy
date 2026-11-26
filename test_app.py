@@ -37,7 +37,7 @@ class Tests(unittest.TestCase):
  def test_flatten(self):
   p=[{'name':'p','environments':[{'name':'dev','applications':[{'applicationId':'a','name':'test','env':'SECRET'}]}]}];self.assertEqual(app.flatten(p)[0]['id'],'applications:a');self.assertNotIn('SECRET',str(app.flatten(p)))
  def test_save(self):
-  token=app.Handler.csrf(None);d=urllib.parse.urlencode({'id':'applications:sample','state':'Demo','expires':'2027-01-01','csrf':token}).encode();self.assertIn(b'2027-01-01',self.req('/lifecycle',data=d).read());
+  token=object.__new__(app.Handler).csrf();d=urllib.parse.urlencode({'id':'applications:sample','state':'Demo','expires':'2027-01-01','csrf':token}).encode();self.assertIn(b'2027-01-01',self.req('/lifecycle',data=d).read());
   with closing(app.db()) as connection:self.assertEqual(connection.execute('select count(*) from audit').fetchone()[0],1)
  def test_csrf(self):
   with self.assertRaises(urllib.error.HTTPError) as e:self.req('/lifecycle',data=b'csrf=wrong')

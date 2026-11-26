@@ -9,7 +9,7 @@ def esc(value):
 def badge(value):
     color = {
         'live': 'green', 'healthy': 'green', 'running': 'green',
-        'partial': 'amber', 'stale': 'amber', 'starting': 'amber', 'restarting': 'amber',
+        'connected': 'green', 'succeeded': 'green', 'queued': 'amber', 'pending enrollment': 'amber', 'needs review': 'amber', 'failed': 'red', 'partial': 'amber', 'stale': 'amber', 'starting': 'amber', 'restarting': 'amber',
         'unhealthy': 'red', 'unreachable': 'red', 'unexpected response': 'red', 'unavailable': 'red',
     }.get(value, '')
     return f'<span class="pill {color}">{esc(value)}</span>'

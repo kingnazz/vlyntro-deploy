@@ -95,3 +95,11 @@ online repository-scoped runner with the
 The existing Mac registrations are scoped to other repositories, and the
 Studio's operating limit is two active runner jobs. Activate the workflow
 only once a slot and an isolated repository registration are available.
+
+## Phase 2
+
+For Cloudflare browser access, the restricted project executor, and backup
+rehearsals, see the [Phase 2 operator runbook](docs/phase-2.md).
+
+Install the pinned requirements before running Python tests
+(`python3 -m venv .venv` followed by `.venv/bin/pip install -r requirements.txt`).

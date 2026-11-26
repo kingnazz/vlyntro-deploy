@@ -1,0 +1,19 @@
+{
+  "config": {
+    "ingress": [
+      {
+        "hostname": "deploy.vlyntro.com",
+        "service": "http://dashboard:8080",
+        "originRequest": {
+          "httpHostHeader": "deploy.vlyntro.com",
+          "access": {
+            "required": true,
+            "teamName": "REPLACE_WITH_ZERO_TRUST_TEAM",
+            "audTag": ["REPLACE_WITH_APPLICATION_AUD"]
+          }
+        }
+      },
+      {"service": "http_status:404"}
+    ]
+  }
+}

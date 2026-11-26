@@ -1,0 +1,55 @@
+name: vlyntro-deploy-access
+services:
+  dashboard:
+    build: .
+    environment:
+      AUTH_MODE: cloudflare
+      CSRF_SECRET: "${ACCESS_CSRF_SECRET:?Set the origin form secret}"
+      ACCESS_TEAM: "${ACCESS_TEAM:?Set the Zero Trust team name}"
+      ACCESS_AUDIENCE: "${ACCESS_AUDIENCE:?Set the application AUD}"
+      ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
+      ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
+      PUBLIC_ORIGIN: https://deploy.vlyntro.com
+      INVENTORY_FILE: /inventory/snapshot.json
+      CONTROL_SOCKET: "${ACCESS_CONTROL_SOCKET:-}"
+    group_add:
+      - "${INVENTORY_GID:?Set the collector and executor group ID}"
+    volumes:
+      - dashboard-data:/app/data
+      - type: bind
+        source: "${INVENTORY_DIR:?Set the inventory directory}"
+        target: /inventory
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${EXECUTOR_SOCKET_DIR:?Set the executor socket directory}"
+        target: /control
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 48
+    restart: unless-stopped
+  tunnel:
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [tunnel]
+    user: "${TUNNEL_UID:?Set the token owner UID}:${INVENTORY_GID:?Set the deployment group ID}"
+    command: [tunnel, --no-autoupdate, run, --token-file, /run/secrets/tunnel_token]
+    secrets: [tunnel_token]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 96m
+    cpus: 0.25
+    pids_limit: 48
+    restart: unless-stopped
+secrets:
+  tunnel_token:
+    file: "${TUNNEL_TOKEN_FILE:?Set the protected token file path}"
+volumes:
+  dashboard-data:

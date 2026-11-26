@@ -4,3 +4,6 @@ data/
 __pycache__/
 inventory/
 inventory.json
+.access.env
+control-policy.json
+control-state/

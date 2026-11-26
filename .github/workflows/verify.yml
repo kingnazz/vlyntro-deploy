@@ -17,13 +17,20 @@ jobs:
   tests:
     name: Python and packaging
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: bash ops/verify.sh
+      - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
+      - run: "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
+      - run: PATH="$RUNNER_TEMP/deploy-venv/bin:$PATH" bash ops/verify.sh
       - run: bash ops/verify-preview.sh
+      - run: bash ops/verify-access.sh
+      - name: Verify isolated Compose operations and backup restore
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-operations.py
 
   mac-studio:
     name: Mac Studio Linux ARM64
@@ -39,4 +46,6 @@ jobs:
         with:
           persist-credentials: false
       - run: test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
-      - run: bash ops/verify.sh
+      - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
+      - run: "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
+      - run: PATH="$RUNNER_TEMP/deploy-venv/bin:$PATH" bash ops/verify.sh

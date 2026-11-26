@@ -39,7 +39,7 @@ def read_snapshot(path):
         raise ValueError('Snapshot timestamp is in the future')
     if not isinstance(data.get('host'), str) or not data['host']:
         raise ValueError('Missing host')
-    for key in ('domains', 'disks', 'listeners', 'services', 'repositories', 'containers', 'volumes', 'probes', 'deployments'):
+    for key in ('domains', 'disks', 'listeners', 'services', 'repositories', 'containers', 'volumes', 'probes', 'deployments', 'projects'):
         if key in data and (not isinstance(data[key], list) or any(not isinstance(row, dict) for row in data[key])):
             raise ValueError('Invalid inventory section')
     if not isinstance(data.get('resources', {}), dict) or not isinstance(data.get('errors'), list):

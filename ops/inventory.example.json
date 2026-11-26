@@ -1,0 +1,99 @@
+{
+  "repository_roots": [
+    "/opt/vlyntro",
+    "/srv",
+    "/var/www"
+  ],
+  "caddy": {
+    "container": "vlyntro-caddy",
+    "config": "/etc/caddy/Caddyfile"
+  },
+  "domains": [
+    {
+      "name": "dev.vlyntro.com",
+      "upstream": "Caddy response"
+    },
+    {
+      "name": "summit-dev.vlyntro.com",
+      "upstream": "summitcrm-app:3000"
+    },
+    {
+      "name": "davidsflooring-dev.vlyntro.com",
+      "upstream": "Caddy response"
+    },
+    {
+      "name": "crm.vlyntro.com",
+      "upstream": "vlyntro-crm-app:3000"
+    },
+    {
+      "name": "proposals.vlyntro.com",
+      "upstream": "vlyntro-crm-app:3000"
+    },
+    {
+      "name": "invoice.vlyntro.com",
+      "upstream": "vlyntro-crm-app:3000"
+    }
+  ],
+  "database_catalogs": {
+    "vlyntro-crm-db-1": [
+      "postgres",
+      "vlyntro_crm"
+    ],
+    "summitcrm-db-1": [
+      "postgres",
+      "summit_crm"
+    ]
+  },
+  "deployment_logs": [
+    {
+      "name": "Vlyntro CRM",
+      "path": "/opt/vlyntro/projects/vlyntro-crm/.deploy-history"
+    }
+  ],
+  "probes": [
+    {
+      "name": "Vlyntro Dev",
+      "url": "https://dev.vlyntro.com/",
+      "expected": [
+        200
+      ]
+    },
+    {
+      "name": "Vlyntro CRM",
+      "url": "https://crm.vlyntro.com/api/health",
+      "expected": [
+        200
+      ]
+    },
+    {
+      "name": "Proposals",
+      "url": "https://proposals.vlyntro.com/",
+      "expected": [
+        200
+      ]
+    },
+    {
+      "name": "Invoices",
+      "url": "https://invoice.vlyntro.com/",
+      "expected": [
+        200
+      ]
+    },
+    {
+      "name": "Summit CRM access gate",
+      "url": "https://summit-dev.vlyntro.com/",
+      "origin": true,
+      "expected": [
+        401
+      ]
+    },
+    {
+      "name": "Flooring placeholder",
+      "url": "https://davidsflooring-dev.vlyntro.com/",
+      "origin": true,
+      "expected": [
+        200
+      ]
+    }
+  ]
+}

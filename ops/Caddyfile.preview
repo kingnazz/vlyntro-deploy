@@ -1,0 +1,11 @@
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+}
+
+deploy.vlyntro.com {
+	tls internal
+	header Strict-Transport-Security "max-age=300"
+	reverse_proxy dashboard:8080
+}

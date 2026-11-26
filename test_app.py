@@ -18,7 +18,16 @@ class Tests(unittest.TestCase):
  def test_auth(self):
   with self.assertRaises(urllib.error.HTTPError) as e:self.req(auth=False)
   self.assertEqual(e.exception.code,401)
- def test_dashboard(self):self.assertIn(b'EXAMPLE DATA ONLY',self.req().read())
+ def test_dashboard(self):
+  with self.req() as response:
+   page = response.read()
+   self.assertIn(b'EXAMPLE DATA ONLY', page)
+   self.assertIn(b'<img src="/brand.svg"', page)
+   self.assertIn(b'rel="icon" type="image/svg+xml" href="/brand.svg"', page)
+   self.assertIn("img-src 'self'", response.headers['Content-Security-Policy'])
+  with self.req('/brand.svg') as response:
+   self.assertEqual(response.headers.get_content_type(), 'image/svg+xml')
+   self.assertEqual(response.read(), Path(app.__file__).with_name('brand.svg').read_bytes())
  def test_live_http_auth_and_read_only(self):
   path = Path(self.tmp.name, 'snapshot.json')
   collect_host.publish(path, snapshot())
@@ -29,7 +38,7 @@ class Tests(unittest.TestCase):
    with response:
     self.assertEqual(response.headers['Cache-Control'], 'no-store')
     self.assertIn(b'vlyntro-dev', response.read())
-   for route, auth, data, status in [('/', False, None, 401), ('/style.css', False, None, 401), ('/lifecycle', True, b'x=y', 404)]:
+   for route, auth, data, status in [('/', False, None, 401), ('/style.css', False, None, 401), ('/brand.svg', False, None, 401), ('/lifecycle', True, b'x=y', 404)]:
     with self.assertRaises(urllib.error.HTTPError) as result:
      self.req(route, auth, data)
     self.assertEqual(result.exception.code, status)

@@ -112,9 +112,10 @@ def render(items, servers, demo, csrf, error='', host='', management='', mode='R
     notice = '<div class="notice">EXAMPLE DATA ONLY</div>' if demo else ''
     alert = f'<div class="notice warning" role="status">{esc(error)}</div>' if error else ''
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>Vlyntro Deploy</title><link rel="stylesheet" href="/style.css"></head>
-      <body><a href="#overview" class="skip">Skip to content</a><aside><div class="brand"><span aria-hidden="true">V</span>
-      <div>Vlyntro <strong>Deploy</strong></div></div><nav aria-label="Dashboard">
+      <title>Vlyntro Deploy</title><link rel="icon" type="image/svg+xml" href="/brand.svg">
+      <link rel="stylesheet" href="/style.css"></head>
+      <body><a href="#overview" class="skip">Skip to content</a><aside><div class="brand"><img src="/brand.svg" width="34" height="34" alt="">
+      <div class="brand-name">vlyntro<span aria-hidden="true">.</span><strong>Deploy</strong></div></div><nav aria-label="Dashboard">
       <a href="#overview" class="overview-link">Overview</a>{project_nav}{host_nav}{provider_nav}</nav></aside>
       <main id="overview"><header><div><h1>Infrastructure overview</h1><p>{esc(mode)}</p></div>
       <a class="refresh" href="/">Refresh</a></header>{notice}{alert}{management}{host}{provider_sections}</main></body></html>'''
@@ -138,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                         ('vlyntro-form-v2:' + binding).encode(), hashlib.sha256).hexdigest()
     def respond(self,status,body='',kind='text/html; charset=utf-8',extra=None):
         self.send_response(status)
-        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         for k,v in (extra or {}).items(): self.send_header(k,v)
         raw=body.encode();self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
     def guard(self):
@@ -186,6 +187,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path)
         if path.path == '/style.css' and not path.query:
             return self.respond(200, Path(__file__).with_name('style.css').read_text(), 'text/css; charset=utf-8')
+        if path.path == '/brand.svg' and not path.query:
+            return self.respond(200, Path(__file__).with_name('brand.svg').read_text(), 'image/svg+xml')
         if path.path != '/':
             return self.respond(404, 'Not found', 'text/plain')
         if path.query:

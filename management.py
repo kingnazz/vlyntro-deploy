@@ -133,7 +133,7 @@ def render_management(snapshot, overview, token, operator=False, draft=None, log
                  if logs is not None else '')
     workflow = activity(overview) if overview else ''
     return (message + confirmation(draft, token) +
-            '<section class="projects" id="projects"><div class="section-title"><div><h2>Compose projects</h2>'
-            '<p>Services discovered on this server.</p></div><a class="quiet-link" href="#fleet">Servers</a></div>' +
+            '<section class="projects" id="projects"><div class="section-title"><div><h2>Compose projects</h2></div>'
+            '<a class="quiet-link" href="#containers">View containers</a></div>' +
             cards(snapshot, overview, token) + '</section>' + log_panel + workflow +
             servers(snapshot.get('host'), overview, token, operator))

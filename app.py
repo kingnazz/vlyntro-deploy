@@ -107,7 +107,7 @@ def render(items, servers, demo, csrf, error='', host='', management='', mode='R
       <section id="audit"><h2>Recent lifecycle activity</h2><ul>{activity}</ul></section>''' if provider else ''
     host_nav = ('<a href="#health">Health</a><a href="#containers">Containers</a>'
                 '<a href="#history">History</a><a href="#inventory">Inventory</a>') if 'id="health"' in host else ''
-    project_nav = '<a href="#projects">Projects</a><a href="#fleet">Servers</a>' if management else ''
+    project_nav = '<a href="#projects">Projects</a><a href="#fleet">Servers</a>' if 'id="projects"' in host or management else ''
     provider_nav = '<a href="#services">Services</a><a href="#servers">Servers</a><a href="#audit">Lifecycle</a>' if provider else ''
     notice = '<div class="notice">EXAMPLE DATA ONLY</div>' if demo else ''
     alert = f'<div class="notice warning" role="status">{esc(error)}</div>' if error else ''
@@ -118,7 +118,7 @@ def render(items, servers, demo, csrf, error='', host='', management='', mode='R
       <div class="brand-name">vlyntro<span aria-hidden="true">.</span><strong>Deploy</strong></div></div><nav aria-label="Dashboard">
       <a href="#overview" class="overview-link">Overview</a>{project_nav}{host_nav}{provider_nav}</nav></aside>
       <main id="overview"><header><div><h1>Infrastructure overview</h1><p>{esc(mode)}</p></div>
-      <a class="refresh" href="/">Refresh</a></header>{notice}{alert}{management}{host}{provider_sections}</main></body></html>'''
+      <a class="refresh" href="/" aria-label="Refresh dashboard">Refresh</a></header>{notice}{alert}{management}{host}{provider_sections}</main></body></html>'''
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
@@ -164,10 +164,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             items, servers, demo = [], [], False
             error = 'Inventory unavailable. Check Dokploy connectivity and API configuration.'
-        host, snapshot = '', None
+        snapshot = None
         if self.monitor:
             snapshot, releases, freshness = self.monitor.view()
-            host = render_host(snapshot, releases, freshness)
         overview = None
         if self.control_socket:
             try:
@@ -177,6 +176,11 @@ class Handler(BaseHTTPRequestHandler):
         operator = bool(overview is not None and self.access and self.actor in self.access.operators)
         token = self.csrf()
         controls = render_management(snapshot, overview, token, operator, draft, logs, notice)
+        host = ''
+        if self.monitor:
+            host = render_host(snapshot, releases, freshness, controls)
+            if snapshot is not None:
+                controls = ''
         code = status or (503 if error or (self.monitor and snapshot is None) else 200)
         mode = 'Project operations and server monitoring' if self.control_socket else 'Read-only deployment monitoring'
         self.respond(code, render(items, servers, demo, token, error, host, controls, mode))

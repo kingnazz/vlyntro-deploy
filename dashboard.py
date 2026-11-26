@@ -1,5 +1,6 @@
 """Render read-only inventory sections for the dashboard."""
 import html
+import math
 
 
 def esc(value):
@@ -39,8 +40,19 @@ def usage(used, total):
     return f'{size(used)} / {size(total)}' if total else '—'
 
 
-def percent(number, total=100):
-    return f'{round(100 * number / total)}%' if isinstance(number, (float, int)) and total else '—'
+def utilization(label, used, total, detail):
+    value = '—'
+    if (isinstance(used, (float, int)) and isinstance(total, (float, int))
+            and math.isfinite(used) and math.isfinite(total) and total > 0):
+        amount = min(100, max(0, round(100 * used / total)))
+        value = f'{amount}%'
+        detail = (
+            f'<meter min="0" max="100" low="70" high="90" optimum="0" value="{amount}" '
+            f'aria-label="{esc(label)}"></meter><small>{esc(detail)}</small>'
+        )
+    else:
+        detail = '<small>Unavailable</small>'
+    return f'<div class="metric"><small>{esc(label)}</small><b>{value}</b>{detail}</div>'
 
 
 def show_ports(ports):
@@ -63,7 +75,7 @@ def section_empty(data, key):
     return 'Collection unavailable' if key in data['errors'] else 'None reported'
 
 
-def render_host(snapshot, releases, status):
+def render_host(snapshot, releases, status, projects=''):
     if snapshot is None:
         return '<div class="notice" role="status">The first host snapshot is unavailable. Check the collector.</div>'
     resources = snapshot.get('resources', {})
@@ -83,17 +95,23 @@ def render_host(snapshot, releases, status):
         coverage = '<p>Collection unavailable for ' + ', '.join(map(esc, snapshot['errors'])) + '.</p>'
     if status == 'stale':
         coverage += '<p>Showing the last available snapshot. Current health and usage are unknown.</p>'
-    cards = ''.join((
-        metric('CPU utilization', percent(resources.get('cpu_percent')),
-               f'{resources["cpu_count"]} cores · load {load}' if load else ''),
-        metric('Memory utilization', percent(resources.get('memory_used'), resources.get('memory_total')),
-               usage(resources.get('memory_used'), resources.get('memory_total'))),
-        metric('Root disk utilization', percent(root.get('used'), root.get('total')),
-               usage(root.get('used'), root.get('total'))),
-        metric('Containers', len(containers) if 'containers' in snapshot else '—',
-               f'{sum(row["state"] == "running" for row in containers)} running' if 'containers' in snapshot else ''),
-    ))
     checks = snapshot.get('probes', [])
+    passing = sum(row['status'] == 'healthy' for row in checks)
+    check_label = 'Last check results' if status == 'stale' else 'Application health'
+    check_value = f'{passing}/{len(checks)}' if checks else '—'
+    if checks:
+        check_detail = f'{len(checks) - passing} need attention' if passing < len(checks) else 'All checks passed'
+    else:
+        check_detail = 'No checks configured'
+    cards = ''.join((
+        utilization('CPU', resources.get('cpu_percent'), 100,
+                    f'Load average {load}' if load else ''),
+        utilization('Memory', resources.get('memory_used'), resources.get('memory_total'),
+                    usage(resources.get('memory_used'), resources.get('memory_total'))),
+        utilization('Disk', root.get('used'), root.get('total'), usage(root.get('used'), root.get('total'))),
+        f'<a class="metric metric-link" href="#health"><small>{check_label}</small>'
+        f'<b>{check_value}</b><small>{check_detail} <span aria-hidden="true">↗</span></small></a>',
+    ))
     probes = table('Application health', ('Application', 'Endpoint', 'Source', 'Result', 'HTTP', 'Latency'), (
         (esc(row['name']), esc(row['url']), esc(row.get('scope', '')), badge(row['status']), esc(row['code']) or '—', f'{row["latency_ms"]} ms')
         for row in checks
@@ -149,10 +167,13 @@ def render_host(snapshot, releases, status):
     services = table('Running system services', ('Service', 'Description'), (
         (esc(row['name']), esc(row['description'])) for row in snapshot.get('services', [])
     ), section_empty(snapshot, 'services'))
-    return f'''<div class="notice" role="status"><div class="status-line">{badge(status)}
-      <strong>{esc(snapshot['host'])}</strong><span>Collected {time_label(snapshot['collected_at'])}</span></div>{coverage}</div>
+    return f'''<div class="host-strip" role="status"><div class="status-line"><strong>{esc(snapshot['host'])}</strong>{badge(status)}<span>Snapshot taken {time_label(snapshot['collected_at'])}</span></div>{coverage}</div>
       <section class="metrics" aria-label="Host resources">{cards}</section>
       <p class="footnote">{f'Uptime {uptime // 86400}d {uptime % 86400 // 3600}h · ' if uptime is not None else ''}
       Swap {usage(resources.get('swap_used'), resources.get('swap_total'))} ·
       {len(applications) if 'containers' in snapshot else '—'} application groups · {len(domains)} domains</p>
-      {probes}{runtime}{history}<div id="inventory">{project_table}{domain_table}{repo}{database}{storage}{volumes}{filesystems}{ports}{services}</div>'''
+      {projects}{probes}{history}{runtime}
+      <details id="inventory" class="inventory-details">
+        <summary><strong>Infrastructure inventory</strong><small>Domains, repositories, databases, storage and ports</small></summary>
+        {project_table}{domain_table}{repo}{database}{storage}{volumes}{filesystems}{ports}{services}
+      </details>'''''''''

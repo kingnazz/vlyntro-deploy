@@ -113,3 +113,27 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
   summary, .operator-form button, .operator-form input, .operator-form select { min-height: 44px; }
   .action-menu summary { padding-top: 12px; }
 }
+
+.host-strip { margin: 23px 0 0; padding: 11px 0; border-block: 1px solid var(--border); }
+.host-strip p { margin: 6px 0 0; font-size: 13px; }
+.host-strip strong { font-size: 14px; }
+.host-strip .status-line > span:last-child { margin-left: auto; }
+.metric-link { text-decoration: none; }
+.metric-link:hover { border-color: #b85b3b; }
+.metric-link small:last-child { color: #943622; }
+.metric meter { display: block; appearance: none; width: 100%; height: 7px; margin: 4px 0 7px; }
+.metric meter::-webkit-meter-bar { border: 0; background: var(--sand); }
+.metric meter::-webkit-meter-optimum-value { background: #70865b; }
+.metric meter::-webkit-meter-suboptimum-value { background: #9d6a14; }
+.metric meter::-webkit-meter-even-less-good-value { background: #ad503b; }
+.projects .section-title { align-items: center; margin-bottom: 10px; }
+.inventory-details { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 8px clamp(14px, 2vw, 23px); }
+.inventory-details > summary { padding: 10px 0; }
+.inventory-details > summary strong { color: var(--ink); font-size: 17px; }
+.inventory-details > summary small { margin: 3px 0 0 16px; font-weight: 450; }
+@media (max-width: 660px) {
+  .host-strip .status-line > span:last-child { flex-basis: 100%; margin: 0; }
+  .metric { padding: 12px; }
+  .metric small { line-height: 1.4; }
+  .refresh { padding: 8px 11px; }
+}

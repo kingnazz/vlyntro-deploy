@@ -169,6 +169,14 @@ class ExecutorTests(unittest.TestCase):
         self.state.acknowledge(next_job)
         self.assertNotEqual(job, self.confirm('start'))
 
+    def test_uncertain_mutation_blocks_retry_until_acknowledged(self):
+        self.confirm('restart')
+        with patch('executor.execute', side_effect=runtime.OutcomeUnknown('Docker could not confirm the change')):
+            self.executor.run_job()
+        self.assertEqual(self.state.overview()['jobs'][0]['status'], 'needs review')
+        with self.assertRaisesRegex(ControlError, 'awaiting review'):
+            self.confirm('restart')
+
     def test_archive_receipt_and_migration_plan(self):
         artifact = 'a' * 32
         self.confirm('archive')

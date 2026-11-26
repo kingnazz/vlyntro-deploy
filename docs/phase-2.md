@@ -63,7 +63,8 @@ worker SQLite access. The executor listens on a Unix socket in its own
 directory. It independently verifies the Access assertion and roles. A
 single worker serializes requests, waits for a typed actor-bound confirmation
 and checks project policy before queueing and again before executing. An
-operation interrupted by a worker restart is held for human reconciliation.
+operation interrupted by a worker restart or an uncertain Docker result is held
+for human reconciliation.
 The private journal records requester, project, action and status. Use a
 separately retained SQLite copy if audit records need to survive host loss.
 
@@ -128,10 +129,16 @@ Hosted CI exercises the operator queue against an isolated Compose project. It
 restores the PostgreSQL dump in a new network-disabled database container and
 extracts the named-volume archive into a new volume. Both restorations are
 checked against fixture contents. These fixtures contain no customer data.
-Recovery of an actual CRM dump and Summit uploads still requires a separate
-authorized isolated destination. Keep production release and migration controls
-gated until those rehearsals, off-host verification, and operator approval are
-recorded.
+
+On November 25, 2026 Pacific, the latest Vlyntro CRM dump was also restored
+on vlyntro-dev in a fresh, network-disabled PostgreSQL 17 container with
+tmpfs storage, a 112 MiB memory limit and a 0.10 CPU limit. The restore
+verified 62 public tables and 19 applied migrations. The temporary
+container was removed. Original container IDs matched and CRM's public
+application and database health checks passed.
+
+Summit uploads and off-host backup recovery remain unverified. Record
+those rehearsals and operator approval before enabling production cutover.
 
 Server registration creates a pending inventory record. It grants no connection
 and accepts no credentials. The migration form records an isolated rehearsal

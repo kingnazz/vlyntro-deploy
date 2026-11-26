@@ -55,6 +55,17 @@ def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False):
     return b''.join(chunks)
 
 
+class OutcomeUnknown(ControlError):
+    """A mutating Docker request might have partially completed."""
+
+
+def mutate(*args, timeout):
+    try:
+        docker(*args, timeout=timeout)
+    except ControlError as error:
+        raise OutcomeUnknown('Docker could not confirm the change. Inspect the service before retrying.') from error
+
+
 def projects():
     return {row['Name']: row['ConfigFiles'].split(',') for row in
             json.loads(docker('compose', 'ls', '--all', '--format', 'json'))}
@@ -253,22 +264,22 @@ def execute(project, rule, action, job, root, archive=None):
         if not archive or archive['container'] != container or state != 'exited':
             raise ControlError('Archive no longer matches the stopped service')
         prove_archive(root, archive)
-        docker('container', 'start', container, timeout=35)
+        mutate('container', 'start', container, timeout=35)
         return {}
     if action == 'redeploy':
         image = profile.get('image', '')
         if not PINNED_IMAGE.fullmatch(image):
             raise ControlError('Redeploy requires a reviewed image digest and a local image')
         docker('image', 'inspect', '--format', '{{.Id}}', image)
-        docker(*command_prefix(project, paths), 'up', '--detach', '--no-deps', '--no-build', '--pull', 'never',
+        mutate(*command_prefix(project, paths), 'up', '--detach', '--no-deps', '--no-build', '--pull', 'never',
                '--force-recreate', '--wait', '--wait-timeout', '35', '--', service, timeout=60)
         return {'previous_image': image_id, 'image': image}
     if action in ('start', 'stop', 'restart'):
-        docker('container', action, container, timeout=35)
+        mutate('container', action, container, timeout=35)
         return {}
     stopped = action == 'archive' and state == 'running'
     if stopped:
-        docker('container', 'stop', container, timeout=35)
+        mutate('container', 'stop', container, timeout=35)
     try:
         if action == 'archive' and state not in ('running', 'exited'):
             raise ControlError('Only an existing running or stopped service can be archived')
@@ -276,8 +287,8 @@ def execute(project, rule, action, job, root, archive=None):
     except Exception:
         if stopped:
             try:
-                docker('container', 'start', container, timeout=35)
+                mutate('container', 'start', container, timeout=35)
             except ControlError as error:
-                raise ControlError('Archive failed and the service could not be restarted. Check it manually.') from error
+                raise OutcomeUnknown('Archive failed and the service could not be restarted. Check it manually.') from error
         raise
     return {'backup': backup, **({'container': container} if action == 'archive' else {})}

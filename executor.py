@@ -14,7 +14,7 @@ from pathlib import Path
 
 from access import Access
 from control import ACTIONS, REPLY_LIMIT, REQUEST_LIMIT, ControlError
-from runtime import NAME, PROTECTED, actions_for, checked_policy, execute, service_logs
+from runtime import NAME, PROTECTED, OutcomeUnknown, actions_for, checked_policy, execute, service_logs
 
 HOST = re.compile(r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?')
 SCHEMA = '''
@@ -228,6 +228,8 @@ class Executor:
                 raise ControlError('Operator authorization or queue approval expired')
             rule = checked_policy(self.policy_path)[row['project']]
             result = execute(row['project'], rule, row['action'], row['id'], self.backup_dir, archive)
+        except OutcomeUnknown as error:
+            self.store.finish(row, 'needs review', str(error))
         except ControlError as error:
             self.store.finish(row, 'failed', str(error))
         except (OSError, ValueError, TypeError, KeyError):

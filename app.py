@@ -108,6 +108,7 @@ def render(items, servers, demo, csrf, error='', host='', management='', mode='R
     host_nav = ('<a href="#health">Health</a><a href="#containers">Containers</a>'
                 '<a href="#history">History</a><a href="#inventory">Inventory</a>') if 'id="health"' in host else ''
     project_nav = '<a href="#projects">Projects</a><a href="#fleet">Servers</a>' if 'id="projects"' in host or management else ''
+    operations_nav = '<a href="#operations">Operations</a>' if 'id="operations"' in host or 'id="operations"' in management else ''
     provider_nav = '<a href="#services">Services</a><a href="#servers">Servers</a><a href="#audit">Lifecycle</a>' if provider else ''
     notice = '<div class="notice">EXAMPLE DATA ONLY</div>' if demo else ''
     alert = f'<div class="notice warning" role="status">{esc(error)}</div>' if error else ''
@@ -116,7 +117,7 @@ def render(items, servers, demo, csrf, error='', host='', management='', mode='R
       <link rel="stylesheet" href="/style.css"></head>
       <body><a href="#overview" class="skip">Skip to content</a><aside><div class="brand"><img src="/brand.svg" width="34" height="34" alt="">
       <div class="brand-name">vlyntro<span aria-hidden="true">.</span><strong>Deploy</strong></div></div><nav aria-label="Dashboard">
-      <a href="#overview" class="overview-link">Overview</a>{project_nav}{host_nav}{provider_nav}</nav></aside>
+      <a href="#overview" class="overview-link">Overview</a>{project_nav}{operations_nav}{host_nav}{provider_nav}</nav></aside>
       <main id="overview"><header><div><h1>Infrastructure overview</h1><p>{esc(mode)}</p></div>
       <a class="refresh" href="/" aria-label="Refresh dashboard">Refresh</a></header>{notice}{alert}{management}{host}{provider_sections}</main></body></html>'''
 
@@ -182,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
             if snapshot is not None:
                 controls = ''
         code = status or (503 if error or (self.monitor and snapshot is None) else 200)
-        mode = 'Project operations and server monitoring' if self.control_socket else 'Read-only deployment monitoring'
+        mode = 'Operator access · Server monitoring' if operator else 'Read-only deployment monitoring'
         self.respond(code, render(items, servers, demo, token, error, host, controls, mode))
 
     def do_GET(self):

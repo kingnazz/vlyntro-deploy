@@ -106,6 +106,15 @@ data and the worker journal private. Docker membership confers host-root-level
 power. Use a reviewed, supervised host deployment and hold the executor's
 policy and code outside the web process's write access.
 
+On `vlyntro-dev`, the existing deployment account runs the worker from
+`~/.local/share/vlyntro-deploy-access/`. A locked entry in that account's
+crontab restarts it if it exits. `control-state/` stores the private journal
+and backups, and `control-policy.json` lists the protected projects. The
+approved owner can register servers and save migration rehearsal plans through
+the dashboard. To return the dashboard to inventory-only mode, clear
+`ACCESS_OPERATORS` and `ACCESS_CONTROL_SOCKET` in `.access.env` and recreate
+only the dashboard service. Retain the worker journal for audit and recovery.
+
 Only explicitly approved development projects can run state changes. Caddy,
 both existing CRM projects and Deploy's stacks are hard-protected. Production
 migration and permanent deletion have no execution paths. Use the existing CRM

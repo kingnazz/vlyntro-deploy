@@ -82,6 +82,13 @@ nice -n 10 .executor-venv/bin/python executor.py \
     --policy /protected/path/control-policy.json
 ```
 
+The provided `ops/vlyntro-executor.service` gives a host administrator a
+supervised default with resource limits. Install reviewed source and its
+virtual environment under `/opt/vlyntro/deploy-control`, and place the private
+environment and project policy in `/etc/vlyntro-deploy/`. Start the unit before
+binding `/run/vlyntro-deploy-control` into the dashboard. The unit starts with
+development actions disabled.
+
 The real socket parent must exist, be searchable by the deployment group,
 and be writable only by the worker owner. Set `ACCESS_CONTROL_SOCKET` to
 `/control/worker.sock` in the dashboard configuration when the executor is
@@ -114,7 +121,7 @@ stops the approved service, backs up its configured data and retains the origina
 container and volume. Restore archive verifies the backup checksums and starts
 that same container, using its retained storage. Recovery from the backup itself
 uses an isolated destination. The backup set is capped at 128 MiB per job and
-stored in the worker's private data directory. Transfer backups to an approved
+stored in the worker's private data directory, with a 1 GiB aggregate limit. Transfer backups to an approved
 encrypted off-host store before relying on them for recovery.
 
 Hosted CI exercises the operator queue against an isolated Compose project. It

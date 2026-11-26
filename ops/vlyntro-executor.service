@@ -1,0 +1,27 @@
+[Unit]
+Description=Vlyntro Deploy restricted Compose executor
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+User=vlyntro-deploy
+Group=vlyntro-deploy
+SupplementaryGroups=docker
+EnvironmentFile=/etc/vlyntro-deploy/executor.env
+WorkingDirectory=/opt/vlyntro/deploy-control
+ExecStart=/opt/vlyntro/deploy-control/.venv/bin/python executor.py --state /var/lib/vlyntro-deploy-control --socket /run/vlyntro-deploy-control/worker.sock --policy /etc/vlyntro-deploy/control-policy.json
+StateDirectory=vlyntro-deploy-control
+StateDirectoryMode=0700
+RuntimeDirectory=vlyntro-deploy-control
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+UMask=0077
+Nice=10
+MemoryMax=160M
+CPUQuota=30%
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

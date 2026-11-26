@@ -16,6 +16,7 @@ CONTAINER = re.compile(r'[a-f0-9]{64}')
 PROTECTED = {'caddy', 'summitcrm', 'vlyntro-crm', 'vlyntro-deploy-preview', 'vlyntro-deploy-access'}
 PINNED_IMAGE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}')
 MAX_BACKUP = 128 * 1024 * 1024
+MAX_BACKUP_REPOSITORY = 1024 ** 3
 
 
 def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False):
@@ -176,13 +177,18 @@ def snapshot(project, rule, mounts, root, job):
         raise ControlError('Configure a PostgreSQL service or named volumes first')
     if shutil.disk_usage(root).free < 1024 ** 3:
         raise ControlError('At least 1 GiB free disk space is required')
+    existing = sum(item.stat().st_size for directory in Path(root).iterdir()
+                   if directory.is_dir() and re.fullmatch('[a-f0-9]{32}', directory.name)
+                   for item in directory.iterdir() if item.is_file())
+    if existing + MAX_BACKUP > MAX_BACKUP_REPOSITORY:
+        raise ControlError('Backup storage limit reached. Export and review retained backups.')
     args = {}
     for name in rule.get('volumes', []):
         mount = next((item for item in mounts if item['Type'] == 'volume' and item['Name'] == name), None)
-        label = '{{.Driver}} {{index .Labels "com.docker.compose.project"}}'
-        owner = docker('volume', 'inspect', '--format', label, name).decode().strip()
+        label = '[{{json .Driver}},{{json (index .Labels "com.docker.compose.project")}},{{json .Options}}]'
+        driver, owner, volume_options = json.loads(docker('volume', 'inspect', '--format', label, name))
         holders = docker('container', 'ls', '--quiet', '--filter', f'volume={name}').strip()
-        if not mount or owner != f'local {project}' or holders:
+        if not mount or driver != 'local' or owner != project or volume_options or holders:
             raise ControlError('Storage backup needs an idle, project-owned local volume')
         image = rule.get('archive_image', '')
         if not PINNED_IMAGE.fullmatch(image):
@@ -217,6 +223,10 @@ def snapshot(project, rule, mounts, root, job):
                 stream.flush()
                 os.fsync(stream.fileno())
                 stream.seek(0)
+                if filename == 'database.dump':
+                    if stream.read(5) != b'PGDMP':
+                        raise ControlError('PostgreSQL backup has an unexpected format')
+                    stream.seek(0)
                 files[filename] = {'sha256': file_digest(stream), 'bytes': size}
         manifest = {'project': project, 'files': files, 'created': time.time()}
         with (temporary / 'manifest.json').open('x') as stream:

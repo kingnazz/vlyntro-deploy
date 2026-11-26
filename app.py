@@ -138,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
                         ('vlyntro-form-v2:' + binding).encode(), hashlib.sha256).hexdigest()
     def respond(self,status,body='',kind='text/html; charset=utf-8',extra=None):
         self.send_response(status)
-        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         for k,v in (extra or {}).items(): self.send_header(k,v)
         raw=body.encode();self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
     def guard(self):

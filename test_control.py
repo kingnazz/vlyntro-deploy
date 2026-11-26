@@ -25,6 +25,7 @@ from control import ControlError, call
 
 OP = 'operator@example.test'
 VIEW = 'viewer@example.test'
+SECOND_OP = 'second@example.test'
 AUD = 'a' * 64
 
 
@@ -76,6 +77,9 @@ class AccessTests(unittest.TestCase):
                     failure.exception.close()
                     handler = object.__new__(Handler)
                     handler.assertion = self.token()
+                    request = urllib.request.Request(url, headers={'Cf-Access-Jwt-Assertion': handler.assertion})
+                    with urllib.request.urlopen(request) as response:
+                        self.assertEqual(response.headers['Referrer-Policy'], 'same-origin')
                     token = handler.csrf()
                     for assertion, origin, csrf, code in [
                         (handler.assertion, 'https://other.example.test', token, 403),
@@ -103,7 +107,7 @@ class ExecutorTests(unittest.TestCase):
         self.rule = {'service': 'app', 'environment': 'development', 'actions': list(executor.ACTIONS), 'logs': True}
         self.policy = self.root / 'policy.json'
         self.write_policy({'sandbox': self.rule, 'vlyntro-crm': self.rule, 'customer-prod': {**self.rule, 'environment': 'production'}})
-        self.access = SimpleNamespace(identity=lambda value: value if value in (OP, VIEW) else None, operators={OP})
+        self.access = SimpleNamespace(identity=lambda value: value if value in (OP, SECOND_OP, VIEW) else None, operators={OP, SECOND_OP})
         self.executor = executor.Executor(self.state, self.access, self.policy, self.root, operations=True)
 
     def write_policy(self, projects):
@@ -134,7 +138,7 @@ class ExecutorTests(unittest.TestCase):
 
     def test_confirmation_is_actor_bound_single_use_and_audited(self):
         draft = self.request('review', project='sandbox', action='stop')
-        for actor, phrase in [('other@example.test', 'STOP sandbox'), (OP, 'stop sandbox')]:
+        for actor, phrase in [(SECOND_OP, 'STOP sandbox'), (OP, 'stop sandbox')]:
             with self.subTest(actor=actor), self.assertRaises(ControlError):
                 self.request('confirm', actor, id=draft['id'], confirmation=phrase)
         for _ in range(2):

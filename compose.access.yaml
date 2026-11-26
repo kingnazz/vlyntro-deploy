@@ -30,7 +30,7 @@ services:
           create_host_path: false
     read_only: true
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     mem_limit: 128m
     cpus: 0.25
     pids_limit: 48
@@ -43,7 +43,7 @@ services:
     secrets: [tunnel_token]
     read_only: true
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     mem_limit: 96m
     cpus: 0.25
     pids_limit: 48

@@ -23,14 +23,16 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
-      - run: "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
+      - run: >-
+          "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
       - run: PATH="$RUNNER_TEMP/deploy-venv/bin:$PATH" bash ops/verify.sh
       - run: bash ops/verify-preview.sh
       - run: bash ops/verify-access.sh
       - name: Verify isolated Compose operations and backup restore
         env:
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-operations.py
+          VLYNTRO_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: >-
+          "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-operations.py
 
   mac-studio:
     name: Mac Studio Linux ARM64
@@ -47,5 +49,6 @@ jobs:
           persist-credentials: false
       - run: test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
       - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
-      - run: "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
+      - run: >-
+          "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
       - run: PATH="$RUNNER_TEMP/deploy-venv/bin:$PATH" bash ops/verify.sh

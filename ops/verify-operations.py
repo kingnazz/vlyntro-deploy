@@ -158,7 +158,7 @@ volumes:
 
 
 if __name__ == '__main__':
-    if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted':
+    if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('VLYNTRO_RUNNER_ENVIRONMENT') != 'github-hosted':
         sys.exit('Run this rehearsal on a GitHub-hosted runner with a disposable Docker daemon.')
     with tempfile.TemporaryDirectory() as directory:
         run(Path(directory).resolve())

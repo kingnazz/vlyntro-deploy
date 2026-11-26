@@ -40,7 +40,7 @@ def cards(snapshot, overview, token):
         choices = [(action, ACTIONS[action]) for action in profile.get('actions', []) if (action == 'restore') == archived]
         controls = []
         if choices:
-            select = f'<label>Action<select name="action" required>{options(choices)}</select></label><button>Review</button>'
+            select = f'<label>Action<select name="action" aria-label="Action" required>{options(choices)}</select></label><button>Review</button>'
             controls.append(post(token, 'review', {'project': name}, select))
         if profile.get('logs'):
             controls.append(f'<a class="quiet-link" href="/?logs={urllib.parse.quote(name, safe="")}#service-logs">View service logs</a>')

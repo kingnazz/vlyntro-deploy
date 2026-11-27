@@ -53,6 +53,31 @@ def docker_socket():
     return host.removeprefix('unix://')
 
 
+def trace_docker():
+    """Diagnostics only: report the Docker command behind an agent's 'Docker command failed' with the CLI's error.
+
+    runtime.docker deliberately discards CLI errors. After a command has already failed, this runs it once more
+    (never one that reads stdin) to capture stderr, prints both, and re-raises the original error unchanged.
+    """
+    original = runtime.docker
+
+    def traced(*args, **options):
+        try:
+            return original(*args, **options)
+        except runtime.ControlError:
+            reason = '(reads stdin; not re-run)'
+            if options.get('input') is None:
+                env = {'PATH': runtime.SAFE_PATH, 'LC_ALL': 'C', 'HOME': os.environ.get('HOME', '/'),
+                       **(options.get('extra_env') or {})}
+                again = subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, *args], env=env,
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                reason = again.stderr.strip()[-800:] or f'(exit {again.returncode} on re-run, no error text)'
+            print(f'   docker failed: {" ".join(map(str, args))[:300]}\n     {reason}', flush=True)
+            raise
+
+    runtime.docker = traced
+
+
 def disposable_host():
     """Refuse to run anywhere but a disposable Docker host."""
     hosted = os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted'
@@ -109,7 +134,9 @@ def prepare_images(run):
         run.cleanup.append(lambda: sh('docker', 'rm', '-f', '-v', 'vlyntro-test-registry', check=False))
     network = ['--network', os.environ['BUILD_NETWORK']] if os.environ.get('BUILD_NETWORK') else []
     sh('docker', 'build', '-q', *network, '--build-arg', f'BASE={base}', '-t', f'{REGISTRY}/reference-crm:ci', str(ROOT / 'ops/reference-crm'))
-    sh('docker', 'push', '-q', f'{REGISTRY}/reference-crm:ci')
+    # A cached build can finish before the freshly started registry listens: retry the push until it answers.
+    wait('test registry', lambda: subprocess.run(['docker', 'push', '-q', f'{REGISTRY}/reference-crm:ci'],
+                                                  capture_output=True, timeout=300).returncode == 0, 60, 2)
     vps_base = os.environ.get('VPS_BASE', base)
     sh('docker', 'build', '-q', *network, '--build-arg', f'BASE={vps_base}', '-t', 'vlyntro-test-vps', str(ROOT / 'ops/test-vps'))
     images = {'app': digest(f'{REGISTRY}/reference-crm:ci'), 'postgres': 'postgres:17-alpine@' + digest('postgres:17-alpine').split('@')[1],
@@ -151,6 +178,7 @@ def container_ip(name):
 
 def main(base):
     runtime.DOCKER_SOCKET = 'unix://' + docker_socket()  # The in-process agents use the same daemon as the test.
+    trace_docker()
     run = Run(base)
     try:
         scenario(run, base)
@@ -167,6 +195,7 @@ def scenario(run, base):
     service = executor.build(state, access, None, state / 'backups', operations=False, local=False)
     socket_dir = base / 'sockets'
     socket_dir.mkdir(mode=0o755)
+    socket_dir.chmod(0o755)  # mkdir's mode is masked by the umask (0077 on the Mac worker).
     agent_socket = socket_dir / 'agent.sock'
     server = executor.serve(agent_socket, executor.AgentRequestHandler, service)
     agent_socket.chmod(0o666)  # The containerised test VPS runs its agent as an unprivileged user.
@@ -264,6 +293,7 @@ def scenario(run, base):
     step('Register the newly purchased VPS and let Deploy bootstrap it over SSH')
     vps_root = base / 'vps-root'  # Bind-mounted at the same path so the host daemon and the VPS agree.
     vps_root.mkdir(mode=0o755)
+    vps_root.chmod(0o755)  # mkdir's mode is masked by the umask (0077 on the Mac worker).
     run.cleanup.append(lambda: shutil.rmtree(vps_root, ignore_errors=True))
     vps = f'vlyntro-e2e-vps-{SUFFIX}'
     request('register', host='northwind-vps', label='Northwind production', environment='production', provider='SSD Nodes',

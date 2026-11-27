@@ -120,6 +120,7 @@ def write(path, text, mode=0o640):
     temporary = path.with_name(f'.{path.name}.{secrets.token_hex(4)}')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
+        os.fchmod(fd, mode)  # Explicit: the agent's umask is 077, but the proxy must read site files.
         with os.fdopen(fd, 'w') as stream:
             stream.write(text)
             stream.flush()
@@ -339,6 +340,7 @@ def provision(agent, command, rule):
         teardown_files(agent, section, project, volumes=True)
         raise
     return {'project': project, 'profile': instance['profile'], 'hostnames': instance.get('hostnames', {}),
+            'activation': instance.get('activation', 'active'),
             'fingerprint': approved, 'package': f'{manifest["name"]}@{manifest["version"]}', 'jobs': results,
             'egress': 'blocked' if instance['profile'] == 'demo' else 'allowed', 'gate': bool(gate),
             'detail': f'{project} is running {manifest["title"]} {manifest["version"]}'}
@@ -378,6 +380,8 @@ def route(agent, command, rule):
     instance = package.check_instance(manifest, {**instance, 'hostnames': hostnames})
     login = opened(agent, command['args'].get('login'), {'job': command['job'], 'purpose': 'login'})
     gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])} if login else None
+    if command['args'].get('rotate') and login and manifest['login']['mode'] == 'password':
+        run_job(section, command['project'], manifest, instance, generated, 'create-login', login)
     write(directory / 'instance.json', json.dumps(instance, indent=1, sort_keys=True))
     render_files(agent, section, command['project'], manifest, instance, generated, {})
     remember(agent, command['project'], manifest, instance, fingerprint(section, command['project'], manifest))
@@ -530,3 +534,69 @@ def prepare_transfer(section, project):
     name = f'{project}_vlyntro-transfer'
     runtime.docker('run', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data',
                    '--entrypoint', '/bin/chmod', helper_image(section), '1777', '/data', timeout=60)
+
+
+# Transfers through the controller relay ------------------------------------
+
+def transfer_out(agent, command, rule):
+    """Pack a volume, encrypt it for the named recipients only, and upload the ciphertext."""
+    import tempfile
+    import relay
+    section = agent.policy()['packages']
+    args = command['args']
+    _, manifest, _, _ = load(section, command['project'])
+    recipients = args.get('recipients') or []
+    if not recipients or len(recipients) > 4:
+        raise ControlError('A transfer needs one to four recipients')
+    context = {'transfer': args['key'], 'volume': args['volume'], 'project': command['project']}
+    with tempfile.TemporaryDirectory(dir=agent.work_dir) as scratch:
+        plain, sealed = Path(scratch, 'plain.tar'), Path(scratch, 'sealed.vault')
+        files = pack(section, command['project'], manifest, args['volume'], plain)
+        with open(plain, 'rb') as source, open(sealed, 'wb') as target:
+            result = vault.encrypt_stream(source, target, recipients, context)
+        plain.unlink()
+        uploaded = relay.upload(agent, args['key'], sealed)
+    return {'files': files, 'plain_sha256': result['plain_sha256'], 'cipher_sha256': uploaded,
+            'cipher_bytes': result['cipher_bytes'], 'detail': f'Sent {len(files)} file(s), {result["cipher_bytes"]} bytes encrypted'}
+
+
+def transfer_in(agent, command, rule):
+    """Download, authenticate and decrypt with this agent's key, then extract and verify every file."""
+    import tempfile
+    import relay
+    section = agent.policy()['packages']
+    args = command['args']
+    _, manifest, _, _ = load(section, command['project'])
+    context = {'transfer': args['key'], 'volume': args['volume'], 'project': args['source_project']}
+    with tempfile.TemporaryDirectory(dir=agent.work_dir) as scratch:
+        sealed, plain = Path(scratch, 'sealed.vault'), Path(scratch, 'plain.tar')
+        relay.download(agent, args['key'], sealed, args['cipher_sha256'])
+        with open(sealed, 'rb') as source, open(plain, 'wb') as target:
+            result = vault.decrypt_stream(source, target, agent.identity.box, context=context)
+        if result['plain_sha256'] != args['plain_sha256']:
+            raise ControlError('Decrypted transfer does not match the source checksum')
+        if args['volume'] == 'vlyntro-transfer':
+            prepare_transfer(section, command['project'])
+        verified = unpack(section, command['project'], manifest, args['volume'], plain, args['files'])
+    return {'files': len(verified), 'detail': f'Received and verified {len(verified)} file(s)'}
+
+
+def dns_check(agent, command, rule):
+    """Resolve hostnames from this server. Read-only; used to gate a controlled DNS cutover."""
+    import socket
+    expected = set(command['args'].get('expected', []))
+    results = {}
+    for host in command['args'].get('hostnames', [])[:8]:
+        if not package.HOSTNAME.fullmatch(str(host)):
+            raise ControlError('Invalid hostname')
+        try:
+            addresses = sorted({item[4][0] for item in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
+        except OSError:
+            addresses = []
+        results[host] = {'addresses': addresses, 'ready': bool(addresses) and set(addresses) <= expected}
+    return {'dns': results, 'ready': all(item['ready'] for item in results.values()),
+            'detail': ', '.join(f'{host}: {"ready" if item["ready"] else "not yet"}' for host, item in results.items())}
+
+
+ACTIONS.update({'transfer-out': transfer_out, 'transfer-in': transfer_in, 'dns-check': dns_check})
+PACKAGE_ACTIONS.update({'transfer-out', 'transfer-in', 'dns-check'})

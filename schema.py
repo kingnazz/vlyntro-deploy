@@ -86,12 +86,38 @@ PHASE_3 = [
     '''CREATE TABLE IF NOT EXISTS budgets (
         name TEXT PRIMARY KEY, memory INTEGER NOT NULL, note TEXT NOT NULL, position INTEGER NOT NULL
     )''',
-    '''CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, server TEXT NOT NULL, kind TEXT NOT NULL,
-        owner TEXT NOT NULL, environment TEXT NOT NULL, status TEXT NOT NULL, budget TEXT NOT NULL,
-        domains TEXT NOT NULL DEFAULT '[]', spec TEXT NOT NULL DEFAULT '{}', expires TEXT NOT NULL DEFAULT '',
-        created INTEGER NOT NULL, updated INTEGER NOT NULL, delete_after INTEGER NOT NULL DEFAULT 0,
-        UNIQUE (server, name)
+    '''CREATE TABLE IF NOT EXISTS templates (
+        name TEXT NOT NULL, version TEXT NOT NULL, title TEXT NOT NULL, manifest TEXT NOT NULL, digest TEXT NOT NULL,
+        status TEXT NOT NULL, actor TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (name, version)
+    )''',
+    '''CREATE TABLE IF NOT EXISTS customers (
+        id TEXT PRIMARY KEY, company TEXT NOT NULL, contact TEXT NOT NULL, email TEXT NOT NULL, stage TEXT NOT NULL,
+        crm_ref TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL
+    )''',
+    'CREATE UNIQUE INDEX IF NOT EXISTS customer_ref ON customers(crm_ref) WHERE crm_ref != \'\'',
+    '''CREATE TABLE IF NOT EXISTS instances (
+        id TEXT PRIMARY KEY, customer TEXT NOT NULL, server TEXT NOT NULL, project TEXT NOT NULL, kind TEXT NOT NULL,
+        template TEXT NOT NULL, version TEXT NOT NULL, status TEXT NOT NULL, hostnames TEXT NOT NULL DEFAULT '{}',
+        spec TEXT NOT NULL DEFAULT '{}', expires_at INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
+        updated INTEGER NOT NULL, job TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', UNIQUE (server, project)
+    )''',
+    '''CREATE TABLE IF NOT EXISTS reveals (
+        id TEXT PRIMARY KEY, instance TEXT NOT NULL, purpose TEXT NOT NULL, sealed TEXT NOT NULL, actor TEXT NOT NULL,
+        created INTEGER NOT NULL, expires INTEGER NOT NULL, revealed INTEGER NOT NULL DEFAULT 0
+    )''',
+    '''CREATE TABLE IF NOT EXISTS crm_events (
+        id TEXT PRIMARY KEY, received INTEGER NOT NULL, type TEXT NOT NULL, customer TEXT NOT NULL,
+        detail TEXT NOT NULL, status TEXT NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS promotions (
+        id TEXT PRIMARY KEY, customer TEXT NOT NULL, source TEXT NOT NULL, destination_server TEXT NOT NULL,
+        destination_project TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, stages TEXT NOT NULL,
+        data TEXT NOT NULL DEFAULT '{}', actor TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS onboarding (
+        server TEXT PRIMARY KEY, method TEXT NOT NULL, public_key TEXT NOT NULL, private_key TEXT NOT NULL,
+        host_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, steps TEXT NOT NULL DEFAULT '[]',
+        created INTEGER NOT NULL, updated INTEGER NOT NULL
     )''',
     '''CREATE TABLE IF NOT EXISTS backup_policies (
         server TEXT NOT NULL, project TEXT NOT NULL, schedule TEXT NOT NULL, retention TEXT NOT NULL,
@@ -121,7 +147,8 @@ PHASE_3 = [
     'CREATE INDEX IF NOT EXISTS project_releases ON releases(server, project, at)',
     '''CREATE TABLE IF NOT EXISTS blobs (
         key TEXT PRIMARY KEY, server TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
-        created INTEGER NOT NULL, expires INTEGER NOT NULL
+        created INTEGER NOT NULL, expires INTEGER NOT NULL, readers TEXT NOT NULL DEFAULT '[]',
+        chunks INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, limit_bytes INTEGER NOT NULL DEFAULT 0
     )''',
     'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
 ]

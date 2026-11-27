@@ -140,7 +140,8 @@ def job_view(executor, actor, operator, request):
 
 def install(executor, state_dir):
     executor.views.update(fleet=fleet_view, server=server_view, job=job_view)
-    executor.operator_routes.update({'enroll-code': issue_code, 'remote-logs': remote_logs})
+    executor.operator_routes.update({'enroll-code': issue_code, 'remote-logs': remote_logs,
+                                     'server-update': lambda executor, actor, request: executor.fleet.update(actor, request)})
     for action in REMOTE_COMPOSE:
         executor.job_actions.setdefault(action, {'timeout': 900 if action != 'backup' else 1800})
     executor.job_actions['logs'] = {'timeout': 120}
@@ -159,8 +160,11 @@ def install(executor, state_dir):
 
 def _modules():
     """Feature modules installed after the fleet core."""
+    import lifecycle
+    import onboarding
+    import promotion
     import resources
-    return [resources]
+    return [resources, lifecycle, promotion, onboarding]
 
 
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')

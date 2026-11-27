@@ -6,6 +6,7 @@ ID, enforces per-route size limits and forwards the body unchanged. It holds
 no state and no keys: agent envelopes and GitHub OIDC tokens are verified by
 the controller.
 """
+import base64
 import json
 import os
 import re
@@ -16,7 +17,8 @@ from access import ASSERTION_HEADER, TEAM
 
 ROUTES = {'/v1/agent': ('agent', 'envelope', 24 * 1024 * 1024),
           '/v1/enroll': ('enroll', 'request', 64 * 1024),
-          '/v1/release': ('external:release', 'request', 64 * 1024)}
+          '/v1/release': ('external:release', 'request', 64 * 1024),
+          '/v1/crm-events': ('external:crm-event', 'raw', 64 * 1024)}
 REPLY_LIMIT = 24 * 1024 * 1024
 CLIENT_ID = re.compile(r'[A-Za-z0-9._-]{8,128}')
 
@@ -106,11 +108,16 @@ class Handler(BaseHTTPRequestHandler):
                 or len(self.headers.get_all('Content-Length', [])) != 1
                 or self.headers.get_content_type() != 'application/json'):
             return self.reply(400, {'error': 'Invalid request'})
-        try:
-            body = json.loads(self.rfile.read(length))
-        except ValueError:
-            return self.reply(400, {'error': 'Invalid JSON'})
-        message = {'type': kind, key: body}
+        raw = self.rfile.read(length)
+        if key == 'raw':
+            # Signed webhooks are verified over the exact bytes, so they are forwarded unparsed.
+            message = {'type': kind, 'raw': base64.b64encode(raw).decode(),
+                       'signature': self.headers.get('Vlyntro-Signature', '')[:300]}
+        else:
+            try:
+                message = {'type': kind, key: json.loads(raw)}
+            except ValueError:
+                return self.reply(400, {'error': 'Invalid JSON'})
         if kind == 'external:release':
             authorization = self.headers.get('Authorization', '')
             message['token'] = authorization[7:] if authorization.startswith('Bearer ') else ''

@@ -117,9 +117,9 @@ class Store:
             self.record(db, row, 'queued')
         return job
 
-    def enqueue(self, actor, server, project, action, args, detail=''):
-        """Queue a pre-approved system job (scheduled backups and restore tests)."""
-        job = secrets.token_hex(16)
+    def enqueue(self, actor, server, project, action, args, detail='', job=None):
+        """Queue a job approved by the operator's own click or by a schedule they configured."""
+        job = job or secrets.token_hex(16)
         with self.connection(write=True) as db:
             row = dict(id=job, actor=actor, server=server, project=project, action=action)
             try:
@@ -224,6 +224,7 @@ class Executor:
         self.operator_routes = {}
         self.job_actions = {}
         self.ticks = []
+        self.pumps = []
         if fleet is not None:
             fleet.completions.setdefault('archive', lambda db, job, status, result: finish_archive(db, job, status, result))
             fleet.completions.setdefault('restore', lambda db, job, status, result: finish_archive(db, job, status, result))
@@ -248,9 +249,13 @@ class Executor:
             if not self.local or not self.operations or action not in actions_for(project, self.local_rules().get(project, {})):
                 raise ControlError('This action is unavailable for the selected project')
             return
+        spec = self.job_actions.get(action, {})
+        if spec.get('capability'):
+            # Actions on projects that do not exist yet (provisioning) are checked against server capabilities.
+            spec['capability'](self, server, project)
+            return
         if action not in self.remote_actions(server, project):
             raise ControlError('This action is unavailable for the selected project')
-        spec = self.job_actions.get(action, {})
         if spec.get('check'):
             spec['check'](self, server, project)
 
@@ -285,7 +290,7 @@ class Executor:
             if not NAME.fullmatch(project) or project not in self.local_rules():
                 raise ControlError('Review the source Compose project on the host before saving a migration plan')
             return self.store.migration(actor, project, value('destination'))
-        if route in self.operator_routes:
+        if route in self.operator_routes and not route.startswith('external:'):
             return self.operator_routes[route](self, actor, request)
         raise ControlError('Unknown executor request')
 
@@ -342,7 +347,7 @@ class Executor:
             self.permitted(row['project'], row['action'], server)
             if spec.get('controller'):
                 result = spec['controller'](self, row)
-                self.store.finish(row, 'succeeded', result.pop('detail', ''), result)
+                self.finish(row, 'succeeded', result.pop('detail', ''), result)
                 return True
             if server != LOCAL:
                 with self.store.connection(write=True) as db:
@@ -357,15 +362,24 @@ class Executor:
             rule = self.local_rules()[row['project']]
             result = execute(row['project'], rule, row['action'], row['id'], self.backup_dir, archive)
         except OutcomeUnknown as error:
-            self.store.finish(row, 'needs review', str(error))
+            self.finish(row, 'needs review', str(error))
         except ControlError as error:
-            self.store.finish(row, 'failed', str(error))
+            self.finish(row, 'failed', str(error))
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-            self.store.finish(row, 'needs review', 'The executor could not verify the outcome. Check the workload.')
+            self.finish(row, 'needs review', 'The executor could not verify the outcome. Check the workload.')
         else:
             detail = 'Backup ' + result['backup'] if 'backup' in result else result.get('image', '')
-            self.store.finish(row, 'succeeded', detail, result)
+            self.finish(row, 'succeeded', detail, result)
         return True
+
+    def finish(self, row, status, detail='', result=None):
+        """Finish a job the controller resolved itself and tell observers, as agent results do."""
+        self.store.finish(row, status, detail, result)
+        if self.fleet is not None and self.fleet.observers:
+            with self.store.connection(write=True) as db:
+                job = db.execute('SELECT * FROM jobs WHERE id=?', (row['id'],)).fetchone()
+                for observer in self.fleet.observers:
+                    observer(db, job, status, result or {})
 
     def tick(self):
         """Periodic housekeeping: command expiry, schedules, rollups, alerts."""
@@ -384,7 +398,16 @@ class Executor:
                 except (OSError, ValueError, sqlite3.Error, ControlError) as error:
                     print(f'controller tick failed: {type(error).__name__}', flush=True)
             if not self.run_job():
+                self.pump()
                 stop.wait(1)
+
+    def pump(self):
+        """Cheap per-iteration steps that advance multi-stage plans."""
+        for step in self.pumps:
+            try:
+                step(self)
+            except (OSError, ValueError, KeyError, sqlite3.Error, ControlError) as error:
+                print(f'controller pump failed: {type(error).__name__}: {str(error)[:120]}', flush=True)
 
     def agent_request(self, message):
         """Messages from agents and the gateway. Never carries an operator identity."""

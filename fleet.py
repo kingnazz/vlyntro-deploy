@@ -39,6 +39,8 @@ def presence(row, at=None):
         return 'revoked'
     if row['status'] != 'enrolled':
         return 'pending enrollment'
+    if not row['last_seen']:
+        return 'awaiting first report'
     age = at - row['last_seen']
     return 'online' if age <= ONLINE_WINDOW else 'stale' if age <= STALE_WINDOW else 'offline'
 
@@ -121,6 +123,7 @@ class Fleet:
         self.identity = identity
         self.telemetry_hooks = []
         self.completions = {}
+        self.observers = []
 
     @property
     def fingerprint(self):
@@ -157,6 +160,34 @@ class Fleet:
                               'pending enrollment', f'{environment} · {details[0] or "provider not set"}')
         return host
 
+    def update(self, actor, fields):
+        """Edit registration details, e.g. the address the provider sends after purchase."""
+        host = text(fields.get('host'), 63, SERVER_ID)
+        changes = {}
+        if fields.get('address'):
+            address = text(fields.get('address'), 45)
+            try:
+                parsed = ipaddress.ip_address(address)
+            except ValueError as error:
+                raise ControlError('Enter a valid IPv4 or IPv6 address') from error
+            if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
+                raise ControlError('Enter the server’s routable address')
+            changes['address'] = address
+        if fields.get('hostname'):
+            changes['hostname'] = text(fields.get('hostname'), 253, HOSTNAME)
+        for key, limit in (('label', 60), ('provider', 40), ('location', 60), ('purpose', 160)):
+            if fields.get(key):
+                changes[key] = text(fields.get(key), limit)
+        if not changes:
+            raise ControlError('Nothing to update')
+        with self.store.connection(write=True) as db:
+            if db.execute(f'UPDATE servers SET {", ".join(f"{key}=?" for key in changes)} WHERE host=?',
+                          (*changes.values(), host)).rowcount != 1:
+                raise ControlError('Server not found')
+            self.store.record(db, dict(id=host, actor=actor, server=host, project=host, action='server details'),
+                              'updated', ', '.join(f'{key}={value}' for key, value in changes.items()))
+        return host
+
     def issue_code(self, actor, host):
         code = protocol.enrollment_code()
         with self.store.connection(write=True) as db:
@@ -180,9 +211,10 @@ class Fleet:
             if db.execute('SELECT 1 FROM servers WHERE sign_key=?', (request['sign_key'],)).fetchone():
                 raise ProtocolError('Agent key is already enrolled')
             # Single use: the verifier is cleared in the same transaction.
+            # Presence starts at the first signed report, not at enrollment.
             db.execute('''UPDATE servers SET status='enrolled', sign_key=?, box_key=?, verifier='', code_expires=0,
-                          enrolled=?, last_seen=?, last_seq=0 WHERE host=?''',
-                       (request['sign_key'], request['box_key'], now(), now(), agent))
+                          enrolled=?, last_seen=0, last_seq=0 WHERE host=?''',
+                       (request['sign_key'], request['box_key'], now(), agent))
             self.store.record(db, dict(id=agent, actor='agent:' + agent, server=agent, project=agent, action='enroll'),
                               'enrolled', 'Agent key ' + protocol.fingerprint(request['sign_key']))
         return {'server': agent, 'controller_key': self.identity.sign_public, 'controller_box_key': self.identity.box_public}
@@ -336,6 +368,8 @@ class Fleet:
                 hook = self.completions.get(job['action'])
                 if hook:
                     hook(db, job, status, payload)
+                for observer in self.observers:
+                    observer(db, job, status, payload)
 
     def sweep(self, at=None):
         """Fail undelivered commands and hold silent ones for review."""
@@ -358,3 +392,5 @@ class Fleet:
                     hook = self.completions.get(job['action'])
                     if hook:
                         hook(db, job, status, {})
+                    for observer in self.observers:
+                        observer(db, job, status, {})

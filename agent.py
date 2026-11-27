@@ -37,7 +37,7 @@ SELF_ACTIONS = {'backup-offsite', 'resources', 'logs', 'restore-test'}
 COMPOSE_ACTIONS = {'start', 'stop', 'restart', 'redeploy', 'backup', 'archive', 'restore'}
 EXTENDED_ACTIONS = {'logs', 'resources', 'release', 'backup-offsite', 'restore-test', 'migrate-inspect',
                     'migrate-export', 'migrate-import', 'migrate-activate', 'suspend', 'resume', 'delete',
-                    'provision', 'route', 'job', 'go-live', 'upgrade', 'teardown', 'transfer-out', 'transfer-in'}
+                    'provision', 'route', 'job', 'go-live', 'upgrade', 'teardown', 'transfer-out', 'transfer-in', 'dns-check'}
 KNOWN_ACTIONS = COMPOSE_ACTIONS | EXTENDED_ACTIONS
 ENVIRONMENTS = ('production', 'staging', 'development', 'protected')
 HEX64 = re.compile(r'[a-f0-9]{64}')
@@ -274,6 +274,7 @@ class Agent:
         self.send_lock = threading.Lock()
         self.run_lock = threading.Lock()
         self.sizes, self.sizes_at = {}, 0
+        self.refresh = False
         self.actions = dict.fromkeys(COMPOSE_ACTIONS, compose_action)
         self.actions['logs'] = logs_action
         import instances
@@ -384,6 +385,8 @@ class Agent:
             except Exception:
                 status, detail, result = 'needs review', 'The agent could not verify the outcome. Check the workload.', {}
             self.finish(command, status, detail, result)
+            if command['action'] in ('provision', 'teardown', 'route', 'go-live'):
+                self.refresh = True  # Report the changed project set now rather than at the next interval.
 
     def finish(self, command, status, detail, result=None):
         with self.state.journal() as db:
@@ -395,8 +398,8 @@ class Agent:
         last = 0
         while not stop.is_set():
             try:
-                if time.monotonic() - last >= telemetry_every:
-                    last = time.monotonic()
+                if time.monotonic() - last >= telemetry_every or self.refresh:
+                    last, self.refresh = time.monotonic(), False
                     self.telemetry()
                 else:
                     self.poll()

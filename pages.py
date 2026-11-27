@@ -1033,7 +1033,10 @@ def backup_detail(data, token, operator):
                   f'{recover}</details>')
     return (f'<section class="hero"><p class="crumb"><a href="/backups">Backups</a></p><h1>{esc(name)}</h1>'
             f'<p class="lede">{esc(project)} on {esc(server)}. Encrypted in its own repository on the Synology; its server can add '
-            f'recovery points but never delete them.</p>{status(protection({"policy": policy, "latest": latest}))}{actions}</section>'
+            f'recovery points but never delete them.</p>{status(protection({"policy": policy, "latest": latest}))}'
+            + (f'<p class="backup-problem" role="status">{policy["failures"]} failed attempt{"s" if policy["failures"] != 1 else ""}. '
+               f'Last error: {esc(policy.get("detail") or "not recorded")}</p>' if policy.get('failures') else '')
+            + f'{actions}</section>'
             f'<section class="panel"><dl class="facts">{dl}</dl></section>'
             f'<section class="band"><h2>Recovery points</h2>{table}</section>'
             '<section class="band"><h2>Restore tests</h2><p>Each test restores into a throwaway database with no network, then compares every '

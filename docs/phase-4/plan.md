@@ -42,3 +42,29 @@ socket.
 4. Recovery onto a new server, controller self-backup and restore, secondary S3 copy.
 5. Monitoring and notifications, then the console.
 6. Acceptance test in CI, Synology runbook, security review and DR runbook.
+
+## Status
+
+| Requirement | Status | Evidence |
+| --- | --- | --- |
+| Restic with an append-only REST server on the Synology | Built | `ops/synology/`, `backup_registrar.py`; isolation attacks in `ops/verify-backups.py` |
+| Private connectivity through Tailscale | Designed and documented | Tags, grants and policy tests in the [Synology runbook](runbook-synology.md#3-tailscale-approval). Not exercised in CI: tests use a private Docker network |
+| Independent repositories and credentials per customer | Built | One NAS account, repository and password per instance |
+| PostgreSQL-native database backups | Built | `pg_dump --format=custom`, exact row counts from the dump |
+| Configuration, secrets and volume backups | Built | Package files, generated and supplied secrets, gate, named volumes |
+| Automatic policy assignment at provisioning | Built | Production instances are protected when provisioned |
+| Configurable frequency and retention | Built | Per instance and as defaults |
+| Monitoring, storage use and failure notifications | Built | Overdue, failure, restore-test, unexpected-snapshot and storage alerts; signed webhook |
+| Manual backup and restore | Built | Console and `backup-now`, `backup-restore` routes |
+| Automated isolated restore testing | Built | Scheduled; database restored with no network, every table count compared |
+| Pre-deployment and pre-migration recovery points | Built | go-live, resources, route, export, import, transfer-in, teardown, restore |
+| Full recovery onto a new server | Built | `backup-recover`; credentials rotated afterwards |
+| Controller self-backup and disaster recovery | Built | Daily self-backup; `python backups.py restore-controller` |
+| Separate privileged maintenance credentials | Built | Maintenance listener with its own account, controller only |
+| Optional secondary S3-compatible destination | Built | `restic copy` by the controller; tested against moto's S3 API |
+| Backup management interface | Built | Backups overview and instance pages, desktop and iPhone |
+| Synology runbook | Written | Steps marked **[verify]** depend on the NAS model and DSM version |
+
+Not covered: the live audit of the existing ArcSales backups (needs the SSH connection), real Tailscale and
+Synology hardware, and adopting ArcSales (not yet a package; see the
+[integration specification](synology-integration-spec.md#adopting-arcsales-before-it-is-packaged)).

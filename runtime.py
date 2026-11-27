@@ -17,21 +17,43 @@ PROTECTED = {'caddy', 'summitcrm', 'vlyntro-crm', 'vlyntro-deploy-preview', 'vly
 PINNED_IMAGE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}')
 MAX_BACKUP = 128 * 1024 * 1024
 MAX_BACKUP_REPOSITORY = 1024 ** 3
+SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+# Resolved once from a fixed search path: the binary never depends on an environment a caller supplies.
+DOCKER = shutil.which('docker', path=SAFE_PATH) or '/usr/bin/docker'
+# Names that change how the Docker CLI process itself behaves. Callers (and package manifests) may not set them.
+RESERVED_ENV = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD', 'TMPDIR', 'TMP', 'TEMP', 'IFS', 'ENV',
+                'BASH_ENV', 'CDPATH', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'NO_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                'SSL_CERT_FILE', 'SSL_CERT_DIR', 'GODEBUG', 'GOMAXPROCS', 'GOGC', 'GOMEMLIMIT', 'GOTRACEBACK', 'GOENV',
+                'GOFLAGS', 'GOROOT', 'GOPATH'}
+RESERVED_PREFIXES = ('LC_', 'LD_', 'DOCKER_', 'COMPOSE_', 'BUILDKIT_', 'BUILDX_', 'XDG_', 'OTEL_')
+
+
+def reserved_env(name):
+    name = str(name).upper()
+    return name in RESERVED_ENV or name.startswith(RESERVED_PREFIXES)
 
 
 def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False, input=None, extra_env=None):
     """Cap both stdout size and total command duration. Never return CLI errors.
 
-    ``input`` is written to stdin and ``extra_env`` is visible only to this
-    process, so secrets passed with ``compose run -e NAME`` never appear in argv.
+    ``input`` (bytes, or an open file passed straight through as stdin) feeds the
+    command. ``extra_env`` is visible only to this process, so secrets passed with
+    ``compose run -e NAME`` never appear in argv. The CLI never inherits this
+    process's environment: it would carry the agent's own credentials into
+    Compose interpolation.
     """
-    env = {key: value for key, value in os.environ.items() if not key.startswith(('COMPOSE_', 'DOCKER_'))}
-    env.update(extra_env or {})
-    env['LC_ALL'] = 'C'
-    with subprocess.Popen(('docker', '--host', 'unix:///var/run/docker.sock', *args), env=env,
-                          stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
-        if input is not None:
+    env = {'PATH': SAFE_PATH, 'LC_ALL': 'C'}
+    if os.environ.get('HOME'):
+        env['HOME'] = os.environ['HOME']  # The CLI's registry credentials live here.
+    for name, value in (extra_env or {}).items():
+        if reserved_env(name) or not isinstance(value, str):
+            raise ControlError(f'{name} cannot be passed to a container')
+        env[name] = value
+    streamed = input is not None and hasattr(input, 'fileno')
+    with subprocess.Popen((DOCKER, '--host', 'unix:///var/run/docker.sock', *args), env=env,
+                          stdin=input if streamed else subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
+        if input is not None and not streamed:
             try:
                 child.stdin.write(input)
             finally:

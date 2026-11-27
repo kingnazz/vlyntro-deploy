@@ -181,8 +181,14 @@ def run_stage(executor, plan, actor):
         recipients = [lifecycle.box_key(executor, plan['destination_server'])]
         if lifecycle.setting_recovery(executor):
             recipients.append(lifecycle.setting_recovery(executor))
-        enqueue(executor, plan, key, actor, *source, 'transfer-out',
-                {'volume': 'vlyntro-transfer', 'key': transfer, 'recipients': recipients}, 'Encrypting and sending')
+        try:
+            enqueue(executor, plan, key, actor, *source, 'transfer-out',
+                    {'volume': 'vlyntro-transfer', 'key': transfer, 'recipients': recipients}, 'Encrypting and sending')
+        except ControlError:
+            # The pump retries every second; an unused reservation would otherwise fill the relay within seconds.
+            with executor.store.connection(write=True) as db:
+                executor.relay.discard(db, transfer)
+            raise
     elif key == 'provision':
         manifest = lifecycle.template(executor, data['template'], data['version'])
         demo = lifecycle.instance_row(executor, data['source_instance'])
@@ -194,6 +200,8 @@ def run_stage(executor, plan, actor):
         sealed = lifecycle.seal_for(lifecycle.box_key(executor, plan['destination_server']), login, job, 'login')
         instance_id = secrets.token_hex(8)
         with executor.store.connection(write=True) as db:
+            # A retry after a failed provision replaces that attempt's row instead of colliding with it.
+            db.execute("DELETE FROM instances WHERE server=? AND project=? AND kind='production' AND status='failed'", target)
             db.execute("INSERT INTO instances VALUES (?,?,?,?,'production',?,?,'provisioning','{}',?,0,?,?,?,'')",
                        (instance_id, plan['customer'], *target, manifest['name'], manifest['version'],
                         json.dumps({'branding': instance['branding'], 'modules': instance['modules'], 'gate': False,
@@ -229,7 +237,9 @@ def observe(db, job, status, result):
     """Record the outcome of any job that belongs to a promotion stage."""
     for row in db.execute("SELECT id FROM promotions WHERE status='in progress'").fetchall():
         plan = load(db, row['id'])
-        item = next((entry for entry in plan['stages'] if entry.get('job') == job['id'] and entry['status'] == 'running'), None)
+        # A stage the sweep failed as "needs review" still completes if the agent later reports success.
+        item = next((entry for entry in plan['stages'] if entry.get('job') == job['id']
+                     and (entry['status'] == 'running' or (entry['status'] == 'failed' and status == 'succeeded'))), None)
         if item is None:
             continue
         output = (result or {}).get('output', {})
@@ -330,13 +340,17 @@ def select(executor, actor, request):
     with executor.store.connection(write=True) as db:
         fresh = load(db, plan['id'])
         fresh['data']['scopes'] = scopes
-        if not preview and fresh['data'].get('preview_scopes') == scopes:
+        counted = stage(fresh, 'selection')['status'] == 'waiting' and 'preview' in fresh['data']
+        if not preview and fresh['data'].get('preview_scopes') == scopes and counted:
             mark(fresh, 'selection', 'done', 'Approved: ' + ', '.join(scopes) + '. Synthetic demo records are always excluded.')
             lifecycle.audit(executor, db, actor, plan['destination_server'], plan['destination_project'], 'promotion',
                             'data approved', ', '.join(scopes))
             save(db, fresh)
             return plan['id']
+        if not preview:
+            raise ControlError('Count what would move with this selection first, then approve it')
         fresh['data']['preview_scopes'] = scopes
+        fresh['data'].pop('preview', None)
         save(db, fresh)
     data = plan['data']
     enqueue(executor, plan, 'selection', actor, data['source_server'], data['source_project'], 'job',
@@ -463,6 +477,16 @@ def rollback(executor, actor, request):
     if str(request.get('confirmation', '')).strip() != phrase:
         raise ControlError(f'Type {phrase} to roll back')
     data = plan['data']
+    busy = []  # Active jobs only: a domain stage waiting for DNS must not block a rollback.
+    with executor.store.connection() as db:
+        for server, project in ((plan['destination_server'], plan['destination_project']),
+                                (data['source_server'], data['source_project'])):
+            if db.execute("SELECT 1 FROM jobs WHERE server=? AND project=? AND status IN ('queued','running','dispatched','needs review')",
+                          (server, project)).fetchone():
+                busy.append(project)
+    if busy:
+        # Rolling back under a running stage would let it finish afterwards, for example a go-live.
+        raise ControlError('Wait for the running work to finish before rolling back: ' + ', '.join(busy))
     jobs = []
     if data.get('production_instance'):
         production = lifecycle.instance_row(executor, data['production_instance'])
@@ -473,6 +497,8 @@ def rollback(executor, actor, request):
     if demo['status'] in ('retired', 'suspended'):
         jobs.append(executor.store.enqueue(actor, data['source_server'], data['source_project'], 'resume', {},
                                            'Rollback: resuming the demo'))
+    if None in jobs:
+        raise ControlError('Rollback could not be queued; nothing was changed. Try again in a moment.')
     with executor.store.connection(write=True) as db:
         fresh = load(db, plan['id'])
         fresh['status'] = 'rolled back'

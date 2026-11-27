@@ -149,7 +149,7 @@ def validate(manifest):
         check(isinstance(job, dict) and not set(job) - {'image', 'command', 'env', 'timeout'}, f'job {name} has unsupported keys')
         check(job.get('image') in images, f'job {name} must reference a key in images')
         argv(job.get('command'), f'job {name} command')
-        check(isinstance(job.get('env', {}), dict) and all(ENV_NAME.fullmatch(k) and isinstance(v, str) and SAFE_VALUE.fullmatch(v)
+        check(isinstance(job.get('env', {}), dict) and all(ENV_NAME.fullmatch(k) and not runtime.reserved_env(k) and isinstance(v, str) and SAFE_VALUE.fullmatch(v)
                                                           for k, v in job.get('env', {}).items()), f'job {name}: invalid env')
         for value in job.get('env', {}).values():
             for placeholder in PLACEHOLDER.findall(value):
@@ -175,6 +175,7 @@ def validate(manifest):
     check(isinstance(env, dict) and len(env) <= 80, 'invalid env')
     for name, entry in env.items():
         check(ENV_NAME.fullmatch(name) and isinstance(entry, dict), f'invalid env name {name}')
+        check(not runtime.reserved_env(name), f'{name} is reserved for the host and cannot be set by a package')
         sources = [key for key in ('value', 'generate', 'supply') if key in entry]
         check(len(sources) == 1, f'env {name} needs exactly one of value, generate or supply')
         check(not set(entry) - {'value', 'demo', 'generate', 'supply', 'profiles', 'secret', 'label', 'required'},
@@ -384,7 +385,8 @@ def render(manifest, instance, edge_network):
               f'  edge: {{external: true, name: "{edge_network}"}}\n', 'volumes:\n']
     names = (['database'] if manifest.get('database') else []) + list(manifest['volumes']) + ['vlyntro-transfer']
     lines += [f'  {name}: {{}}\n' for name in names]
-    return ''.join(lines)
+    # Compose interpolates ${...} from the CLI's environment; nothing here relies on it, so every $ is literal.
+    return ''.join(lines).replace('$', '$$')
 
 
 def upstream(manifest, instance):

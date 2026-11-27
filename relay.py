@@ -67,8 +67,7 @@ class Relay:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            complete = 0
-            digest = ''
+            complete, digest, mismatch = 0, '', False
             if body.get('final') is True:
                 hasher = hashlib.sha256()
                 for number in range(index + 1):
@@ -77,10 +76,15 @@ class Relay:
                 if digest != body.get('sha256'):
                     shutil.rmtree(directory, ignore_errors=True)
                     db.execute('UPDATE blobs SET chunks=0, bytes=0 WHERE key=?', (key,))
-                    raise ControlError('Transfer checksum mismatch; upload again')
-                complete = 1
-            db.execute('UPDATE blobs SET chunks=?, bytes=bytes+?, complete=?, sha256=? WHERE key=?',
-                       (index + 1, len(data), complete, digest, key))
+                    mismatch = True
+                else:
+                    complete = 1
+            if not mismatch:
+                db.execute('UPDATE blobs SET chunks=?, bytes=bytes+?, complete=?, sha256=? WHERE key=?',
+                           (index + 1, len(data), complete, digest, key))
+        if mismatch:
+            # Raised after the transaction commits, so the reset sticks and the upload can start again.
+            raise ControlError('Transfer checksum mismatch; upload again')
         return {'stored': index}
 
     def get(self, agent, body):

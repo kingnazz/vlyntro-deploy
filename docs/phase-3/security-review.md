@@ -75,7 +75,41 @@ secrets on a command line: job secrets travel in the environment of a single
 | Promotion stages could stall when a controller-side failure skipped observers, or when a new project was not yet reported. | Controller outcomes notify observers; the pump waits for the destination's report. |
 | The agent's `umask 077` made proxy site files unreadable to a capability-less Caddy. | File modes are set explicitly. |
 
+## Independent review of the agent side
+
+A second reviewer read `agent.py`, `instances.py`, `package.py`, `relay.py`,
+`runtime.py`, `promotion.py` and `onboarding.py` against the threat model above,
+with "a hostile package manifest" and "a compromised controller" as the main
+attackers. All fixes have regression tests in `test_hardening.py`, and fixes 4
+and 13 are also exercised on real containers by the acceptance test.
+
+| # | Severity | Finding | Resolution |
+| --- | --- | --- | --- |
+| 1 | Critical | Manifest job env could set `PATH` (and `LD_*`, `DOCKER_*`, …) for the host's Docker CLI, which was started by bare name, so a package could run a program of its choosing as the agent user. | Docker runs by absolute path with a fixed `PATH`; process-level names are refused by `runtime.docker` and by manifest validation. |
+| 2 | High | The access-gate user name from the controller was written into the Caddyfile unchecked, so a newline could add proxy directives. | Agent-side `[a-z0-9-]{1,32}` check; `site()` re-validates the gate and every hostname. |
+| 3 | High | Compose interpolated `$` in manifest commands and health checks from the CLI's environment, which carried the agent's own service token. | The CLI no longer inherits the agent's environment, and every `$` in rendered Compose files is literal. |
+| 4 | High | Resume and route dropped the demo access gate unless a login came with the command; a password rotation on production added one. | The gate is kept on the server (`gate.json`, 0600) and reused; a rotation keeps an existing gate and never adds one. Verified with pause and resume on real containers. |
+| 5 | Medium | A route after go-live re-rendered without the operator-supplied production keys. | Supplied values are kept beside `app.env` (same exposure) and reused by later renders. |
+| 6 | Medium | Teardown swallowed a failed `compose down` and forgot the project; the transfer volume (job-only profile) was never removed. | Strict teardown keeps the registry entry until Docker confirms; `down` includes the jobs profile; provision refuses a name with leftover containers or volumes. Found a real leftover in testing. |
+| 7 | Medium | A lost final result was never resent, so the job stayed in review and a later success was discarded. | The agent journal resends unacknowledged results; the controller accepts a definitive result over the sweep's guess until an operator acknowledges it. |
+| 8 | Medium | A transfer stage that could not be queued leaked a 4 GiB relay reservation every second. | The reservation is discarded when queuing fails. |
+| 9 | Medium | Retrying a failed production provision collided with the failed instance row forever. | The failed row is replaced. |
+| 10 | Medium | Receiving a transfer read the whole archive into the agent's 192 MB memory limit. | The archive file is streamed to Docker as stdin. |
+| 11 | Medium | One unexpected exception stopped the controller worker; a hung bootstrap kept its SSH key. | The worker and pumps survive any exception; bootstrap erases its key in all outcomes; restarted controller jobs are held for review. |
+| 12 | Low | Rollback reported success when its jobs could not be queued, and could race an in-flight go-live. | Rollback refuses while either project has active work and fails if nothing could be queued. |
+| 13 | Low | The data selection could be approved before (or after a failed) dry run; old export files could travel. | Approval requires a finished count of the same scopes; the transfer volume is emptied before each export and receive. |
+| 14 | Low | A compromised controller can add its own key as a transfer recipient. | Design limit, accepted (see below). |
+| 15 | Low | Relay checksum reset was rolled back; route accepted empty hostnames and restarted before the proxy validated; console teardown could not pass the agent's confirmation; the certificate email reached the Caddyfile unchecked. | Each fixed. |
+
 ## Residual risks and gaps (not built in this phase)
+
+- **Compromised controller and transfers.** Transfer recipients come from the
+  controller, so a compromised controller could read customer data in transit.
+  Pinning the allowed recovery keys in each agent's local policy would narrow
+  this; until then the controller's identity key is the crown jewel.
+- **Phase 2 projects and file races.** For root-policy (non-packaged) projects,
+  Compose re-reads the project files between the fingerprint check and `up`.
+  Keep those files root-owned and not writable by other users.
 
 - **Offsite backups.** Policies are created when a customer goes live, but the
   encrypted offsite executor and restore tests are not built. Until they are,

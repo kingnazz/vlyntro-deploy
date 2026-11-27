@@ -201,6 +201,16 @@ def scenario(run, base):
     status, page = https(caddy_a, host, '/', gate, cookie=cookie)
     assert status == 200 and 'Northwind Glass' in page and '<b id="customers">5</b>' in page, page
     print('   gate 401 for anonymous; operator-revealed login signs in; 5 synthetic customers; outbound disabled')
+    demo_status = lambda: request('customers')['customers'][0]['instances'][0]['status']
+    wait('demo reported by its agent', lambda: demo['project'] in service.fleet.policy('vlyntro-core-01'), 60)
+    request('demo-suspend', instance=demo['instance'])
+    wait('demo paused', lambda: demo_status() == 'suspended', 120)
+    assert https(caddy_a, host)[0] == 503, 'A paused demo shows the paused notice'
+    request('demo-resume', instance=demo['instance'])
+    wait('demo resumed', lambda: demo_status() == 'active', 180)
+    assert https(caddy_a, host)[0] == 401, 'Resuming must restore the access gate'
+    assert https(caddy_a, host, '/', gate, cookie=cookie)[0] == 200, 'The same login still opens the resumed demo'
+    print('   paused shows a notice; resumed keeps the access gate and the same login')
     web = sh('docker', 'ps', '-q', '--filter', f'label=com.docker.compose.project={demo["project"]}',
              '--filter', 'label=com.docker.compose.service=web')
     egress = subprocess.run(['docker', 'exec', web, 'python3', '-c', "import urllib.request;urllib.request.urlopen('http://1.1.1.1',timeout=4)"],
@@ -286,6 +296,11 @@ def scenario(run, base):
     plan = request('promotion-start', instance=demo['instance'], server='northwind-vps', mode='selective',
                    owner_email='dana@northwind.example')
     request('promotion-select', plan=plan, **{'scope.configuration': 'on', 'scope.customer': 'on'})
+    try:
+        request('promotion-select', plan=plan, confirm='on', **{'scope.configuration': 'on', 'scope.customer': 'on'})
+        raise AssertionError('A selection must not be approved before its count finishes')
+    except executor.ControlError as error:
+        assert 'Count what would move' in str(error), error
     view = wait('selection preview', lambda: (lambda p: p if p['stages'][1]['status'] == 'waiting' else None)(request('promotion', plan=plan)), 120)
     print('   preview counts:', view['stages'][1]['evidence']['counts'])
     request('promotion-select', plan=plan, confirm='on', **{'scope.configuration': 'on', 'scope.customer': 'on'})

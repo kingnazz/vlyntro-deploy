@@ -218,7 +218,11 @@ class PromotionTests(unittest.TestCase):
             self.h.request('promotion-approve', plan=plan, confirmation='go live')
         with self.assertRaisesRegex(ControlError, 'Type ROLLBACK'):
             self.h.request('promotion-rollback', plan=plan, confirmation='rollback')
-        self.h.request('promotion-rollback', plan=plan, confirmation='ROLLBACK crm-northwind-glass')
+        with self.assertRaisesRegex(ControlError, 'Wait for the running work'):
+            self.h.request('promotion-rollback', plan=plan, confirmation='ROLLBACK crm-northwind-glass')
+        with self.h.executor.store.connection(write=True) as db:
+            db.execute("UPDATE jobs SET status='succeeded' WHERE status IN ('queued','running','dispatched')")
+        self.h.request('promotion-rollback', plan=plan, confirmation=' ROLLBACK crm-northwind-glass ')
         self.assertEqual(self.h.request('promotion', plan=plan)['status'], 'rolled back')
 
 

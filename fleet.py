@@ -356,9 +356,19 @@ class Fleet:
             command = db.execute('SELECT * FROM commands WHERE id=? AND server=?', (str(body.get('command')), agent)).fetchone()
             if command is None:
                 raise ProtocolError('Unknown command')
+            job = db.execute('SELECT * FROM jobs WHERE id=?', (command['job'],)).fetchone()
+            late = (command['status'] == 'needs review' and status in ('succeeded', 'failed') and job is not None
+                    and job['status'] == 'needs review' and job['command'] == command['id'])
+            if late:
+                # The agent was out of touch, not wrong: its journal outcome replaces the sweep's guess.
+                db.execute('UPDATE commands SET status=?, finished=? WHERE id=?', (status, now(), command['id']))
+                db.execute('UPDATE jobs SET status=?, updated=?, detail=?, result=? WHERE id=?',
+                           (status, now(), 'Reported late: ' + detail, json.dumps(payload), job['id']))
+                self.store.record(db, job, status, 'Agent reported the outcome late: ' + detail)
+                self._completed(db, job, status, payload)
+                return
             if command['status'] in FINAL or command['status'] == 'cancelled':
                 return  # Duplicate report after redelivery.
-            job = db.execute('SELECT * FROM jobs WHERE id=?', (command['job'],)).fetchone()
             if status == 'started':
                 db.execute("UPDATE commands SET status='started' WHERE id=?", (command['id'],))
                 if job and job['status'] == 'dispatched':
@@ -370,11 +380,14 @@ class Fleet:
                 db.execute('UPDATE jobs SET status=?, updated=?, detail=?, result=? WHERE id=?',
                            (status, now(), detail, json.dumps(payload), job['id']))
                 self.store.record(db, job, status, detail)
-                hook = self.completions.get(job['action'])
-                if hook:
-                    hook(db, job, status, payload)
-                for observer in self.observers:
-                    observer(db, job, status, payload)
+                self._completed(db, job, status, payload)
+
+    def _completed(self, db, job, status, payload):
+        hook = self.completions.get(job['action'])
+        if hook:
+            hook(db, job, status, payload)
+        for observer in self.observers:
+            observer(db, job, status, payload)
 
     def sweep(self, at=None):
         """Fail undelivered commands and hold silent ones for review."""

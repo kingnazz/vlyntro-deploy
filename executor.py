@@ -150,7 +150,9 @@ class Store:
 
     def recover_interrupted(self):
         with self.connection(write=True) as db:
-            rows = db.execute("SELECT * FROM jobs WHERE status='running' AND server=?", (LOCAL,)).fetchall()
+            # Local and controller-run jobs (no agent command); agent jobs are reconciled by the fleet sweep.
+            rows = db.execute("SELECT * FROM jobs WHERE status='running' AND (server=? OR COALESCE(command, '')='')",
+                              (LOCAL,)).fetchall()
             for row in rows:
                 detail = 'Executor stopped during the action. Check the workload before acknowledging.'
                 db.execute("UPDATE jobs SET status='needs review', updated=?, detail=? WHERE id=?",
@@ -367,6 +369,8 @@ class Executor:
             self.finish(row, 'failed', str(error))
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             self.finish(row, 'needs review', 'The executor could not verify the outcome. Check the workload.')
+        except Exception as error:  # noqa: BLE001 - one bad job must never stop every later job.
+            self.finish(row, 'needs review', f'Unexpected {type(error).__name__}. Check the workload before acknowledging.')
         else:
             detail = 'Backup ' + result['backup'] if 'backup' in result else result.get('image', '')
             self.finish(row, 'succeeded', detail, result)
@@ -397,7 +401,12 @@ class Executor:
                     self.tick()
                 except (OSError, ValueError, sqlite3.Error, ControlError) as error:
                     print(f'controller tick failed: {type(error).__name__}', flush=True)
-            if not self.run_job():
+            try:
+                busy = self.run_job()
+            except Exception as error:  # noqa: BLE001 - the worker thread must survive anything.
+                print(f'controller job loop failed: {type(error).__name__}', flush=True)
+                busy = False
+            if not busy:
                 self.pump()
                 stop.wait(1)
 
@@ -406,7 +415,7 @@ class Executor:
         for step in self.pumps:
             try:
                 step(self)
-            except (OSError, ValueError, KeyError, sqlite3.Error, ControlError) as error:
+            except Exception as error:  # noqa: BLE001 - one plan's defect must not stop the others.
                 print(f'controller pump failed: {type(error).__name__}: {str(error)[:120]}', flush=True)
 
     def agent_request(self, message):

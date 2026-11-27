@@ -28,6 +28,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import lifecycle
 import protocol
@@ -111,6 +112,8 @@ def script(server, code, settings, controller_fingerprint, controller_url, steps
                      '    cap_drop: [ALL]\n    cap_add: [NET_BIND_SERVICE]\n    security_opt: ["no-new-privileges:true"]\n'
                      'volumes: {data: {}, config: {}}\n')
     # Internal TLS (a local CA) is for staging and isolated test servers that cannot complete public ACME.
+    if settings.get('tls') != 'internal' and not re.fullmatch(r'[A-Za-z0-9._%+-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,24}', settings['acme_email']):
+        raise ControlError('The certificate email setting is not a plain address')
     tls = '\tlocal_certs\n\tskip_install_trust\n' if settings.get('tls') == 'internal' else f'\temail {settings["acme_email"]}\n'
     caddyfile = '{\n' + tls + '}\nimport /etc/caddy/sites/*.caddy\n'
     unit = ('[Unit]\nDescription=Vlyntro Deploy agent\nAfter=docker.service network-online.target\nRequires=docker.service\n\n'
@@ -316,15 +319,22 @@ def bootstrap(executor, job):
         command = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}',
                    '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15',
                    '-i', str(key), '-p', str(pinned['port']), f'root@{host}', 'bash -s']
-        result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=1800)
-    steps = [line.split()[1] for line in result.stdout.splitlines() if line.startswith('VLYNTRO-STEP ')]
-    ok = result.returncode == 0 and 'VLYNTRO-BOOTSTRAP-OK' in result.stdout
-    with executor.store.connection(write=True) as db:
-        # The bootstrap key is single-use whatever the outcome; a retry issues a fresh one.
-        db.execute('UPDATE onboarding SET private_key=?, status=?, steps=?, updated=? WHERE server=?',
-                   ('', 'bootstrapped' if ok else 'bootstrap failed', json.dumps([{'completed': steps}]), now(), server))
-        lifecycle.audit(executor, db, job['actor'], server, server, 'onboarding', 'bootstrapped' if ok else 'bootstrap failed',
-                        ', '.join(steps))
+        stdout, stderr, ok = '', 'The SSH session did not finish within 30 minutes', False
+        try:
+            result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=1800)
+            stdout, stderr = result.stdout, result.stderr
+            ok = result.returncode == 0 and 'VLYNTRO-BOOTSTRAP-OK' in stdout
+        except (subprocess.TimeoutExpired, OSError) as error:
+            stderr = stderr if isinstance(error, subprocess.TimeoutExpired) else 'The SSH client could not run'
+        finally:
+            steps = [line.split()[1] for line in stdout.splitlines() if line.startswith('VLYNTRO-STEP ')]
+            with executor.store.connection(write=True) as db:
+                # The bootstrap key is single-use whatever the outcome, including a timeout; a retry issues a fresh one.
+                db.execute('UPDATE onboarding SET private_key=?, status=?, steps=?, updated=? WHERE server=?',
+                           ('', 'bootstrapped' if ok else 'bootstrap failed', json.dumps([{'completed': steps}]), now(), server))
+                lifecycle.audit(executor, db, job['actor'], server, server, 'onboarding', 'bootstrapped' if ok else 'bootstrap failed',
+                                ', '.join(steps))
+    result = SimpleNamespace(stdout=stdout, stderr=stderr)
     if not ok:
         tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
         raise ControlError('Bootstrap stopped after ' + (steps[-1] if steps else 'connecting') + ': ' + ' / '.join(tail)[:300])
@@ -365,9 +375,14 @@ def save_settings(executor, actor, request):
             raise ControlError('Images must be pinned by digest')
     if 'controller_url' in update and not re.fullmatch(r'https://[a-z0-9.-]+|unix:/[A-Za-z0-9/._-]+', update['controller_url']):
         raise ControlError('Use the agents hostname, e.g. https://agents.vlyntro.com')
+    # The email is written into the proxy configuration of every server, so it is held to a plain address.
+    if 'acme_email' in update and not re.fullmatch(r'[A-Za-z0-9._%+-]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,24}', update['acme_email']):
+        raise ControlError('Enter a plain email address for certificate notices')
     registries = lifecycle.text(request, 'registries', 300)
     if registries:
         update['registries'] = [item.strip() for item in registries.split(',') if item.strip()]
+        if not all(re.fullmatch(r'[a-z0-9.-]+(?::[0-9]{1,5})?/[a-z0-9./_-]*', item) for item in update['registries']):
+            raise ControlError('Registries are image prefixes such as ghcr.io/kingnazz/')
     steps = request.get('steps')
     if isinstance(steps, str) and steps:
         update['steps'] = [item for item in steps.split() if item in STEPS]

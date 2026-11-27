@@ -23,6 +23,8 @@ from control import ControlError
 
 PACKAGE_ACTIONS = {'provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'upgrade', 'teardown'}
 BCRYPT = re.compile(r'\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}')
+# The gate user is written into the proxy configuration, so it is held to a strict shape on the agent.
+GATE_USER = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
 EDGE_PREFIX = 'vlyntro-edge-'
 JOB_RESULT_LIMIT = 64 * 1024
 
@@ -207,8 +209,37 @@ def hash_gate(section, password):
     return value
 
 
+def new_gate(section, login):
+    user = str(login.get('gate_user') or 'demo')
+    if not GATE_USER.fullmatch(user):
+        raise ControlError('The access gate user name is not allowed')
+    return {'user': user, 'hash': hash_gate(section, login['password'])}
+
+
+def saved_gate(directory):
+    """The gate in force for this project, kept on the server so resume and route never drop it."""
+    path = directory / 'gate.json'
+    if not path.exists():
+        return None
+    gate = json.loads(path.read_text())
+    if not (GATE_USER.fullmatch(str(gate.get('user', ''))) and BCRYPT.fullmatch(str(gate.get('hash', '')))):
+        raise ControlError('The stored access gate is invalid; rotate the login to replace it')
+    return gate
+
+
+def save_gate(directory, gate):
+    if gate:
+        write(directory / 'gate.json', json.dumps(gate), 0o600)
+    else:
+        (directory / 'gate.json').unlink(missing_ok=True)
+
+
 def site(project, hostnames, upstream, profile, gate=None, paused=False):
     names = ', '.join(sorted(set(hostnames.values())))
+    if not names or not all(package.HOSTNAME.fullmatch(name) for name in hostnames.values()):
+        raise ControlError('A route needs at least one valid hostname')
+    if gate and not (GATE_USER.fullmatch(gate['user']) and BCRYPT.fullmatch(gate['hash'])):
+        raise ControlError('The access gate is invalid')
     lines = [f'# Managed by Vlyntro Deploy for {project}. Do not edit; changes are overwritten.\n', f'{names} {{\n',
              '\tencode zstd gzip\n', '\theader {\n', '\t\tStrict-Transport-Security "max-age=31536000"\n',
              '\t\tX-Content-Type-Options "nosniff"\n', '\t\t-Server\n']
@@ -256,8 +287,14 @@ def load(section, project):
     return directory, manifest, instance, generated
 
 
-def render_files(agent, section, project, manifest, instance, generated, supplied):
+def render_files(agent, section, project, manifest, instance, generated, supplied=None):
+    """supplied=None keeps the production values saved at go-live; a dict replaces them."""
     directory = project_dir(section, project)
+    stored = directory / 'supplied.json'
+    if supplied is None:
+        supplied = json.loads(stored.read_text()) if stored.exists() else {}
+    elif supplied:
+        write(stored, json.dumps(supplied), 0o600)  # Same exposure as app.env, which already holds them.
     env = package.environment(manifest, instance, generated, supplied)
     write(directory / 'generated.json', json.dumps(generated), 0o600)
     write(directory / 'app.env', package.env_file(env), 0o600)
@@ -308,6 +345,8 @@ def provision(agent, command, rule):
         raise ControlError('A project with this name already exists on the server')
     if len(registry) >= section['max_projects']:
         raise ControlError('This server has reached its packaged project limit')
+    if leftovers(project):
+        raise ControlError('Docker still has containers or volumes for this project name. Remove them before reusing it.')
     login = opened(agent, args.get('login'), {'job': command['job'], 'purpose': 'login'})
     supplied = opened(agent, args.get('supplied'), {'job': command['job'], 'purpose': 'supplied'})
     ensure_images(manifest, section['registries'])
@@ -329,15 +368,14 @@ def provision(agent, command, rule):
         if login and manifest['login']['mode'] == 'password':
             results['create-login'] = run_job(section, project, manifest, instance, generated, 'create-login', login)
         start(section, project, manifest)
-        gate = None
-        if args.get('gate') and login:
-            gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])}
+        gate = new_gate(section, login) if args.get('gate') and login else None
+        save_gate(directory, gate)
         if section.get('caddy') and instance.get('hostnames'):
             apply_route(section, project, site(project, instance['hostnames'], package.upstream(manifest, instance),
                                                instance['profile'], gate))
     except Exception:
-        # Leave nothing half-provisioned: containers, networks, files and the registry entry go.
-        teardown_files(agent, section, project, volumes=True)
+        # Leave nothing half-provisioned. If Docker cannot stop it, the registry entry stays so the name is not reused.
+        teardown_files(agent, section, project, volumes=True, strict=False)
         raise
     return {'project': project, 'profile': instance['profile'], 'hostnames': instance.get('hostnames', {}),
             'activation': instance.get('activation', 'active'),
@@ -346,49 +384,76 @@ def provision(agent, command, rule):
             'detail': f'{project} is running {manifest["title"]} {manifest["version"]}'}
 
 
-def teardown_files(agent, section, project, volumes):
+def leftovers(project):
+    """Containers or volumes Docker still holds under this Compose project name."""
+    label = f'label=com.docker.compose.project={project}'
+    containers = runtime.docker('ps', '--all', '--quiet', '--filter', label, timeout=30).split()
+    volumes = runtime.docker('volume', 'ls', '--quiet', '--filter', label, timeout=30).split()
+    return containers + volumes
+
+
+def teardown_files(agent, section, project, volumes, strict=True):
+    """Stop and remove a project. Files and the registry entry go only once Docker confirms the stop,
+    so a failed teardown never leaves running containers outside every policy."""
     directory = project_dir(section, project)
     if (directory / 'compose.yaml').exists():
         try:
-            compose(section, project, 'down', '--remove-orphans', *(['--volumes'] if volumes else []), '--timeout', '20',
-                    timeout=120)
-        except ControlError:
-            pass
+            # --profile jobs: the transfer volume belongs only to the job services, and down skips inactive profiles.
+            compose(section, project, '--profile', 'jobs', 'down', '--remove-orphans', *(['--volumes'] if volumes else []),
+                    '--timeout', '20', timeout=120)
+        except ControlError as error:
+            if strict:
+                raise ControlError('Stopping the project failed; nothing was removed. Check the server and try again.') from error
+            return False
     if section.get('caddy'):
         try:
             apply_route(section, project, None)
         except ControlError:
-            pass
+            if strict:
+                raise
         try:
             runtime.docker('network', 'disconnect', EDGE_PREFIX + project, section['caddy']['container'], timeout=30)
         except ControlError:
-            pass
+            pass  # Already disconnected.
     try:
         runtime.docker('network', 'rm', EDGE_PREFIX + project, timeout=30)
     except ControlError:
-        pass
+        pass  # Already removed.
+    if strict and volumes and leftovers(project):
+        raise ControlError('Docker still reports containers or volumes for this project; it was kept in the registry')
     shutil.rmtree(directory, ignore_errors=True)
     registry = agent.packages.load()
     registry.pop(project, None)
     agent.packages.save(registry)
+    return True
 
 
 def route(agent, command, rule):
     section = agent.policy()['packages']
     directory, manifest, instance, generated = load(section, command['project'])
     hostnames = command['args'].get('hostnames', instance.get('hostnames', {}))
+    rotate = bool(command['args'].get('rotate'))
     instance = package.check_instance(manifest, {**instance, 'hostnames': hostnames})
+    if not hostnames and not rotate:
+        raise ControlError('A route needs at least one hostname')
     login = opened(agent, command['args'].get('login'), {'job': command['job'], 'purpose': 'login'})
-    gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])} if login else None
-    if command['args'].get('rotate') and login and manifest['login']['mode'] == 'password':
+    gate = saved_gate(directory)
+    if login and gate:
+        gate = new_gate(section, login)  # A rotation keeps the gate on with the new password; it never adds one.
+    text = None
+    if section.get('caddy') and hostnames:
+        text = site(command['project'], hostnames, package.upstream(manifest, instance), instance['profile'], gate,
+                    paused=command['args'].get('paused', False))
+        apply_route(section, command['project'], text)  # Validated by the proxy before anything else changes.
+    save_gate(directory, gate)
+    if rotate and login and manifest['login']['mode'] == 'password':
         run_job(section, command['project'], manifest, instance, generated, 'create-login', login)
     write(directory / 'instance.json', json.dumps(instance, indent=1, sort_keys=True))
-    render_files(agent, section, command['project'], manifest, instance, generated, {})
+    render_files(agent, section, command['project'], manifest, instance, generated)
     remember(agent, command['project'], manifest, instance, fingerprint(section, command['project'], manifest))
     start(section, command['project'], manifest)
-    apply_route(section, command['project'], site(command['project'], hostnames, package.upstream(manifest, instance),
-                                                  instance['profile'], gate, paused=command['args'].get('paused', False)))
-    return {'hostnames': hostnames, 'detail': 'Route updated for ' + ', '.join(sorted(hostnames.values()))}
+    names = ', '.join(sorted(hostnames.values())) or 'no hostname yet'
+    return {'hostnames': hostnames, 'detail': ('Login rotated; route ' if rotate else 'Route updated for ') + names}
 
 
 def suspend(agent, command, rule):
@@ -404,8 +469,7 @@ def resume(agent, command, rule):
     section = agent.policy()['packages']
     directory, manifest, instance, _ = load(section, command['project'])
     start(section, command['project'], manifest)
-    login = opened(agent, command['args'].get('login'), {'job': command['job'], 'purpose': 'login'})
-    gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])} if login else None
+    gate = saved_gate(directory)  # Resuming restores exactly the gate the project had.
     if section.get('caddy') and instance.get('hostnames'):
         apply_route(section, command['project'], site(command['project'], instance['hostnames'],
                                                       package.upstream(manifest, instance), instance['profile'], gate))
@@ -420,7 +484,7 @@ def job(agent, command, rule):
     _, manifest, instance, generated = load(section, command['project'])
     scopes = [scope for scope in command['args'].get('scopes', []) if scope in ('configuration', 'customer')]
     if name in ('export', 'import'):
-        prepare_transfer(section, command['project'])
+        prepare_transfer(section, command['project'], clear=name == 'export')
     extra = {'VLYNTRO_SCOPES': ','.join(scopes), 'VLYNTRO_EXCLUDE': 'synthetic',
              'VLYNTRO_DRY_RUN': 'true' if command['args'].get('dry_run') else 'false'}
     result = run_job(section, command['project'], manifest, instance, generated, name, extra=extra)
@@ -521,7 +585,7 @@ def unpack(section, project, manifest, volume, source, expected):
     with open(source, 'rb') as stream:
         runtime.docker('run', '-i', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data',
                        '--entrypoint', '/bin/tar', helper_image(section), '-C', '/data', '-xf', '-',
-                       timeout=1800, input=stream.read())
+                       timeout=1800, input=stream)  # Streamed: archives can be far larger than the agent's memory.
     actual = file_manifest(section, name)
     missing = [path for path, digest in expected.items() if actual.get(path) != digest]
     if missing:
@@ -529,9 +593,15 @@ def unpack(section, project, manifest, volume, source, expected):
     return actual
 
 
-def prepare_transfer(section, project):
-    """The transfer volume is private to the project; make it writable for the app's own (non-root) user."""
+def prepare_transfer(section, project, clear=False):
+    """The transfer volume is private to the project; make it writable for the app's own (non-root) user.
+
+    clear=True empties it first, so files from an earlier, wider export can never travel with a new one."""
     name = f'{project}_vlyntro-transfer'
+    if clear:
+        runtime.docker('run', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data', '--entrypoint', '/bin/sh',
+                       helper_image(section), '-c', 'rm -rf /data/* /data/.[!.]* /data/..?*; chmod 1777 /data', timeout=120)
+        return
     runtime.docker('run', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data',
                    '--entrypoint', '/bin/chmod', helper_image(section), '1777', '/data', timeout=60)
 
@@ -576,7 +646,7 @@ def transfer_in(agent, command, rule):
         if result['plain_sha256'] != args['plain_sha256']:
             raise ControlError('Decrypted transfer does not match the source checksum')
         if args['volume'] == 'vlyntro-transfer':
-            prepare_transfer(section, command['project'])
+            prepare_transfer(section, command['project'], clear=True)
         verified = unpack(section, command['project'], manifest, args['volume'], plain, args['files'])
     return {'files': len(verified), 'detail': f'Received and verified {len(verified)} file(s)'}
 

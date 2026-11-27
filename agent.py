@@ -156,7 +156,9 @@ class State:
             db.execute('''CREATE TABLE IF NOT EXISTS commands (
                 id TEXT PRIMARY KEY, job TEXT NOT NULL, action TEXT NOT NULL, project TEXT NOT NULL,
                 status TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
-                detail TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '{}')''')
+                detail TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '{}', reported INTEGER NOT NULL DEFAULT 0)''')
+            if 'reported' not in {row[1] for row in db.execute('PRAGMA table_info(commands)')}:
+                db.execute('ALTER TABLE commands ADD COLUMN reported INTEGER NOT NULL DEFAULT 0')
 
     @contextlib.contextmanager
     def journal(self):
@@ -345,11 +347,24 @@ class Agent:
         self.handle(self.send('poll', {}).get('commands', []))
 
     def report(self, command, status, detail='', result=None):
-        """Best effort: the journal is authoritative and redelivery re-reports the outcome."""
+        """Best effort. The journal is authoritative: a final result is resent until the controller accepts it."""
         try:
             self.send('result', {'command': command['id'], 'status': status, 'detail': detail[:500], 'result': result or {}})
         except (ControlError, OSError, ValueError):
-            pass
+            return False
+        if status in FINAL:
+            with self.state.journal() as db:
+                db.execute('UPDATE commands SET reported=1 WHERE id=?', (command['id'],))
+        return True
+
+    def resend(self, horizon=7 * 86400):
+        """Final results the controller never acknowledged, for example after a network drop mid-report."""
+        with self.state.journal() as db:
+            rows = db.execute('SELECT * FROM commands WHERE reported=0 AND finished>? AND status IN (?,?,?) ORDER BY finished LIMIT 8',
+                              (int(time.time()) - horizon, *FINAL)).fetchall()
+        for row in rows:
+            if not self.report({'id': row['id']}, row['status'], row['detail'], json.loads(row['result'])):
+                break
 
     def handle(self, commands):
         for command in commands[:8]:
@@ -401,6 +416,7 @@ class Agent:
                 if time.monotonic() - last >= telemetry_every or self.refresh:
                     last, self.refresh = time.monotonic(), False
                     self.telemetry()
+                    self.resend()
                 else:
                     self.poll()
             except (ControlError, OSError, ValueError) as error:

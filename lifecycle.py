@@ -480,8 +480,10 @@ def install(executor, state_dir):
         'external:crm-event': crm_event})
     executor.job_actions['provision'] = {'capability': capable, 'timeout': 1800}
     executor.job_actions['route'] = {'timeout': 600}
-    for action in ('suspend', 'resume', 'job', 'go-live', 'teardown', 'transfer-out', 'transfer-in', 'dns-check'):
+    for action in ('suspend', 'resume', 'job', 'go-live', 'transfer-out', 'transfer-in', 'dns-check'):
         executor.job_actions.setdefault(action, {'timeout': 1800})
+    # The operator's typed confirmation at the controller becomes the agent's own DELETE confirmation.
+    executor.job_actions['teardown'] = {'timeout': 1800, 'build': lambda _, db, row, args: {**args, 'confirm': f'DELETE {row["project"]}'}}
     executor.fleet.completions['provision'] = provisioned
     executor.fleet.completions['suspend'] = instance_finished('suspended')
     executor.fleet.completions['resume'] = instance_finished('active')

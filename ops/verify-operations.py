@@ -16,7 +16,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import executor
 import runtime
 
-DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
+
+def local_daemon():
+    # Only a local daemon: the system socket, or the runner's own rootless socket. Never a remote context.
+    host = os.environ.get('DOCKER_HOST', 'unix:///var/run/docker.sock')
+    if not host.startswith('unix://'):
+        sys.exit(f'Run this rehearsal against a local Docker daemon, not {host}.')
+    return host
+
+
+DOCKER = ['docker', '--host', local_daemon()]
+runtime.DOCKER_SOCKET = DOCKER[2]  # The executor under test uses the same daemon.
 PG = 'postgres:17-alpine'
 UTILS = 'busybox:1.37'
 OPERATOR = 'ci-operator@example.test'
@@ -27,9 +37,16 @@ def docker(*args, **options):
                           timeout=180, **options).stdout
 
 
+def ensure_image(image):
+    if subprocess.run([*DOCKER, 'image', 'inspect', image], capture_output=True).returncode:
+        docker('pull', image)
+
+
 def database_ready(target):
+    # Ask over TCP: the image's init server listens only on the Unix socket and answers ready
+    # before POSTGRES_DB exists. Only the final server, started after init, opens TCP.
     for _ in range(45):
-        if subprocess.run([*DOCKER, 'exec', target, 'pg_isready', '-U', 'fixture', '-d', 'fixture'],
+        if subprocess.run([*DOCKER, 'exec', target, 'pg_isready', '-h', '127.0.0.1', '-U', 'fixture', '-d', 'fixture'],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return
         time.sleep(1)
@@ -44,8 +61,8 @@ def run(path):
     scratch_volume = target + '-uploads'
     composefile = path / 'compose.yaml'
     compose = lambda *args: docker(*runtime.command_prefix(project, [str(composefile)]), *args)
-    docker('pull', PG)
-    docker('pull', UTILS)
+    for image in (PG, UTILS):
+        ensure_image(image)
     _, image = docker('image', 'inspect', '--format', '{{index .RepoDigests 0}}', UTILS).decode().strip().split('@')
     digest = f'busybox@{image}'
     composefile.write_text(f'''
@@ -158,7 +175,9 @@ volumes:
 
 
 if __name__ == '__main__':
-    if os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('VLYNTRO_RUNNER_ENVIRONMENT') != 'github-hosted':
-        sys.exit('Run this rehearsal on a GitHub-hosted runner with a disposable Docker daemon.')
+    hosted = os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('VLYNTRO_RUNNER_ENVIRONMENT') == 'github-hosted'
+    if not hosted and os.getenv('VLYNTRO_DISPOSABLE_DOCKER') != '1':
+        sys.exit('Run this rehearsal on a disposable Docker daemon: a GitHub-hosted runner, or set '
+                 'VLYNTRO_DISPOSABLE_DOCKER=1 (the Mac Studio worker sets it).')
     with tempfile.TemporaryDirectory() as directory:
         run(Path(directory).resolve())

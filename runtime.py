@@ -19,11 +19,14 @@ MAX_BACKUP = 128 * 1024 * 1024
 MAX_BACKUP_REPOSITORY = 1024 ** 3
 
 
+DOCKER_SOCKET = 'unix:///var/run/docker.sock'
+
+
 def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False):
     """Cap both stdout size and total command duration. Never return CLI errors."""
     env = {key: value for key, value in os.environ.items() if not key.startswith(('COMPOSE_', 'DOCKER_'))}
     env['LC_ALL'] = 'C'
-    with subprocess.Popen(('docker', '--host', 'unix:///var/run/docker.sock', *args), env=env,
+    with subprocess.Popen(('docker', '--host', DOCKER_SOCKET, *args), env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
         chunks = []

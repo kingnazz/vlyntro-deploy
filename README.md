@@ -86,15 +86,7 @@ recovery checks.
 
 ## CI
 
-GitHub-hosted Linux validates every PR and main branch push, including an
-isolated Docker build and HTTPS authentication test. The same Python suite
-can run on the existing Mac Studio Linux ARM64 VM. The optional manual
-Mac Studio job is restricted to an owner dispatch of `main` and requires an
-online repository-scoped runner with the
-`vlyntro-deploy-mac-studio-linux-arm64` label plus `MAC_STUDIO_CI=true`.
-The existing Mac registrations are scoped to other repositories, and the
-Studio's operating limit is two active runner jobs. Activate the workflow
-only once a slot and an isolated repository registration are available.
+The dedicated Mac Studio Linux ARM64 worker runs unit tests, the HTTPS preview, the Access check and the Compose recovery rehearsal using rootless Docker. The repository-scoped runner uses the label `vlyntro-deploy-mac-studio-linux-arm64`. Only trusted repository changes run. Jobs queue when the worker is offline.
 
 ## Phase 2
 

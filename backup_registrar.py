@@ -101,6 +101,7 @@ def read_users(path):
 def write_users(path, users):
     temporary = path.with_name(path.name + '.tmp')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    os.fchmod(fd, 0o640)  # Exactly 0640 whatever the umask (the CI worker runs with 0077).
     with os.fdopen(fd, 'w') as stream:
         stream.write(''.join(f'{name}:{value}\n' for name, value in sorted(users.items())))
         stream.flush()

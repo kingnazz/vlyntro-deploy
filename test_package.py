@@ -137,7 +137,8 @@ class InstanceTests(unittest.TestCase):
         section = {'root': '/nonexistent-root', 'prefixes': ['demo-'], 'registries': ['localhost:5000/'],
                    'actions': ['provision'], 'max_projects': 5}
         fake = SimpleNamespace(policy=lambda: {'packages': section}, packages=SimpleNamespace(load=dict, save=lambda data: None))
-        with patch('instances.ensure_images'), patch('pathlib.Path.mkdir'), \
+        # No Docker daemon is needed: the leftover check is stubbed like the image check.
+        with patch('instances.ensure_images'), patch('instances.leftovers', return_value=False), patch('pathlib.Path.mkdir'), \
                 patch('instances.render_files', side_effect=ControlError('boom')), \
                 patch('instances.teardown_files') as cleanup, self.assertRaisesRegex(ControlError, 'boom'):
             instances.provision(fake, {'project': 'demo-x', 'job': 'a' * 32,

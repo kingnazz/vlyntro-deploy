@@ -33,8 +33,10 @@ def ensure_image(image):
 
 
 def database_ready(target):
+    # Ask over TCP: the image's init server listens only on the Unix socket and answers ready
+    # before POSTGRES_DB exists. Only the final server, started after init, opens TCP.
     for _ in range(45):
-        if subprocess.run([*DOCKER, 'exec', target, 'pg_isready', '-U', 'fixture', '-d', 'fixture'],
+        if subprocess.run([*DOCKER, 'exec', target, 'pg_isready', '-h', '127.0.0.1', '-U', 'fixture', '-d', 'fixture'],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return
         time.sleep(1)

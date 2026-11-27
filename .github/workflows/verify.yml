@@ -1,7 +1,18 @@
 name: Verify
 
+# Runs on the Mac Studio worker only: this repository's own isolated Linux ARM64 VM with rootless Docker (label
+# vlyntro-deploy-mac-studio-linux-arm64). There is no GitHub-hosted fallback. If the worker is offline the job waits
+# in the queue (GitHub fails a job that has waited 24 hours).
+#
+# Trusted triggers only: the owner's pushes to main and manual runs, the owner's own same-repository pull requests,
+# and a pull request the owner approved with a GitHub review (one run, on exactly the approved commit). Forks and unapproved bot
+# pull requests never reach the worker.
+
 on:
+  pull_request_review:
+    types: [submitted]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -10,33 +21,41 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.ref }}
+  group: verify-${{ github.ref }}-${{ github.event_name == 'pull_request_review' && github.event.review.commit_id || github.event.action == 'labeled' && github.event.label.name || 'code' }}
   cancel-in-progress: true
 
 jobs:
   tests:
     name: Python and packaging
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: bash ops/verify.sh
-      - run: bash ops/verify-preview.sh
-
-  mac-studio:
-    name: Mac Studio Linux ARM64
     if: >-
-      vars.MAC_STUDIO_CI == 'true' &&
       github.repository == 'kingnazz/vlyntro-deploy' &&
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-      github.actor == 'kingnazz' && github.triggering_actor == 'kingnazz'
+      (((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') &&
+        github.actor == 'kingnazz' && github.triggering_actor == 'kingnazz' ||
+       (contains(fromJSON('["pull_request","pull_request_review"]'), github.event_name) &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        ((github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+          github.event.pull_request.user.login == 'kingnazz' && github.triggering_actor == 'kingnazz') ||
+         (github.event_name == 'pull_request_review' && github.event.review.state == 'approved' &&
+          github.event.review.user.login == 'kingnazz' &&
+          github.event.review.commit_id == github.event.pull_request.head.sha))))
     runs-on: vlyntro-deploy-mac-studio-linux-arm64
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
+      - name: Verify the isolated runner
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_KIND" = self-hosted || { echo "::error::Must run on the Mac Studio worker."; exit 1; }
+          test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event_name == 'pull_request_review' && github.event.review.commit_id || '' }}
           persist-credentials: false
-      - run: test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
       - run: bash ops/verify.sh
+      - name: Require rootless Docker for the Compose preview check
+        run: |
+          if ! command -v docker >/dev/null || ! docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then
+            echo "::error::This worker has no rootless Docker. Install it in the VM (like the vlyntro-crm CI VM) to run the Compose preview check here."
+            exit 1
+          fi
+      - run: bash ops/verify-preview.sh

@@ -104,6 +104,7 @@ def write_users(path, users):
     with os.fdopen(fd, 'w') as stream:
         stream.write(''.join(f'{name}:{value}\n' for name, value in sorted(users.items())))
         stream.flush()
+        os.fchmod(stream.fileno(), 0o640)
         os.fsync(stream.fileno())
     os.replace(temporary, path)
 

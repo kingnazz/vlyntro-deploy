@@ -4,6 +4,8 @@ ARG BASE=postgres:17-alpine
 FROM ${BASE}
 RUN apk add --no-cache python3
 COPY app /app
+# The checkout's file modes follow the builder's umask (0077 on the Mac worker); the app user must read its code.
+RUN chmod -R a+rX,go-w /app
 RUN adduser -D -H -u 10001 crm
 USER 10001
 WORKDIR /app

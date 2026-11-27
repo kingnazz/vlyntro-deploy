@@ -72,7 +72,7 @@ def trace_docker():
                 again = subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, *args], env=env,
                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
                 reason = again.stderr.strip()[-800:] or f'(exit {again.returncode} on re-run, no error text)'
-            print(f'   docker failed: {" ".join(map(str, args))[:300]}\n     {reason}', flush=True)
+            print(f'   docker command failed (may be expected): {" ".join(map(str, args))[:300]}\n     {reason}', flush=True)
             raise
 
     runtime.docker = traced

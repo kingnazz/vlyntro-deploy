@@ -70,7 +70,7 @@ If #2 must land on its own first, reconcile it the same way:
 | Compose operations rehearsal (Phase 2) | Same | Pass |
 | Preview check | Mac worker, `main` run 45957488597 (PR #5) | Pass |
 | Access check | Not run on rootless Docker: it builds the image, and this sandbox's rootless daemon has no route to its package proxy | Unchanged from #2; first run on the worker in step 2 |
-| Any job on the Mac worker | Mac Studio | **Not run yet.** Needs a trusted trigger (step 2 above). |
+| First run on the Mac worker (run 45960199998, commit `9ddb93f`) | Mac Studio | **Stopped at setup:** the VM has no `python3.12-venv`, so `python3 -m venv` fails before any test runs. The runner check and checkout passed. |
 
 The sandbox is x86-64; the worker is ARM64. Every image the tests pin by digest (`restic/restic:0.18.1`,
 `restic/rest-server:0.14.0`) is a multi-architecture index that includes arm64. Images such as PostgreSQL and
@@ -132,7 +132,7 @@ Run the sections in order. Stop at any failed check.
 
 | # | Blocker | Kind | What clears it |
 | --- | --- | --- | --- |
-| 1 | No PR in this chain has run on the Mac worker. Earlier hosted runs were stopped by the Actions budget, and the rootless changes are proven only in an x86-64 sandbox. | Hard | A green run of all four jobs on the worker (merge order, step 2). Check the VM has `util-linux` (`nsenter`), `python3-venv`, `curl`, `openssl`, `openssh-client`, and Docker Compose and Buildx. |
+| 1 | The worker cannot run this chain's tests yet: its VM lacks `python3.12-venv` (run 45960199998). Earlier hosted runs were stopped by the Actions budget, so the rootless changes are proven only in an x86-64 sandbox. | Hard | **approval** On the worker VM, `sudo apt install python3.12-venv`, and confirm `util-linux` (`nsenter`), `curl`, `openssl`, `openssh-client`, and Docker Compose and Buildx. Then re-run the failed jobs and get a green run of all four (merge order, step 2). |
 | 2 | PRs #2 and #3 are unreviewed drafts; #4 is open. | Hard | Owner review, then the merges and the close listed above. |
 | 3 | No workflow publishes the Deploy or backup server images. A build on the ARM64 worker would not run on TITAN (x86-64) or, almost certainly, on core-01. | Hard | Owner decision: add a publish job that cross-builds for `linux/amd64` on the worker (Buildx with QEMU), or build on a trusted amd64 machine and record the digests. Confirm core-01's architecture. |
 | 4 | The live ArcSales audit has not run: this session has no SSH access to the VPS or TITAN. | Hard for ArcSales | Run the read-only `deploy/backup-audit.sh` from ArcSales PR #135, then fill in the integration specification's open questions. |

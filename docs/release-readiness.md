@@ -88,8 +88,8 @@ If #2 must land on its own first, reconcile it the same way:
 | Compose operations rehearsal (Phase 2) | Same | Pass |
 | Preview check | Mac worker, `main` run 45957488597 (PR #5) | Pass |
 | Unit suite, preview and Access checks | Mac worker (Docker 29.1.3 and Compose 2.40.3 from Ubuntu 24.04, no Buildx, umask 0077) | Pass since `5c5bff5` |
-| Compose operations rehearsal and Demo-to-Production acceptance | Mac worker | Pass (run 45962871486) |
-| Backup and disaster recovery acceptance | Mac worker | Failed at go-live on Ubuntu's Compose 2.40.3, fixed by the version-independent start (see below). Rerun pending. |
+| Compose operations rehearsal, Demo-to-Production and backup acceptance | Mac worker | **Pass:** all four jobs green in run 45965029415 (commit `bd112f5`) |
+| Earlier worker runs | Mac worker | Each failure was fixed and is listed under "Found by the first runs on the worker" |
 
 The sandbox is x86-64; the worker is ARM64. Every image the tests pin by digest (`restic/restic:0.18.1`,
 `restic/rest-server:0.14.0`) is a multi-architecture index that includes arm64. Images such as PostgreSQL and
@@ -151,7 +151,7 @@ Run the sections in order. Stop at any failed check.
 
 | # | Blocker | Kind | What clears it |
 | --- | --- | --- | --- |
-| 1 | The backup acceptance has not yet passed on the worker. The other three jobs pass there. | Hard | A green run of all four jobs on the worker after the start fix (merge order, step 2). |
+| 1 | CI on the Mac worker. **Cleared:** all four jobs pass on the Mac worker (run 45965029415). Keep the VM on one concurrent job. | Done | None. Rerun on every change, as the trigger rules already do. |
 | 2 | PRs #2 and #3 are unreviewed drafts; #4 is open. | Hard | Owner review, then the merges and the close listed above. |
 | 3 | No workflow publishes the Deploy or backup server images. A build on the ARM64 worker would not run on TITAN (x86-64) or, almost certainly, on core-01. | Hard | Owner decision: add a publish job that cross-builds for `linux/amd64` on the worker (it has no Buildx today: install Buildx and QEMU on the VM), or build on a trusted amd64 machine and record the digests. Confirm core-01's architecture. |
 | 4 | The live ArcSales audit has not run: this session has no SSH access to the VPS or TITAN. | Hard for ArcSales | Run the read-only `deploy/backup-audit.sh` from ArcSales PR #135, then fill in the integration specification's open questions. |
@@ -162,5 +162,5 @@ Run the sections in order. Stop at any failed check.
 | 9 | `pg_restore` runs as the database superuser. A server compromised before a backup could plant SQL in its own recovery points. | Accepted risk, needs sign-off | Choose recovery points from before a compromise; restore tests run with no network. A non-superuser restore is a follow-up ([security review](phase-4/security-review.md#residual-risks)). |
 | 10 | The offline recovery key and the controller's recovery credentials do not exist yet. | Hard | Rollout sections A and D. |
 
-Nothing here needs a production change to diagnose. Blockers 1 to 3 are on the release path; 4, 5 and 7 gate
+Nothing here needs a production change to diagnose. Blocker 1 is cleared; 2 and 3 remain on the release path; 4, 5 and 7 gate
 ArcSales and offsite backups; the rest are sign-offs.

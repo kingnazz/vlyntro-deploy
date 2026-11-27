@@ -9,8 +9,7 @@ current and future VPS, starting with ArcSales. Sanitized: no credentials, addre
 - The owner's description of the NAS: **TITAN**, a Synology RS3617xs+ (x86-64) with about 64 GB of RAM and Btrfs
   storage, already running **Active Backup for Business** backups that must be preserved.
 
-The live audit of the ArcSales VPS and the NAS has **not** run yet; decisions that depend on it are marked
-**[audit]** and resolved by the [coexistence table](#coexistence-with-the-existing-arcsales-backup).
+The November 26 Pacific audit matched the VPS export to the scheduled ABB pull. See [coexistence with the existing ArcSales backup](#coexistence-with-the-existing-arcsales-backup).
 
 ## Division of labour on TITAN
 
@@ -39,7 +38,7 @@ Verified in the ArcSales repository:
 2. **Logical dumps.** PostgreSQL 16 in a Compose service named `db`, database and user `arcsales`. Use
    `pg_dump --format=custom` through `docker exec`; never copy the `postgres_data` directory of a running
    server.
-3. **Redis is not backed up.** It holds BullMQ queues; scheduled emails live in `scheduled_emails` and the
+3. **The existing export includes a Redis persistence snapshot.** For an isolated application recovery, start with an empty Redis. Redis holds BullMQ queues; scheduled emails live in `scheduled_emails` and the
    worker re-creates their queue on startup. Restores start with an empty Redis.
 4. **Restores must never send email.** Any restore test or recovery starts with
    `OUTREACH_EMAIL_SENDING_PAUSED=true` and no outbound network. Rows left in `processing` are marked failed
@@ -119,28 +118,28 @@ existing Compose project. The fields:
 - **exclusions:** `redis_data`;
 - **restore-test environment:** `OUTREACH_EMAIL_SENDING_PAUSED=true`.
 
-The agent backs it up like a packaged instance. Restores of an adopted project stay manual and approved
-until ArcSales has a package.
+These are proposed adoption fields. The current agent loads a Deploy package before backing up an instance. ArcSales uses its existing export and ABB task until package adoption and recovery rehearsals are complete.
 
 ## Coexistence with the existing ArcSales backup
 
-Rule: **the existing offsite backup keeps running until Deploy's backups for the same data have passed at
-least three restore tests**. Only then may its schedule be retired, and only with your approval. The audit
-decides which row applies:
+TITAN runs the multi-versioned ABB file-server task **Sales-VPS**. The NAS pulls the read-only
+`vps-export` rsync module over SSH on TCP 2222. The VPS prepares its export at 23:00 Pacific
+with up to five minutes of jitter. ABB pulls at 23:30. The setup record specifies 30 daily,
+8 weekly and 12 monthly versions with a minimum of 10. DSM showed 27 versions and a successful
+task at 23:30:06 Pacific on November 26. Its destination is `/ActiveBackupforBusiness/Sales-VPS`.
 
-| Existing mechanism **[audit]** | What happens |
-| --- | --- |
-| restic to the NAS (SFTP or rest-server) | Keep the repository. Serve it through the new append-only rest-server path for ArcSales, add a key escrowed by the controller, and record existing snapshots as legacy recovery points. Replace the VPS credentials with append-only ones and remove any delete rights it had. |
-| rsync or SFTP push of dumps or files | Runs in parallel with Deploy, then retired. If the VPS account can delete or overwrite on the NAS, tighten it to write-only during the overlap. |
-| Active Backup for Business (present on TITAN; whether it covers the ArcSales VPS is **[audit]**) | Keep it unchanged as an independent layer. Deploy adds its restic recovery points alongside. Confirm which devices and paths ABB covers (the env files in particular) and how its agent reaches TITAN, so the tailnet and firewall changes keep that path open. |
-| The NAS pulls from the VPS (Hyper Backup, an ABB file-server task, rsync pull) | Keep it as an independent second layer: the VPS holds no NAS credentials, so it is good ransomware protection. Deploy adds its push-based restic copy alongside. Confirm what the pull covers (the env files in particular). |
-| SMB or NFS share mounted on the VPS | Replace first. A mounted share lets a compromised VPS delete every copy. Unmount only after Deploy's backups pass restore tests. |
-| None found, or only the pre-deploy dumps | Deploy becomes the offsite backup; schedule and restore tests start immediately. |
+The matching export `20261127T070405Z` included four logical database dumps, Redis persistence,
+host files, both ArcSales environment files and nine current container images. The state archive's
+length and SHA-256 matched its manifest. The setup record documents a November 1 file recovery
+from ABB and separate isolated PostgreSQL restores. A full application rebuild from the latest
+offsite version is still outstanding.
 
-In every case the audit must also confirm two things:
-
-- the env files are already covered by the existing backup (if not, they are the first gap to close);
-- whether the existing NAS account can delete old copies.
+DSM reported version 7.2.2-72806 Update 10. Container Manager appeared in the DSM menu.
+Volume 1 reported healthy, 40 TB total and 3.6 TB free. Reserve capacity for existing workloads
+before assigning the new shared folder a quota. Use a separate Btrfs share, NAS account and
+tailnet listeners for Deploy. Preserve the existing NAS-to-VPS TCP 2222 path. Keep all existing
+ABB tasks and retention. Deploy currently schedules by elapsed interval, so the intended backup
+window requires explicit scheduling support or separate operational coordination.
 
 ## Interfaces Phase 4 implements
 
@@ -149,7 +148,7 @@ In every case the audit must also confirm two things:
   - the restic image digest;
   - the network to use;
   - the allowed backup kinds;
-  - for adopted projects, the database and file definitions above.
+  - packaged instances use their manifest for database and file definitions.
 - **Agent actions:** `backup` (tagged scheduled, pre-deploy, pre-migration or manual), `restore` (always
   after a pre-restore recovery point), `restore-test` and `backup-status`. Repository credentials arrive
   sealed to the agent and are stored root-only.
@@ -164,17 +163,8 @@ In every case the audit must also confirm two things:
   - controller self-backup;
   - recovery onto a newly onboarded VPS, reusing the staged-provision and approval stages from promotion.
 
-## Open questions for the live audit
+## Remaining on-device checks
 
-1. Which mechanism and schedule back up ArcSales today, and does it include `backend/.env`?
-2. Does the VPS hold NAS credentials, and can they delete or overwrite old copies?
-3. Is Tailscale already on the VPS and the NAS, with tags and access rules, or is the NAS reachable another
-   way?
-4. Model and volume type are known (RS3617xs+, Btrfs). Still to confirm on TITAN:
-   - the DSM and Snapshot Replication versions;
-   - that Container Manager is offered;
-   - whether the RS3617xs+ supports immutable snapshots;
-   - how much space is free after ABB's share.
-5. When did the last offsite backup succeed, and has a restore from the NAS ever been tested?
-6. Which devices does Active Backup for Business protect, with which task types, schedules and retention, and
-   on which network path and ports do they reach TITAN?
+Confirm the Snapshot Replication version, model support for immutable snapshots, available allocation
+after ABB growth, tailnet policy, listener restrictions and the new share quota. Measure the recovery
+point and recovery time for a complete isolated ArcSales application restore from an ABB version.

@@ -15,7 +15,8 @@ into a packaged instance is not built yet and is marked "manual".
 | Source | Workloads | Data | Singletons that must never run twice |
 | --- | --- | --- | --- |
 | vlyntro-dev (1 vCPU, 1.6 GB, swap in use) | Vlyntro CRM (app, PostgreSQL 17, backup loop, RFP collector) serving crm., proposals. and invoice.vlyntro.com; Summit CRM (app, PostgreSQL 17, documents volume) behind an access gate; shared Caddy | `vlyntro_crm` (dump about 4.8 MiB), `summit_crm`, Summit documents | CRM in-process workers (`MAIL_WORKER`, `OUTREACH_WORKER`, `REMINDER_WORKER`, `RECURRING_WORKER`), RFP collector, backup loop |
-| ArcSales VPS | Not yet audited by Deploy | Unknown until audited | Outreach mailer, scheduler and workers: assume every background process sends mail or calls webhooks until proven otherwise |
+| ArcSales VPS | ArcSales API, frontend, procurement-document service, PostgreSQL 16 and Redis 7. Coffee World and Vlyntro Agents also run on this host. | ArcSales database, both production environment files, and procurement documents. Existing TITAN export also includes Redis persistence and neighboring stack data. | Validate API-hosted outreach and scheduler suppression, procurement service behavior and the queue rebuild with outbound disabled. |
+| Vlyntro Dev additions | DFCRM test project with web, worker, PostgreSQL 16 and a backup service. Both Deploy preview and Access projects are also present. | DFCRM database and storage, plus Deploy SQLite, executor state and preview CA. | Decide which workloads stay on the source. Rehearse each included workload separately. |
 
 ArcSales is the higher-risk move: duplicate outreach emails damage sender
 reputation and customer trust. Treat its singletons as the critical path.

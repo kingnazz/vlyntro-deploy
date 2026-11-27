@@ -5,7 +5,7 @@ Installs the offsite backup destination for every Vlyntro-managed server on the 
 volume. TITAN already runs **Active Backup for Business**; this runbook adds Vlyntro's restic backups beside it
 and changes nothing that Active Backup for Business uses ([coexistence](#coexistence-with-active-backup-for-business)).
 
-Nothing here has been run against the real NAS. Each section ends with a check; stop at any failed check.
+The November 26 Pacific read-only audit confirmed DSM 7.2.2, Container Manager and the existing Sales-VPS backup. The installation steps are pending. Each section ends with a check; stop at any failed check.
 Steps marked **[verify]** depend on the DSM version or the existing configuration and must be confirmed on
 TITAN. Steps marked **approval** change the NAS or the tailnet and need the owner's go-ahead at the time.
 
@@ -19,7 +19,7 @@ The two systems do different jobs, and both stay:
 | | Active Backup for Business (existing) | Vlyntro Deploy with restic (new) |
 | --- | --- | --- |
 | What it protects | Whole machines, volumes or file shares, as Active Backup for Business is configured today | Each CRM: a consistent `pg_dump`, its configuration and secrets, and its named volumes |
-| Database consistency | Crash-consistent copy of a running data directory | Application-consistent logical dump, row-counted at backup time |
+| Database consistency | Sales-VPS pulls prepared logical PostgreSQL exports, configuration and files | Application-consistent logical dump, row-counted at backup time |
 | Restore | The ABB Portal (files, volumes or a whole device) | One CRM in place, or onto a new VPS with its original secrets |
 | Verified by | The operator, when they restore | Automatic restore tests with exact row counts |
 | Isolation | Managed by DSM; each device's versions are kept on the NAS | One account, repository and password per CRM; append-only |
@@ -237,7 +237,7 @@ In Deploy, **Settings → Backup server**:
 - **Maintenance address:** `https://<nas>.<tailnet>.ts.net:8001`
 - **Registrar address:** `https://<nas>.<tailnet>.ts.net:8002`
 - **Restic image:** the digest-pinned `restic/restic` image.
-- **Defaults:** frequency, restore-test interval and retention. Choose a backup window outside ABB's (see
+- **Defaults:** frequency, restore-test interval and retention. The scheduler uses intervals. Coordinate runs outside ABB's measured window before enabling unattended work (see
   [coexistence](#coexistence-with-active-backup-for-business)).
 - **Failure notifications:** a Slack or Teams webhook, or an email relay.
 - **Secondary copy (optional):** see step 9.

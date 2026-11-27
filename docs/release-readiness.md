@@ -1,166 +1,54 @@
-# Release readiness: Phases 2 to 4 and the Seattle migration
+# Seattle migration readiness
 
-Status on 2026-11-27. Nothing has been merged, deployed or changed on any production server, the NAS, the
-tailnet or DNS. Every item marked **approval** needs the owner's go-ahead at the time.
+**Decision: hold the production cutover.** Seattle is prepared at the OS level. The Mac Studio suites are green and TITAN is retaining current ArcSales backups. Production enrollment, replacement recovery safety, and workload-level restore rehearsals still need evidence.
 
-The Seattle migration means consolidating vlyntro-dev and ArcSales onto **vlyntro-core-01** (SSD Nodes,
-Seattle). The steps are in the [migration checklist](phase-3/migration-checklist.md).
+Audited November 26 Pacific / November 27 UTC. All source-server and TITAN checks were read-only. The Seattle work was limited to base packages, SSH, the firewall and socket-directory preparation.
 
-## Pull requests
+## Pull requests and verification
 
-| PR | Branch | State | What it needs |
-| --- | --- | --- | --- |
-| #5 | `ci/mac-studio-only` | Merged into `main` | Nothing. This is the CI everything else now follows. |
-| #2 | `codex/phase-2-control-plane` into `main` | Draft. Its workflow still uses hosted runners and conflicts with `main`. | It becomes mergeable once #3 is merged into it (recommended order below). |
-| #3 | `claude/vlyntro-deploy-phase-3-nnbxa1` into #2's branch | Draft. Reconciled with `main`. | Owner review, then a green run on the Mac worker. |
-| #4 | `codex/migrate-python-verification` into `main` | Draft, superseded | Close it. Its only change routes CI to the Mac with a GitHub-hosted fallback; `main` already runs Mac-only through #5. With the fallback removed, nothing is left. |
+| Change | Verified result |
+| --- | --- |
+| [PR #5](https://github.com/kingnazz/vlyntro-deploy/pull/5) | Already merged at `2f07cd5`. The workflow uses the repository-scoped Mac Studio Linux ARM64 runner without a paid hosted fallback. |
+| [PR #2](https://github.com/kingnazz/vlyntro-deploy/pull/2) | Reconciled with main at `7b7294e`. Preview, Cloudflare Access and isolated Compose operations and recovery passed. [Mac Studio run](https://github.com/kingnazz/vlyntro-deploy/actions/runs/45960890257) |
+| [PR #3](https://github.com/kingnazz/vlyntro-deploy/pull/3) | Reconciled with PR #2. All four jobs passed on the Mac Studio at `d3fcba7`. [Mac Studio run](https://github.com/kingnazz/vlyntro-deploy/actions/runs/45966197752) |
 
-### Recommended merge order (approval at each step)
+- **Unit and access.** 115 tests passed, including signing, replay handling, policy, package validation and backup controls. The HTTPS preview and unsigned-origin rejection passed. A fresh production Compose stack started and the dashboard, gateway and a fixture host agent connected to its Unix sockets.
+- **Operations.** The Compose rehearsal exercised discovery, logs, start, stop, restart, redeploy, backup, archive and resume. It restored a fixture PostgreSQL row and a persistent file to separate isolated targets.
+- **Migration acceptance.** The reference CRM demo stayed gated and isolated. The suite exercised signed sales events, pinned SSH bootstrap, encrypted selective transfer, owner approvals, HTTPS activation and demo retirement.
+- **Backup acceptance.** The suite exercised per-repository access and append-only checks, restore with verified attachment bytes and PostgreSQL counts, retention, controller and replacement-server recovery, and an S3-compatible secondary. The NAS, customer servers and data were disposable fixtures.
 
-1. Review #3. It contains all of #2, `main` (with #5) and Phases 3 and 4.
-2. Approve #3 with a GitHub review. Under #5's trigger rules, the Mac worker then runs all four jobs on exactly
-   the approved commit.
-3. Merge #3 into `codex/phase-2-control-plane`.
-4. #2 now holds the reconciled workflow and merges into `main` without conflicts. Merge it after its own run on
-   the worker passes.
-5. Close #4 as superseded by #5.
+The CI investigation added the missing Python venv package to the Mac worker, corrected permissions for the production Compose state and sockets, and replaced the volume dry run with a restore and byte verification. Subsequent runner fixes handled the worker's private umask, interrupted test projects, registry readiness and Ubuntu Compose's handling of a disabled health check. PRs #2 and #3 remain open. The combined branch should be reviewed before either lands.
 
-If #2 must land on its own first, reconcile it the same way:
+## Seattle VPS
 
-- merge `main` into its branch;
-- take this branch's `.github/workflows/verify.yml` without the `demo-to-production` and `backups` jobs;
-- bring over `ops/docker-netns.sh`, the `runtime.DOCKER_SOCKET` constant and the `ops/verify-operations.py`
-  changes from this branch.
+`vlyntro-core-01` is an amd64 Ubuntu 26.04.1 LTS host with 4 vCPUs, about 15 GiB usable RAM and about 296 GiB free at the initial check. Docker 29.1.3 and Compose 2.40.3 are installed. Docker, SSH and Fail2ban are active. I verified a new pinned-host root session with the existing key after disabling password and keyboard-interactive SSH and enabling default-deny UFW with TCP 22 allowed. There were zero containers at verification.
 
-## What this pass changed (no new features)
+`/etc/vlyntro-deploy` is root-only. The systemd-tmpfiles rule recreates `/run/vlyntro-deploy` at boot with UID 10001, group `docker` and mode `2750` so the controller and host agent can share a socket. The application, agents and tunnel await release and configuration.
 
-- **CI follows #5.**
-  - The workflow keeps #5's trigger gate, runner check and concurrency rules exactly.
-  - The Phase 2, 3 and 4 jobs move onto the Mac worker, one after another. Each runs only if the gated first job
-    succeeded, and still runs when an earlier acceptance job failed.
-  - The hosted jobs and `sudo` are gone.
-- **Rootless Docker.**
-  - `ops/docker-netns.sh` runs an acceptance test inside the rootless daemon's user and network namespaces.
-    There it reaches container addresses and can remove files written by container users. On rootful Docker it
-    runs the command unchanged.
-  - Production code still pins `/var/run/docker.sock`. It is now one constant (`runtime.DOCKER_SOCKET`), which only
-    the tests repoint at the runner's socket.
-  - The test VPS takes the Docker socket's group as it sees it.
-  - The bootstrap's proxy publishes no host ports when onboarding is set to `publish: none`. Only the API sets
-    this, for isolated test servers; real servers still publish 80 and 443. Rootless Docker cannot bind ports
-    below 1024.
-- **Stability.**
-  - A failed bootstrap no longer leaves the proxy behind: its cleanup is registered before the bootstrap starts.
-  - Test containers are removed with their anonymous volumes, so a long-lived worker does not fill up.
-  - All three acceptance scripts refuse to run unless the Docker host is disposable: a GitHub-hosted runner, or
-    `VLYNTRO_DISPOSABLE_DOCKER=1`, which only the Mac jobs set.
-- **Found by the first runs on the worker** (ARM64, Ubuntu's Docker packages, umask 0077) and fixed:
-  - **Product: deployments failed on Ubuntu's Compose.** Compose 2.40.3, as packaged by Ubuntu 24.04, fails
-    `up --wait` with "has no healthcheck configured" for a service that disables an inherited healthcheck. The
-    reference CRM's worker does exactly that. The agent now starts services and checks the same rule (running,
-    and healthy where a healthcheck exists) through the Engine, so a server's Compose version cannot fail a
-    go-live. This matters for servers onboarded with their existing Docker, such as vlyntro-dev and ArcSales.
-  - **File modes followed the builder's umask.**
-    - The registrar's account files now get 0640 explicitly.
-    - The reference CRM image fixes its code's modes; under 0077 its user could not read `/app/crm.py`.
-    - The backup server image fixes its modes the same way.
-    - The test directories shared with the VPS get 0755 explicitly.
-  - **Test-only fixes.**
-    - A unit test no longer needs a reachable Docker daemon.
-    - The test registry is retried until it answers.
-    - Each acceptance run first removes what an interrupted run left. A cancelled CI job is killed before its
-      cleanup, and the worker's daemon outlives the job.
-    - When an agent reports "Docker command failed", the acceptance tests print the Docker command and the CLI's
-      error.
-- **Docs.**
-  - The README, Phase 2 and Phase 3 CI sections now match #5.
-  - The [Synology runbook](phase-4/runbook-synology.md) and the
-    [integration specification](phase-4/synology-integration-spec.md) now target TITAN and keep Active Backup
-    for Business unchanged.
+## Source server inventory
 
-## Verification
-
-| Check | Where | Result |
+| Host | Current evidence | Recovery work |
 | --- | --- | --- |
-| Unit suite (113 tests) | Sandbox | Pass |
-| Demo-to-Production acceptance | Sandbox, rootless Docker 29 as an unprivileged user, through `ops/docker-netns.sh` | Pass |
-| Backup and disaster recovery acceptance, including the isolation attacks | Same | Pass |
-| Compose operations rehearsal (Phase 2) | Same | Pass |
-| Preview check | Mac worker, `main` run 45957488597 (PR #5) | Pass |
-| Unit suite, preview and Access checks | Mac worker (Docker 29.1.3 and Compose 2.40.3 from Ubuntu 24.04, no Buildx, umask 0077) | Pass since `5c5bff5` |
-| Compose operations rehearsal, Demo-to-Production and backup acceptance | Mac worker | **Pass:** all four jobs green in run 45965029415 (commit `bd112f5`) |
-| Earlier worker runs | Mac worker | Each failure was fixed and is listed under "Found by the first runs on the worker" |
+| Vlyntro Dev | Six active Compose projects. Vlyntro CRM and Summit use PostgreSQL 17. DFCRM has its own PostgreSQL 16, web, worker, backup service and storage. Shared Caddy, the Access stack and the private preview also run here. About 11 GiB free and 511 MiB swap in use during audit. Vlyntro CRM health, proposals and invoices passed. The Summit origin returned the expected 401. DFCRM's containers were healthy, while its public HTTPS health probe failed TLS. | Preserve the proxy, Deploy state and preview CA if in scope. Inventory DFCRM and decide its destination before announcing the consolidation scope. Verify Vlyntro CRM off-host restore, Summit database and attachments, and DFCRM database and storage. Root-only backup jobs and off-host configuration were outside the SSH account's visibility. |
+| ArcSales VPS | ArcSales runs API, frontend, procurement-document service, PostgreSQL 16 and Redis 7. Coffee World and Vlyntro Agents share the host. The ArcSales API was healthy and public HTTPS returned 200. About 13 GiB free at audit time. | Resolve procurement-document storage, shared host dependencies and outbound singleton ownership. Rehearse with mail and external integrations suppressed and rebuild the queue with fresh Redis. Include both environment files and test decrypting settings. |
 
-The sandbox is x86-64; the worker is ARM64. Every image the tests pin by digest (`restic/restic:0.18.1`,
-`restic/rest-server:0.14.0`) is a multi-architecture index that includes arm64. Images such as PostgreSQL and
-Caddy are resolved by tag at run time.
+## ArcSales and TITAN
 
-## Production rollout checklist
+The read-only [ArcSales PR #135 audit](https://github.com/kingnazz/ArcSales/pull/135) ran over the existing SSH connection. ArcSales has pre-deploy and nightly local dumps in addition to the off-host pull. The VPS prepares a consistent export at 11 p.m. Pacific with up to five minutes of jitter and retains three generations. TITAN pulls the read-only rsync module over SSH on TCP 2222 at 11:30 p.m.
 
-Run the sections in order. Stop at any failed check.
+DSM showed **Sales-VPS successful at 11:30:06 p.m. Pacific on November 26**, **27 retained versions**, and the next pull at 11:30 p.m. on November 27. The saved setup record specifies 30 daily, eight weekly and 12 monthly versions, with a minimum of 10. The corresponding VPS generation `20261127T070405Z` held four logical database dumps, Redis persistence, both ArcSales environment files, host files and nine container images. The state archive measured 97,643,353 bytes and matched the manifest SHA-256. Earlier records document a November 1 NAS file restore and separate isolated database restores. A fresh full application restore from an ABB version remains outstanding.
 
-### A. Release
+TITAN reported DSM 7.2.2-72806 Update 10, installed Container Manager, and a healthy Volume 1 with 3.6 TB free of 40 TB. The separate `vlyntro-backups` share and the three tailnet-only listeners are planned in the [Synology runbook](phase-4/runbook-synology.md) and [integration specification](phase-4/synology-integration-spec.md). The plan preserves the existing ABB store, TCP 2222 pull, schedules and retention. Current Snapshot Replication/immutability and Tailscale TUN readiness still need verification. Size the prospective quota after accounting for ABB growth, and confirm backup and maintenance windows across the other ABB jobs. The current Deploy scheduler uses elapsed intervals rather than a wall-clock backup window.
 
-- [ ] **approval** Merge in the order above, each merge after a green run on the Mac worker.
-- [ ] Publish the Deploy image and the backup server image for **linux/amd64** and record their digests. See
-      blocker 3: TITAN is x86-64, core-01 almost certainly is, and the worker builds arm64.
-- [ ] Generate the offline recovery keypair and store the private half in the password manager
-      ([deployment runbook](phase-3/runbook-deployment.md#0-prerequisites)).
+## Independent review and release blockers
 
-### B. Controller on vlyntro-core-01
+| Priority | Finding and disposition |
+| --- | --- |
+| High | **Fence the old agent during replacement recovery.** `recover()` rotates the NAS password before moving the repository mapping. During the gap the old source still has the active mapping and the backup credential builder can issue it the new password. Revoke and block dispatch to the old agent before rotation, handle interrupted recovery without reissuing credentials, and prove this with an online-source regression test. Treat external fencing as mandatory for a live recovery until fixed. [Recovery and dispatch](../backups.py) |
+| High | **Harden partial SSH bootstrap.** Remote key removal occurs near the end of the bootstrap's SSH step. The controller erases its stored private key after an error or timeout, which cannot confirm removal of the corresponding public key on the host. Later Ubuntu drop-ins can also lose to an earlier password-authentication directive. Require effective SSH policy verification and explicit cleanup or a provider-console recovery procedure after a partial run. Seattle's separate key-only policy was verified directly. [Bootstrap implementation](../onboarding.py) |
+| High | **Prove production restore safety.** The live restore path stops services and drops the destination database before loading the selected dump. A failure can leave the instance down with a partial restore. The disposable test restores as the database superuser and isolates the network. Verify complete restores into fresh staging, design a rollback or swap with a validated pre-restore point, and verify outbound suppression before enabling operator recovery. [Agent restore implementation](../backup_agent.py) |
+| Release | **Produce release artifacts and configure the controller.** Build and record linux/amd64 digests for Deploy and the backup server, validate the Cloudflare Access and service-token paths with the production configuration, and escrow the recovery key and controller credentials. Use the dedicated Mac worker for verification. |
+| Rollout | **Package and rehearse the real workloads.** The Vlyntro CRM example still uses placeholder digests. ArcSales and Summit require application packages or separately accepted full-copy procedures. Confirm whether DFCRM and the other co-hosted services are moving. Measure recovery time and validate per-table counts, attachments, login, workers and rollback in isolation. |
+| Rollout | **Validate TITAN on the real tailnet.** Confirm available immutable snapshots or an independent object-locked copy, reserve capacity, verify private TLS and the controller-only maintenance and registrar paths, and verify the existing ABB task after any authorized integration. Repeat isolated restores before relying on the new layer. |
 
-- [ ] **approval** Cloudflare: keep the existing `deploy.vlyntro.com` Access application with MFA and add
-      `agents.vlyntro.com` with Service Auth ([deployment runbook](phase-3/runbook-deployment.md#1-cloudflare-approval)).
-- [ ] **approval** First boot and self-onboarding of core-01 (deployment runbook, sections 2 and 3).
-- [ ] Check: the dashboard is reachable only through Access, and core-01 reports in **Servers**.
-
-### C. TITAN (the RS3617xs+)
-
-- [ ] Before any change, record Active Backup for Business's tasks, schedules, retention, shared folder size and
-      network paths. Note which devices reach TITAN and on which ports.
-- [ ] Confirm the DSM and Snapshot Replication versions, that Container Manager is offered, and whether the
-      RS3617xs+ supports immutable snapshots ([runbook section 0](phase-4/runbook-synology.md#0-prerequisites)).
-- [ ] **approval** Create the shared folder `vlyntro-backups` with a quota that leaves room for ABB's growth
-      (section 1).
-- [ ] **approval** Set up snapshots for `vlyntro-backups` only (section 2).
-- [ ] **approval** Tailscale on TITAN (section 3). Merge the tailnet policy, with `tests` entries for ABB's
-      existing paths.
-- [ ] Issue the TLS certificate and install the backup server (sections 4 and 5).
-- [ ] **approval** Add the two DSM firewall rules, with no other rule changed (section 6).
-- [ ] Check: the runbook's port checks pass, and one manual ABB backup task succeeds afterwards.
-
-### D. Connect Deploy (runbook section 7)
-
-- [ ] Enter the three NAS addresses, the pinned restic image and the failure webhook. Pick a backup window outside
-      ABB's.
-- [ ] **Back up Deploy now**, then store the controller's recovery credentials in the password manager.
-- [ ] **approval** Add the `backup` section to the agent policy of any server onboarded before Phase 4.
-- [ ] Check: the controller's recovery point appears. A test webhook is delivered and its signature verifies.
-
-### E. Seattle migration (per app: Summit, Vlyntro CRM, ArcSales)
-
-- [ ] Prepare and rehearse as in the [migration checklist](phase-3/migration-checklist.md), sections 1 and 2.
-- [ ] Each packaged instance on core-01 is protected at provisioning. Wait for **three passed restore tests**
-      before the cutover, and before retiring any older backup.
-- [ ] **approval** Cut over (migration checklist, section 3). Deploy takes a pre-migration recovery point before
-      export, transfer and import.
-- [ ] Keep existing ABB backups and the source servers' own dumps running throughout. Retiring any of them is a
-      separate approval after the rollback window.
-
-## Blockers before the Seattle migration
-
-| # | Blocker | Kind | What clears it |
-| --- | --- | --- | --- |
-| 1 | CI on the Mac worker. **Cleared:** all four jobs pass on the Mac worker (run 45965029415). Keep the VM on one concurrent job. | Done | None. Rerun on every change, as the trigger rules already do. |
-| 2 | PRs #2 and #3 are unreviewed drafts; #4 is open. | Hard | Owner review, then the merges and the close listed above. |
-| 3 | No workflow publishes the Deploy or backup server images. A build on the ARM64 worker would not run on TITAN (x86-64) or, almost certainly, on core-01. | Hard | Owner decision: add a publish job that cross-builds for `linux/amd64` on the worker (it has no Buildx today: install Buildx and QEMU on the VM), or build on a trusted amd64 machine and record the digests. Confirm core-01's architecture. |
-| 4 | The live ArcSales audit has not run: this session has no SSH access to the VPS or TITAN. | Hard for ArcSales | Run the read-only `deploy/backup-audit.sh` from ArcSales PR #135, then fill in the integration specification's open questions. |
-| 5 | ArcSales has no Deploy package, and Phase 4 protects only packaged instances. Adopting an unpackaged project is specified but not built. | Hard for ArcSales | Package ArcSales (migration checklist, section 1). Until then its existing backups (ABB and the pre-deploy dumps) stay its protection. |
-| 6 | Moving a live, unpackaged app onto core-01 is a manual dump and restore. | Known, planned | Follow migration checklist sections 2 and 3. Protection starts as soon as the packaged instance is provisioned. |
-| 7 | TITAN is unverified for this design: DSM and Snapshot Replication versions, Container Manager, immutable snapshot support on the RS3617xs+, Tailscale in TUN mode, ABB's network paths. | Hard for offsite backups | Runbook sections 0 and 3, checked on the device. Without immutable snapshots, use the object-locked S3 secondary for the ransomware backstop. |
-| 8 | Tailscale tags, grants and the DSM firewall are not covered by tests. CI uses a private Docker network. | Soft | The runbook's checks, run on the real tailnet. |
-| 9 | `pg_restore` runs as the database superuser. A server compromised before a backup could plant SQL in its own recovery points. | Accepted risk, needs sign-off | Choose recovery points from before a compromise; restore tests run with no network. A non-superuser restore is a follow-up ([security review](phase-4/security-review.md#residual-risks)). |
-| 10 | The offline recovery key and the controller's recovery credentials do not exist yet. | Hard | Rollout sections A and D. |
-
-Nothing here needs a production change to diagnose. Blocker 1 is cleared; 2 and 3 remain on the release path; 4, 5 and 7 gate
-ArcSales and offsite backups; the rest are sign-offs.
+Production DNS records and workloads were left in place. No live migration or source-server shutdown occurred. No open PR was merged and no production release was published.

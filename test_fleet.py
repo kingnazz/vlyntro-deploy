@@ -208,10 +208,10 @@ class PolicyTests(unittest.TestCase):
         rule = {'environment': 'production', 'service': 'app', 'files': ['/srv/a/compose.yaml'],
                 'compose_fingerprint': 'a' * 64, 'actions': ['restart']}
         with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(agent_module.load_policy(self.write(directory, {'server': 'core', 'projects': {'a': rule}}))
-                             ['projects']['a']['services'], ['app'])
+            load = lambda path: agent_module.load_policy(path, check_owner=False)  # Ownership is tested below.
+            self.assertEqual(load(self.write(directory, {'server': 'core', 'projects': {'a': rule}}))['projects']['a']['services'], ['app'])
             with self.assertRaisesRegex(ValueError, 'writable'):
-                agent_module.load_policy(self.write(directory, {'server': 'core'}, 0o666))
+                load(self.write(directory, {'server': 'core'}, 0o666))
             cases = [
                 ({'a': {**rule, 'actions': ['shell']}}, 'unknown action'),
                 ({'a': {**rule, 'compose_fingerprint': ''}}, 'fingerprint'),
@@ -223,7 +223,7 @@ class PolicyTests(unittest.TestCase):
             ]
             for projects, message in cases:
                 with self.subTest(message), self.assertRaisesRegex(ValueError, message):
-                    agent_module.load_policy(self.write(directory, {'server': 'core', 'projects': projects}))
+                    load(self.write(directory, {'server': 'core', 'projects': projects}))
             with patch('os.geteuid', return_value=1000), patch('os.stat') as info:
                 info.return_value = SimpleNamespace(st_mode=0o100644, st_uid=1000)
                 with self.assertRaisesRegex(ValueError, 'owned by root'):
@@ -273,6 +273,28 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.post('/v1/agent', body, self.assertion()), (403, {'error': 'Rejected'}))
         self.assertEqual(self.post('/v1/enroll', b'x' * (64 * 1024 + 1), self.assertion())[0], 400)
         self.assertEqual(self.post('/v1/unknown', body, self.assertion())[0], 404)
+
+    def test_crm_events_are_verified_over_the_exact_bytes(self):
+        import hashlib
+        import hmac
+        self.h.executor.crm_secret = 's' * 64
+        customer = self.h.request('customer-create', company='Northwind', crm_ref='crm-9')
+        raw = b'{"id": "evt_gateway01", "type": "proposal.accepted",   "customer": {"ref": "crm-9"}}'
+        stamp = str(NOW)
+        signature = hmac.new(b's' * 64, stamp.encode() + b'.' + raw, hashlib.sha256).hexdigest()
+        request = urllib.request.Request(self.url + '/v1/crm-events', data=raw, headers={
+            'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': self.assertion(),
+            'Vlyntro-Signature': f't={stamp},v1={signature}'})
+        with urllib.request.urlopen(request) as response:
+            self.assertEqual(json.loads(response.read()), {'result': {'status': 'applied'}})
+        self.assertEqual(self.h.request('customer', customer=customer)['customer']['stage'], 'won')
+        tampered = urllib.request.Request(self.url + '/v1/crm-events', data=raw.replace(b'   ', b' '), headers={
+            'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': self.assertion(),
+            'Vlyntro-Signature': f't={stamp},v1={signature}'})
+        with self.assertRaises(urllib.error.HTTPError) as failure:
+            urllib.request.urlopen(tampered)
+        self.assertEqual(failure.exception.code, 403)  # A signature mismatch is a rejection, not a conflict.
+        failure.exception.close()
 
 
 class MetricsTests(unittest.TestCase):

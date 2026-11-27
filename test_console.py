@@ -32,6 +32,13 @@ class ConsoleTests(unittest.TestCase):
         cls.gate = Access('test-team', AUD, VIEW, OP, keys)
 
     def token(self, email):
+        # Access issues one assertion per session; the CSRF token is bound to it, so reuse one per identity.
+        cache = self.__dict__.setdefault('tokens', {})
+        if email not in cache:
+            cache[email] = self.mint(email)
+        return cache[email]
+
+    def mint(self, email):
         stamp = int(time.time())
         return jwt.encode({'email': email, 'aud': [AUD], 'iss': self.gate.issuer, 'exp': stamp + 300, 'iat': stamp,
                            'sub': email, 'type': 'app'}, self.key, algorithm='RS256', headers={'kid': 'k'})

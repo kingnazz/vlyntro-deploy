@@ -29,6 +29,10 @@ Path(sys.argv[1]).write_text(json.dumps({
     'errors': [], 'containers': [],
 }))
 PY
+# The Mac worker runs with umask 0077, and under rootless Docker the dashboard's group is not the
+# runner's group. Make only the synthetic snapshot readable; the env file holding the password stays 0600.
+chmod 0755 "$scratch/inventory"
+chmod 0644 "$scratch/inventory/snapshot.json"
 "${compose[@]}" run --rm --no-deps -T preview caddy validate --config /etc/caddy/Caddyfile
 "${compose[@]}" up -d --build
 binding=$("${compose[@]}" port preview 443)

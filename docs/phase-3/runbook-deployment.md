@@ -91,10 +91,11 @@ signs in with the revealed login, and cannot reach the internet.
 
 ## 5. Recovery key and backups
 
-Save the offline recovery public key so every transfer is also sealed to it
-(the `recovery-key` setting). Configure the interim controller backup from
-the [disaster recovery runbook](runbook-disaster-recovery.md#controller-state-backup)
-until the offsite executor is built.
+Save the offline recovery public key so every transfer and every backup
+repository password is also sealed to it (the `recovery-key` setting). Then
+install the backup server on the Synology and connect it, following the
+[Synology runbook](../phase-4/runbook-synology.md). Store Deploy's own backup
+credentials in the password manager (**Backups → Show recovery credentials**).
 
 ## Rollback
 

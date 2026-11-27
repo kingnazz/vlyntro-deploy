@@ -1,64 +1,75 @@
 # Disaster recovery runbook
 
-What Deploy can recover today, and how. Automated offsite backups are not
-built yet (see the [security review](security-review.md#residual-risks-and-gaps-not-built-in-this-phase)),
-so two procedures below are manual until they are.
+What Deploy can recover, and how. Backups are automated in Phase 4: every protected CRM and Deploy itself are
+backed up to the Synology ([runbook](../phase-4/runbook-synology.md), [architecture](../phase-4/architecture.md)).
+Each scenario ends with a check.
 
 ## What must survive
 
 | Item | Where | Why it matters |
 | --- | --- | --- |
-| `control.db` | controller state volume | Servers, keys, customers, instances, promotions, journal |
-| `controller-identity.json` | controller state volume | Agents pin its public key; losing it means re-enrolling every server |
-| `metrics.db` | controller state volume | History only; safe to lose |
-| `crm-webhook-secret` | controller state volume | Re-sharable with Vlyntro CRM |
-| Offline recovery private key | password manager | Opens transfers and backups if Deploy is gone |
-| Each instance's `generated.json` and env files | `/srv/vlyntro/projects/<project>/` on its server | Database password and app secrets |
-| Each instance's database and volumes | Docker volumes on its server | Customer data |
+| Customer CRMs (database, configuration and secrets, volumes) | Their own restic repositories on the NAS, optionally copied to S3 | Customer data; the original secrets keep encrypted application data readable |
+| Deploy's state (`control.db`, controller identity, CRM webhook secret) | Deploy's own repository on the NAS | Servers, customers, repository passwords (sealed), journal |
+| Deploy's backup credentials (repository address and password) | Password manager (**Backups → Show recovery credentials**) | The only way to rebuild Deploy if vlyntro-core-01 is lost |
+| Offline recovery private key | Password manager | Opens escrowed repository passwords and transfers without Deploy |
+| Immutable snapshots of the backup shared folder | Synology Snapshot Replication | Survive ransomware and a compromised maintenance account |
 
 ## Controller state backup
 
-Interim procedure until the offsite executor ships. Run nightly on
-vlyntro-core-01 from root's crontab:
-
-```sh
-docker run --rm -v vlyntro-deploy_controller-state:/state:ro -v /var/backups/vlyntro-deploy:/out \
-  python:3.12-slim python -c "import sqlite3; s=sqlite3.connect('/state/control.db'); d=sqlite3.connect('/out/control.db'); s.backup(d)"
-tar -C /var/backups/vlyntro-deploy -cf - control.db -C /var/lib/docker/volumes/vlyntro-deploy_controller-state/_data controller-identity.json crm-webhook-secret \
-  | age -r "<offline recovery age recipient>" > /var/backups/vlyntro-deploy/state-$(date -u +%F).tar.age
-```
-
-Copy the `.age` file off the server (Mac Studio pull over SSH, or an
-S3-compatible bucket) and keep 14 daily and 8 weekly copies. Test a restore
-monthly on the Mac Studio.
+Automatic, daily, and after **Backups → Back up Deploy now**. It is an online SQLite copy of `control.db`,
+plus the controller identity and the CRM webhook secret, in Deploy's own repository, under the same
+retention rules. Check the **Vlyntro Deploy itself** panel on the Backups page.
 
 ## Scenario: vlyntro-core-01 is lost
 
-Customer production CRMs run on their own servers and keep working. Demos on
-core-01 are lost with it unless their volumes were backed up.
+Customer production CRMs run on their own servers and keep working. Demos on core-01 are lost with it.
 
-1. Provision a replacement VPS and follow the
-   [deployment runbook](runbook-deployment.md) up to step 2.
-2. Decrypt the latest state archive with the offline key and copy
-   `control.db`, `controller-identity.json` and `crm-webhook-secret` into the
-   new `controller-state` volume before starting the controller.
-3. Start the stack. Because the identity is the same, every remote agent
-   reconnects on its own; nothing needs re-enrolling.
-4. Re-onboard the new core-01 itself (step 3 of the deployment runbook): its
-   old agent key is gone, so revoke the old record and register the new one.
-5. Recreate lost demos from their customer pages.
+1. Provision a replacement VPS, join it to the tailnet as `tag:vlyntro-controller` and `tag:vlyntro-server`,
+   and follow the [deployment runbook](runbook-deployment.md) up to step 2, without starting the stack.
+2. Put the two values from the password manager in files readable only by root, then restore into the
+   controller state volume:
 
-Check: every customer server shows Online, and the audit log reports the
-chain verified.
+   ```sh
+   docker run --rm -v vlyntro-deploy_controller-state:/state -v /root/dr:/dr:ro "$DEPLOY_IMAGE" \
+     python backups.py restore-controller --repository-file /dr/repository --password-file /dr/password --target /state
+   ```
+
+   It prints "journal chain verified" and "controller identity restored".
+3. Start the stack. Because the identity is the same, every remote agent reconnects on its own and the NAS
+   registrar still recognises the controller.
+4. Re-onboard the new core-01 itself: its old agent key is gone, so revoke the old record and register the
+   new one. Recreate lost demos from their customer pages.
+
+Check: every customer server shows Online, Backups shows every CRM protected, and the audit log reports
+the chain verified.
 
 ## Scenario: a customer's VPS is lost
 
-1. Register and onboard a replacement server (no SSH commands needed).
-2. Restore the database from the latest dump and the volumes from their
-   archives into a new packaged instance. Until the restore action is built,
-   do this with the Phase 2 restore procedure on the new server.
-3. Point the customer's DNS at the new address and use the domain stage of a
-   promotion (or the route action) to enable HTTPS.
+1. Register and onboard a replacement server (no SSH commands needed). Its policy pins the NAS.
+2. **Backups → the CRM → Restore or recover → Recover onto a replacement server**: choose the server and a
+   recovery point (normally the latest), then type the confirmation. Deploy provisions the same package
+   version and restores the original secrets, the database and the volumes. It runs migrations and leaves
+   the CRM staged, with email and background jobs off.
+3. Deploy moves the repository to the new server and rotates its NAS password, so credentials held by the
+   lost server stop working.
+4. Point the customer's DNS at the new address. Then enable the route and go-live, which needs approval.
+
+Check: sign in on the new server, compare record counts with the recovery point's row counts on the
+Backups page, then approve go-live.
+
+## Scenario: data deleted or corrupted inside a CRM
+
+**Backups → the CRM → Restore or recover → Restore in place**: choose the recovery point from before the
+damage and type the confirmation. Deploy takes a recovery point of the current state first, so the restore
+can itself be undone. The CRM restarts.
+
+## Scenario: the NAS is lost, or its backups are encrypted by ransomware
+
+- **Ransomware or a deleted repository:** restore the `repositories` folder (or one account's folder) from
+  an immutable snapshot in Snapshot Replication. Then run a restore test from Deploy for each CRM.
+- **The NAS is gone:** with the optional S3 copy, restic can restore directly from the bucket using the
+  repository password from Deploy, or from the escrow with the offline recovery key. Rebuild the NAS from
+  the Synology runbook; the next scheduled backups repopulate it.
 
 ## Scenario: an agent key or server is compromised
 

@@ -111,13 +111,12 @@ and 13 are also exercised on real containers by the acceptance test.
   Compose re-reads the project files between the fingerprint check and `up`.
   Keep those files root-owned and not writable by other users.
 
-- **Offsite backups.** Policies are created when a customer goes live, but the
-  encrypted offsite executor and restore tests are not built. Until they are,
-  production data is protected only by on-server backups. Highest priority next.
-- **Controller self-backup.** Not automated. The disaster recovery runbook gives
-  an interim manual procedure.
-- **Alert rules and notifications.** Alerts are derived on page load; there are
-  no thresholds, notifications or acknowledgements yet.
+- **Offsite backups and controller self-backup** are built in Phase 4; see the
+  [Phase 4 security review](../phase-4/security-review.md).
+- **Alert rules and notifications.** Backup failures, overdue backups, failed
+  restore tests, unexpected snapshots and storage use send signed webhook
+  notifications (Phase 4). Other alerts are still derived on page load, with no
+  thresholds or acknowledgements.
 - **Releases.** Digest-pinned upgrades with GitHub OIDC are designed but not
   built; packaged instances are upgraded by re-provisioning.
 - **Single operator.** With one approver, typed confirmation is the only second

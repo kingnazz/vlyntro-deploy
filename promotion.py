@@ -458,9 +458,8 @@ def finish(executor, plan):
         fresh['data']['rollback_until'] = now() + ROLLBACK_WINDOW
         db.execute("UPDATE instances SET status='active', updated=? WHERE id=?", (now(), fresh['data']['production_instance']))
         db.execute("UPDATE instances SET status='retired', updated=? WHERE id=?", (now(), fresh['data']['source_instance']))
-        db.execute('INSERT OR IGNORE INTO backup_policies VALUES (?,?,?,?,?,1,?,0,0)',
-                   (plan['destination_server'], plan['destination_project'], 'daily 03:17',
-                    json.dumps({'daily': 7, 'weekly': 4, 'monthly': 6}), 7 * 86400, now()))
+        import backups
+        backups.ensure_policy(db, plan['destination_server'], plan['destination_project'], backups.settings(executor))
         lifecycle.advance(db, executor, plan['customer'], 'live', 'system:promotion', 'Production is live')
         save(db, fresh)
         lifecycle.audit(executor, db, 'system:promotion', plan['destination_server'], plan['destination_project'], 'promotion',

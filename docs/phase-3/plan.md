@@ -165,6 +165,6 @@ always works.
 | Multi-page dashboard, desktop and iPhone | Built; five-skill review applied |
 | Architecture, security review, runbooks, migration checklist | Written |
 | Independent security review of the agent side | 15 findings: 14 fixed with regression tests, 1 accepted design limit |
-| Encrypted offsite backups, restore tests, controller self-backup | **Not built** (vault and relay are ready; executor pending) |
+| Encrypted offsite backups, restore tests, controller self-backup | Built in Phase 4 ([plan](../phase-4/plan.md)) |
 | Alert thresholds and notifications | **Not built** (alerts are derived on page load) |
 | Digest releases with GitHub OIDC, generic full-copy migration | **Not built** (designed; checklist covers the manual steps) |

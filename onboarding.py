@@ -38,7 +38,7 @@ from control import ControlError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-AGENT_FILES = ('agent.py', 'collect_host.py', 'control.py', 'instances.py', 'package.py', 'protocol.py', 'relay.py',
+AGENT_FILES = ('agent.py', 'backup_agent.py', 'collect_host.py', 'control.py', 'instances.py', 'package.py', 'protocol.py', 'relay.py',
                'resources.py', 'runtime.py', 'vault.py')
 STEPS = ('packages', 'docker', 'accounts', 'proxy', 'agent', 'service', 'firewall', 'ssh')
 FINGERPRINT = re.compile(r'SHA256:[A-Za-z0-9+/]{43}')

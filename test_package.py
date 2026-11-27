@@ -107,6 +107,32 @@ class RenderTests(unittest.TestCase):
 
 
 class InstanceTests(unittest.TestCase):
+    def start_with(self, *rounds):
+        """Run instances.start against Engine answers: each round is the inspect output for every container."""
+        answers = iter(rounds)
+        calls = []
+
+        def docker(*args, **options):
+            calls.append(args[0])
+            if args[0] == 'ps':
+                return b'c1\nc2\n'
+            return '\n'.join(next(answers)).encode()
+
+        with patch('instances.compose') as up, patch('instances.runtime.docker', side_effect=docker), patch('time.sleep'):
+            instances.start({}, 'crm-x', {}, wait=60)
+        self.assertNotIn('--wait', up.call_args.args)  # Compose's own wait depends on its version.
+        return calls
+
+    def test_start_waits_for_health_and_accepts_disabled_healthchecks(self):
+        # c2 is a worker whose inherited healthcheck is disabled: running with no health is ready.
+        calls = self.start_with(['running starting', 'running none'], ['running healthy', 'running none'])
+        self.assertEqual(calls.count('inspect'), 2)
+
+    def test_start_fails_on_exited_or_unhealthy_services(self):
+        for state in ('exited none', 'running unhealthy', 'dead none'):
+            with self.subTest(state), self.assertRaisesRegex(ControlError, 'stopped or became unhealthy'):
+                self.start_with(['running healthy', state])
+
     def test_site_rendering(self):
         demo = instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8000', 'demo',
                               {'user': 'demo', 'hash': '$2a$14$' + 'a' * 53})

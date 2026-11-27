@@ -324,9 +324,30 @@ def remember(agent, project, manifest, instance, fingerprint_value):
     agent.packages.save(data)
 
 
+STATE = '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}'
+
+
 def start(section, project, manifest, wait=180):
-    compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', str(wait),
-            '--remove-orphans', timeout=wait + 60)
+    """Start every service, then wait until each container runs and, where it has a healthcheck, is healthy.
+
+    This is the rule `compose up --wait` applies, checked through the Engine instead: Compose 2.x as packaged by
+    Ubuntu 24.04 fails `--wait` for a service whose inherited healthcheck is disabled ("has no healthcheck
+    configured"), so a server's Compose version must not decide whether a deployment succeeds.
+    """
+    compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--remove-orphans', timeout=wait + 60)
+    deadline = time.monotonic() + wait
+    filters = ('--filter', f'label=com.docker.compose.project={project}', '--filter', 'label=com.docker.compose.oneoff=False')
+    while True:
+        ids = runtime.docker('ps', '--all', '--quiet', *filters, timeout=30).decode().split()
+        states = [line.split() for line in
+                  runtime.docker('inspect', '--format', STATE, *ids, timeout=30).decode().splitlines()] if ids else []
+        if states and all(state == ['running', 'none'] or state == ['running', 'healthy'] for state in states):
+            return
+        if any(state[0] in ('exited', 'dead') or state[-1] == 'unhealthy' for state in states):
+            raise ControlError('A service stopped or became unhealthy while starting. Check its logs.')
+        if time.monotonic() >= deadline:
+            raise ControlError('The services did not become healthy in time. Check their logs.')
+        time.sleep(2)
 
 
 def provision(agent, command, rule):

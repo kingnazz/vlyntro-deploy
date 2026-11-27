@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import instances
+import package
 import runtime
 from control import ControlError
 
@@ -250,49 +251,250 @@ def backup_action(agent, command, rule):
     return take(agent, command, command['args'].get('kind', 'manual'))
 
 
-def restore_database(section, packages, project, manifest, root, snapshot):
+def psql(packages, project, database, sql, name='postgres', timeout=300):
+    return compose_exec(packages, project, 'db', 'psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-U', database['user'],
+                        '-d', name, input=sql.encode(), timeout=timeout).decode().strip()
+
+
+def table_counts(packages, project, database, name):
+    return json.loads(psql(packages, project, database, COUNT_TABLES, name, timeout=600) or '{}')
+
+
+def restore_database(section, packages, project, manifest, root, snapshot, name=None):
+    """Load a recovery point's dump into database ``name`` (created empty) and prove every table's row count.
+
+    Raises before anything else uses the database when the restore is incomplete.
+    """
     database = manifest['database']
-    dump = root / 'restore' / 'database.dump'
-    with open(dump, 'wb') as stream:
-        restic(section, root, ['dump', snapshot, '/backup/database/database.dump'], output=stream)
-    statements = (f'DROP DATABASE IF EXISTS "{database["name"]}" WITH (FORCE);\n'
-                  f'CREATE DATABASE "{database["name"]}" OWNER "{database["user"]}";\n')
-    compose_exec(packages, project, 'db', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', database['user'], '-d', 'postgres',
-                 input=statements.encode(), timeout=300)
+    name = name or database['name']
+    dump, counts = root / 'restore' / 'database.dump', root / 'restore' / 'counts.json'
+    for target, path in ((dump, '/backup/database/database.dump'), (counts, '/backup/database/counts.json')):
+        with open(target, 'wb') as stream:
+            restic(section, root, ['dump', snapshot, path], output=stream)
+    psql(packages, project, database, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE);\n'
+                                      f'CREATE DATABASE "{name}" OWNER "{database["user"]}";\n')
     with open(dump, 'rb') as stream:
         compose_exec(packages, project, 'db', 'pg_restore', '--exit-on-error', '--no-owner', '-U', database['user'],
-                     '-d', database['name'], input=stream, timeout=3600)
+                     '-d', name, input=stream, timeout=3600)
+    expected, actual = json.loads(counts.read_text()), table_counts(packages, project, database, name)
+    mismatched = sorted(table for table, count in expected.items() if actual.get(table) != count)
+    if mismatched:
+        raise ControlError('The recovery point did not restore completely: ' + ', '.join(mismatched[:5]))
+    return actual
 
 
-def restore_volumes(section, project, manifest, root, snapshot):
-    for name in volumes(manifest):
-        target = instances.volume_name(project, manifest, name)
+def restore_volumes(section, project, manifest, root, snapshot, names=None):
+    """Restore each volume of a recovery point into ``names[volume]`` (default: the live volume), reading it back."""
+    restored = {}
+    for volume in volumes(manifest):
+        target = (names or {}).get(volume) or instances.volume_name(project, manifest, volume)
         try:
             runtime.docker('volume', 'inspect', target, timeout=30)
         except ControlError:
-            # Created with Compose's labels, so Compose adopts it and teardown removes it.
-            runtime.mutate('volume', 'create', '--label', f'com.docker.compose.project={project}',
-                           '--label', f'com.docker.compose.volume={name}', target, timeout=30)
-        # snapshot:path restores that subtree straight into the mounted volume; --delete only touches /target.
-        restic(section, root, ['restore', f'{snapshot}:/backup/volumes/{name}', '--target', '/target', '--delete'],
+            labels = (['--label', f'vlyntro.restore-of={project}'] if names else
+                      # Created with Compose's labels, so Compose adopts it and teardown removes it.
+                      ['--label', f'com.docker.compose.project={project}', '--label', f'com.docker.compose.volume={volume}'])
+            runtime.mutate('volume', 'create', *labels, target, timeout=30)
+        # snapshot:path restores that subtree straight into the mounted volume; --delete only touches /target, and
+        # --verify reads every restored file back and checks it against the snapshot.
+        restic(section, root, ['restore', f'{snapshot}:/backup/volumes/{volume}', '--target', '/target', '--delete', '--verify'],
                [f'type=volume,src={target},dst=/target'], RESTORE_CAPS)
+        restored[volume] = target
+    return restored
+
+
+# Digest of a volume's tree: every path, then every file's content. Paths, not owners: restic restores both.
+DIGEST = 'cd /v && { find . | sort; find . -type f -exec sha256sum {} + | sort; } | sha256sum | cut -c1-64'
+
+
+def helper(packages, mounts, script, timeout=1800):
+    args = []
+    for source, target, mode in mounts:
+        args += ['--mount', f'type=volume,src={source},dst={target}' + (',readonly' if mode == 'ro' else '')]
+    return runtime.docker('run', *instances.HELPER_FLAGS, *args, '--entrypoint', '/bin/sh', instances.helper_image(packages),
+                          '-c', script, timeout=timeout).decode().strip()
+
+
+def volume_digest(packages, name):
+    return helper(packages, [(name, '/v', 'ro')], DIGEST, timeout=900)
+
+
+def copy_volume(packages, source, target):
+    """Replace target's contents with source's, keeping owners and modes."""
+    helper(packages, [(source, '/from', 'ro'), (target, '/to', 'rw')],
+           'find /to -mindepth 1 -delete && cp -a /from/. /to/')
+
+
+def singletons_running(packages, project, manifest):
+    names = [name for name, service in manifest['services'].items() if service.get('singleton')]
+    label = f'label=com.docker.compose.project={project}'
+    return [name for name in names if runtime.docker('ps', '--quiet', '--filter', label, '--filter',
+                                                     f'label=com.docker.compose.service={name}', timeout=30).strip()]
+
+
+def outbound_suppressed(packages, project, manifest):
+    """True when the running instance cannot deliver anything: every running application container has the
+    package's kill switch set to its disabled value, and no singleton (scheduler, mailer, worker) runs."""
+    switch = manifest.get('outbound') or {}
+    if switch:
+        disabled = f'{switch["env"]}={switch.get("disabled", "disabled")}'
+        label = f'label=com.docker.compose.project={project}'
+        for name in manifest['services']:
+            for container in runtime.docker('ps', '--quiet', '--filter', label, '--filter',
+                                            f'label=com.docker.compose.service={name}', timeout=30).decode().split():
+                env = json.loads(runtime.docker('inspect', '--format', '{{json .Config.Env}}', container, timeout=30) or b'[]')
+                if disabled not in env:
+                    return False
+    return not singletons_running(packages, project, manifest)
 
 
 def restore_action(agent, command, rule):
-    """Replace an instance's data with a recovery point. The controller takes a pre-restore point first."""
+    """Replace an instance's data with a recovery point without risking the live copy.
+
+    1. Stage: restore beside the live data while the application keeps running. The database goes into a new
+       database and is checked table by table against the counts recorded at backup time; volumes go into new
+       volumes and are read back against the snapshot. A failure here changes nothing live.
+    2. Swap: stop the application and render it staged (outbound off, singletons stopped). In one transaction the
+       live database is renamed aside and the staged one takes its name; each volume is copied aside and replaced
+       from its staged copy, checked by digest.
+    3. Start staged and prove outbound delivery is suppressed. Going live again is a separate, approved go-live.
+    Any failure in 2-3 rolls back: volumes and database names are put back and checked against the digests and
+    counts taken before the swap, the original activation is rendered again and the application started.
+    """
     section, packages = settings(agent), agent.policy()['packages']
     project, snapshot = command['project'], snapshot_of(command)
-    _, manifest, _, _ = instances.load(packages, project)
+    if not command['args'].get('recovery_point'):
+        raise ControlError('A restore first takes a pre-restore recovery point; this request did not include one')
+    directory, manifest, instance, generated = instances.load(packages, project)
     repository, password = credentials(agent, command, section)
     ensure_image(section['restic_image'])
-    services = list(manifest['services'])
-    instances.compose(packages, project, 'stop', '--timeout', '20', *services, timeout=180)
+    tag = command['job'][:8]
+    database = manifest.get('database')
+    live_name = database['name'] if database else None
+    staging_name, previous_name = (f'{live_name[:40]}_restore_{tag}', f'{live_name[:40]}_pre_{tag}') if database else (None, None)
+    live_volumes = {volume: instances.volume_name(project, manifest, volume) for volume in volumes(manifest)}
+    staged = {volume: f'{name}-restore-{tag}' for volume, name in live_volumes.items()}
+    previous = {volume: f'{name}-pre-{tag}' for volume, name in live_volumes.items()}
+
+    def discard(names, databases=()):
+        for name in names:
+            subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, 'volume', 'rm', '--force', name],
+                           capture_output=True, timeout=60, env={'PATH': runtime.SAFE_PATH})
+        for name in databases:
+            try:
+                psql(packages, project, database, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE);')
+            except ControlError:
+                pass
+
+    # 1. Stage beside the live data.
     with workspace(agent, repository, password) as root:
-        if manifest.get('database'):
-            restore_database(section, packages, project, manifest, root, snapshot)
-        restore_volumes(section, project, manifest, root, snapshot)
-    instances.start(packages, project, manifest)
-    return {'snapshot': snapshot, 'detail': f'Restored recovery point {snapshot[:8]}; the application was restarted'}
+        try:
+            if database:
+                restored = restore_database(section, packages, project, manifest, root, snapshot, staging_name)
+            restore_volumes(section, project, manifest, root, snapshot, staged)
+        except Exception:
+            discard(staged.values(), [staging_name] if database else [])
+            raise
+    targets = {volume: volume_digest(packages, name) for volume, name in staged.items()}
+
+    # 2. Swap with rollback. Production comes back staged; a demo's outbound is always off and it cannot go live.
+    app = list(manifest['services'])
+    done = {'database': False, 'volumes': []}
+    before_counts, before_digests = {}, {}
+    after = instance if instance['profile'] == 'demo' else {**instance, 'outbound': 'disabled', 'activation': 'staged'}
+    staged_instance = package.check_instance(manifest, after)
+    try:
+        instances.compose(packages, project, 'stop', '--timeout', '20', *app, timeout=180)
+        # Measured once nothing writes any more, so the rollback can prove it put back exactly this.
+        before_counts = table_counts(packages, project, database, live_name) if database else {}
+        before_digests.update({volume: volume_digest(packages, name) for volume, name in live_volumes.items()})
+        instances.render_files(agent, packages, project, manifest, staged_instance, generated)
+        if database:
+            psql(packages, project, database,
+                 f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{staging_name}') "
+                 f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{previous_name}\";\n"
+                 f"ALTER DATABASE \"{staging_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n")
+            done['database'] = True
+        for volume, name in live_volumes.items():
+            runtime.mutate('volume', 'create', '--label', f'vlyntro.restore-of={project}', previous[volume], timeout=30)
+            copy_volume(packages, name, previous[volume])
+            done['volumes'].append(volume)
+            copy_volume(packages, staged[volume], name)
+            if volume_digest(packages, name) != targets[volume]:
+                raise ControlError(f'The restored {volume} volume does not match the recovery point')
+        instances.start(packages, project, manifest)
+        if not outbound_suppressed(packages, project, manifest):
+            raise ControlError('Outbound delivery could not be confirmed off after the restore')
+    except Exception as error:
+        try:
+            rollback(agent, packages, project, manifest, instance, generated, database, live_name, previous_name, live_volumes,
+                     previous, done, before_counts, before_digests, error)
+        except runtime.OutcomeUnknown:
+            discard(staged.values())  # The previous copies stay: they may be what an operator restores from.
+            raise
+        except ControlError:
+            discard([*staged.values(), *previous.values()], [] if done['database'] else [staging_name] if database else [])
+            raise
+    instances.remember(agent, project, manifest, staged_instance, instances.fingerprint(packages, project, manifest))
+    # Keep this restore's previous copies for rollback; drop the staged copies and older restores' leftovers.
+    old = [name for name in runtime.docker('volume', 'ls', '--quiet', '--filter', f'label=vlyntro.restore-of={project}',
+                                           timeout=30).decode().split() if name not in previous.values()]
+    stale = []
+    if database:
+        stale = [name for name in psql(packages, project, database,
+                                       f"SELECT datname FROM pg_database WHERE datname LIKE '{live_name[:40].replace('_', chr(92) + '_')}\\_pre\\_%' "
+                                       f"AND datname <> '{previous_name}';").splitlines() if name]
+    discard(old, stale)
+    kept = ', '.join(([f'database {previous_name}'] if database else []) + [f'volume {name}' for name in previous.values()])
+    return {'snapshot': snapshot, 'activation': staged_instance.get('activation', 'active'), 'outbound': 'disabled', 'tables': len(restored) if database else 0,
+            'rows': sum(restored.values()) if database else 0, 'previous': kept,
+            'detail': f'Restored recovery point {snapshot[:8]} and verified it; '
+                      + ('started staged with outbound delivery off. Go live to resume delivery. '
+                         if staged_instance.get('activation') == 'staged' else 'restarted with outbound delivery off. ')
+                      + f'Previous data kept: {kept or "none"}'}
+
+
+def rollback(agent, packages, project, manifest, instance, generated, database, live_name, previous_name, live_volumes, previous,
+             done, before_counts, before_digests, error):
+    """Put the live data back exactly as it was before the swap, check it, and restart with the original activation."""
+    problems = []
+    try:
+        instances.compose(packages, project, 'stop', '--timeout', '20', *manifest['services'], timeout=180)
+    except ControlError:
+        problems.append('stopping the application')
+    for volume in done['volumes']:
+        try:
+            if volume not in before_digests:
+                raise ControlError('no digest from before the restore')
+            copy_volume(packages, previous[volume], live_volumes[volume])
+            if volume_digest(packages, live_volumes[volume]) != before_digests[volume]:
+                problems.append(f'{volume} volume differs from before the restore')
+        except ControlError:
+            problems.append(f'copying the {volume} volume back')
+    if done['database']:
+        try:
+            psql(packages, project, database,
+                 f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{previous_name}') "
+                 f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{live_name[:40]}_failed\";\n"
+                 f"ALTER DATABASE \"{previous_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n"
+                 f"DROP DATABASE IF EXISTS \"{live_name[:40]}_failed\" WITH (FORCE);\n")
+        except ControlError:
+            problems.append('renaming the database back')
+    if database and done['database']:
+        try:
+            if table_counts(packages, project, database, live_name) != before_counts:
+                problems.append('the database differs from before the restore')
+        except ControlError:
+            problems.append('checking the database')
+    try:
+        instances.render_files(agent, packages, project, manifest, instance, generated)
+        instances.start(packages, project, manifest)
+    except ControlError:
+        problems.append('restarting the application')
+    if problems:
+        raise runtime.OutcomeUnknown(f'The restore failed ({error}) and the rollback could not be confirmed: '
+                                     + '; '.join(problems) + '. Inspect the instance before retrying.')
+    raise ControlError(f'The restore failed and was rolled back; the data is as it was before. Cause: {error}')
 
 
 def wait_for_database(container, user, name, attempts=90):

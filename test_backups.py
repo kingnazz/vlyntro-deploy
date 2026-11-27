@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -290,6 +291,304 @@ class ControllerTests(unittest.TestCase):
             self.h.request('backup-now', auth='viewer@example.test', server='alpha-vps', project='crm-alpha')
 
 
+class RecoveryFenceTests(unittest.TestCase):
+    """Review finding: the old server must be fenced before the NAS password is rotated, and stay fenced."""
+
+    def setUp(self):
+        self.h = harness(self)
+        self.source = self.h.add_agent('alpha-vps')  # Online: it keeps collecting commands throughout.
+        self.target = self.h.add_agent('beta-vps')
+        with patch('backups.registrar', return_value={'user': 'maintenance'}):
+            self.h.request('backup-settings', servers_url='https://nas.example.ts.net:8000',
+                           maintenance_url='https://nas.example.ts.net:8001', registrar_url='https://nas.example.ts.net:8002',
+                           restic_image='restic/restic@sha256:' + 'b' * 64)
+        executor = self.h.executor
+        with executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) "
+                       "VALUES ('alpha-vps', 'crm-alpha', 'r-alpha', ?, ?, 'active', 0)",
+                       (backups.seal(executor, PASSWORD, 'rest:r-alpha'), backups.seal(executor, 'z' * 43, 'repo:r-alpha')))
+            backups.ensure_policy(db, 'alpha-vps', 'crm-alpha', backups.settings(executor), every=3600)
+            db.execute("INSERT INTO backups (id, server, project, created, status, snapshot) "
+                       "VALUES ('b1', 'alpha-vps', 'crm-alpha', 1, 'succeeded', ?)", ('c' * 64,))
+            db.execute("INSERT INTO instances VALUES ('i-alpha', 'cust', 'alpha-vps', 'crm-alpha', 'production', 'reference-crm', "
+                       "'1.0.0', 'active', '{}', '{}', 0, 1, 1, 'j', '')")
+        patcher = patch.object(executor, 'permitted', lambda *args, **kwargs: None)  # Agent policy is not under test.
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for target, value in (('lifecycle.template', {'name': 'reference-crm', 'version': '1.0.0'}),
+                              ('package.check_instance', {'profile': 'production', 'project': 'crm-alpha'})):
+            patcher = patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(executor.fleet, 'capabilities', return_value={'packages': True, 'backup': True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def recover(self, target='beta-vps'):
+        return self.h.request('backup-recover', instance='i-alpha', target=target, confirmation=f'RECOVER crm-alpha@{target}')
+
+    def source_commands(self):
+        return [c for c in self.h.executor.fleet.deliver('alpha-vps') if c['project'] == 'crm-alpha']
+
+    def test_the_online_source_is_fenced_before_rotation_and_never_receives_the_new_password(self):
+        executor = self.h.executor
+        # A backup was already handed to the source but not collected yet.
+        queued = backups.enqueue(executor, 'alpha-vps', 'crm-alpha', 'backup-offsite', {'kind': 'scheduled'}, 'Scheduled')
+        executor.run_job()
+        self.assertEqual(self.h.job(queued)['status'], 'dispatched')
+        seen = {}
+
+        def registrar(_, operation, **args):
+            # The moment the password changes, the source must already be cut off.
+            with executor.store.connection() as db:
+                seen['fence'] = backups.fenced(db, 'alpha-vps', 'crm-alpha')
+                seen['issuable'] = backups._repository(db, 'alpha-vps', 'crm-alpha')
+                seen['pending'] = db.execute("SELECT count(*) FROM commands WHERE server='alpha-vps' AND status='pending'").fetchone()[0]
+            seen['password'] = args['password']
+            return {'user': args['user']}
+
+        with patch('backups.registrar', side_effect=registrar):
+            started = self.recover()
+        self.assertEqual(seen['fence'], 'beta-vps')
+        self.assertIsNone(seen['issuable'], 'no credentials may be built for the old mapping once rotation starts')
+        self.assertEqual(seen['pending'], 0, 'commands the source had not collected are withdrawn')
+        self.assertEqual(self.source_commands(), [])
+        # Whatever the scheduler or an operator asks later, nothing is built or sent to the source for this project.
+        executor.tick()
+        later = backups.enqueue(executor, 'alpha-vps', 'crm-alpha', 'backup-offsite', {'kind': 'manual'}, 'Manual')
+        while executor.run_job():
+            pass
+        self.assertEqual(self.h.job(later)['status'], 'failed')
+        self.assertIn('fenced', self.h.job(later)['detail'])
+        self.assertEqual(self.h.job(queued)['status'], 'failed', 'the withdrawn backup is reported, not left dispatched')
+        self.assertEqual(self.source_commands(), [])
+        # The rotated password reaches only the replacement, sealed to it.
+        with executor.store.connection() as db:
+            provision = json.loads(db.execute('SELECT args FROM jobs WHERE id=?', (started['job'],)).fetchone()[0])
+        opened = __import__('instances').opened(self.target, provision['restore'], {'job': started['job'], 'purpose': 'repository'})
+        self.assertIn(seen['password'], opened['repository'])
+        with self.assertRaises(Exception):
+            __import__('instances').opened(self.source, provision['restore'], {'job': started['job'], 'purpose': 'repository'})
+        # The hand-over reactivates the repository on the new server only; the source stays fenced.
+        backups.adopt_job(executor, {'args': json.dumps({'server': 'beta-vps', 'project': 'crm-alpha', 'previous': 'alpha-vps'}),
+                                     'actor': 'system:backup'})
+        with executor.store.connection() as db:
+            self.assertIsNotNone(backups._repository(db, 'beta-vps', 'crm-alpha'))
+            self.assertEqual(backups.fenced(db, 'alpha-vps', 'crm-alpha'), 'beta-vps')
+
+    def test_a_restored_production_instance_stays_staged_until_it_goes_live(self):
+        completions = self.h.executor.fleet.completions
+        job = {'server': 'alpha-vps', 'project': 'crm-alpha'}
+
+        def status():
+            with self.h.executor.store.connection() as db:
+                return db.execute("SELECT status FROM instances WHERE id='i-alpha'").fetchone()[0]
+        with self.h.executor.store.connection(write=True) as db:
+            completions['restore-offsite'](db, job, 'succeeded', {'activation': 'staged', 'outbound': 'disabled'})
+        self.assertEqual(status(), 'staged')
+        with self.h.executor.store.connection(write=True) as db:
+            completions['go-live'](db, job, 'succeeded', {'outbound': 'live'})
+        self.assertEqual(status(), 'active')
+
+    def test_an_interrupted_recovery_resumes_onto_the_same_target_only(self):
+        with patch('backups.registrar', side_effect=ControlError('NAS unreachable')), self.assertRaises(ControlError):
+            self.recover()
+        with self.h.executor.store.connection() as db:
+            self.assertEqual(backups.fenced(db, 'alpha-vps', 'crm-alpha'), 'beta-vps', 'the fence survives the failure')
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE action='provision'").fetchone()[0], 0)
+        self.h.add_agent('gamma-vps')
+        with self.assertRaisesRegex(ControlError, 'resume it onto beta-vps'):
+            self.recover('gamma-vps')
+        with patch('backups.registrar', return_value={'user': 'r-alpha'}):
+            self.recover()
+        with self.h.executor.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE action='provision'").fetchone()[0], 1)
+        self.assertEqual(self.source_commands(), [])
+
+
+class FakeHost:
+    """The parts of a server a restore touches: PostgreSQL databases, Docker volumes and the application's state."""
+
+    MANIFEST = {'database': {'name': 'crm', 'user': 'crm'}, 'volumes': {'documents': {'class': 'customer'}},
+                'services': {'web': {}, 'worker': {'singleton': True}}}
+    INSTANCE = {'profile': 'production', 'project': 'crm-x', 'activation': 'active', 'outbound': 'live'}
+
+    def __init__(self, test, fail=()):
+        self.databases = {'crm': {'public.customers': 25}}
+        self.volumes = {'crm-x_documents': 'contract v2'}
+        self.running, self.rendered, self.fail, self.suppressed = True, [], set(fail), True
+        self.events = []
+        module = backup_agent
+        for name, value in {
+                'restore_database': self.restore_database, 'restore_volumes': self.restore_volumes,
+                'table_counts': lambda packages, project, database, name: dict(self.databases[name]),
+                'psql': self.psql, 'volume_digest': lambda packages, name: self.volumes[name], 'copy_volume': self.copy,
+                'outbound_suppressed': lambda packages, project, manifest: self.suppressed and not self.running_singletons(),
+                'settings': lambda agent: {'restic_image': 'r@sha256:' + 'a' * 64},
+                'credentials': lambda agent, command, section: ('rest:https://u:p@nas/u/repo', 'pw'),
+                'ensure_image': lambda image: None}.items():
+            patcher = patch.object(module, name, value)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+        for target, value in (('instances.load', lambda packages, project: (Path('/nonexistent'), self.MANIFEST, dict(self.INSTANCE), {})),
+                              ('instances.compose', self.compose), ('instances.render_files', self.render),
+                              ('instances.start', self.start), ('instances.remember', lambda *args: None),
+                              ('instances.fingerprint', lambda *args: 'f'), ('runtime.mutate', self.mutate),
+                              ('package.check_instance', lambda manifest, instance: instance),
+                              ('runtime.docker', self.docker), ('backup_agent.subprocess.run', self.remove)):
+            patcher = patch(target, value)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+    def running_singletons(self):
+        return self.running and self.rendered and self.rendered[-1] == 'active'
+
+    def step(self, name):
+        self.events.append(name)
+        if name in self.fail:
+            self.fail.discard(name)  # Fails once, like a real fault; the rollback's own steps then work.
+            raise ControlError(f'simulated failure: {name}')
+
+    def restore_database(self, section, packages, project, manifest, root, snapshot, name=None):
+        self.step('stage database')
+        self.databases[name] = {'public.customers': 30}
+        return self.databases[name]
+
+    def restore_volumes(self, section, project, manifest, root, snapshot, names=None):
+        self.step('stage volumes')
+        for name in names.values():
+            self.volumes[name] = 'contract v1'
+
+    def psql(self, packages, project, database, sql, name='postgres', timeout=300):
+        renames = re.findall(r'ALTER DATABASE "([^"]+)" RENAME TO "([^"]+)"', sql)
+        if renames:
+            self.step('swap database' if 'restore' in renames[1][0] or not any('failed' in b for _, b in renames) else 'swap back')
+            assert not self.running, 'databases are only renamed while the application is stopped'
+            staged = dict(self.databases)
+            for old, new in renames:  # One transaction: all or nothing.
+                staged[new] = staged.pop(old)
+            self.databases = staged
+        for dropped in re.findall(r'DROP DATABASE IF EXISTS "([^"]+)"', sql):
+            self.databases.pop(dropped, None)
+        if 'SELECT datname FROM pg_database' in sql:
+            keep = re.search(r"datname <> '([^']+)'", sql).group(1)
+            return '\n'.join(name for name in self.databases if name.startswith('crm_pre_') and name != keep)
+        return ''
+
+    def copy(self, packages, source, target):
+        self.step(f'copy {source} -> {target}')
+        assert not self.running, 'live volumes are only replaced while the application is stopped'
+        self.volumes[target] = self.volumes[source]
+
+    def compose(self, packages, project, *args, **options):
+        self.step(args[0])
+        if args[0] == 'stop':
+            self.running = False
+
+    def render(self, agent, packages, project, manifest, instance, generated, supplied=None):
+        self.rendered.append(instance['activation'])
+
+    def start(self, packages, project, manifest, wait=180):
+        self.step('start')
+        self.running = True
+
+    def mutate(self, *args, timeout):
+        if args[:2] == ('volume', 'create'):
+            self.volumes.setdefault(args[-1], '')
+
+    def docker(self, *args, **options):
+        if args[:2] == ('volume', 'ls'):
+            return ' '.join(name for name in self.volumes if '-restore-' in name or '-pre-' in name).encode()
+        return b''
+
+    def remove(self, argv, **options):
+        if argv[-3:-1] == ['rm', '--force']:
+            self.volumes.pop(argv[-1], None)
+        return SimpleNamespace(returncode=0)
+
+
+class StagedRestoreTests(unittest.TestCase):
+    """Review finding: an in-place restore must never leave the instance down with a partial restore."""
+
+    COMMAND = {'project': 'crm-x', 'job': 'abcdef12' + '0' * 24,
+               'args': {'snapshot': 'c' * 64, 'recovery_point': 'sealed', 'repository': 'sealed'}}
+
+    def restore(self, host, **changes):
+        command = {**self.COMMAND, 'args': {**self.COMMAND['args'], **changes}}
+        agent = SimpleNamespace(policy=lambda: {'packages': {'root': '/srv', 'archive_image': 'b@sha256:' + '0' * 64}},
+                                work_dir=Path(tempfile.mkdtemp()))
+        self.addCleanup(__import__('shutil').rmtree, agent.work_dir, True)
+        return backup_agent.restore_action(agent, command, {})
+
+    def test_a_verified_restore_swaps_and_comes_back_staged_with_outbound_off(self):
+        host = FakeHost(self)
+        host.databases['crm_pre_0ld0ld00'] = {'public.customers': 1}  # From an earlier restore.
+        host.volumes['crm-x_documents-pre-0ld0ld00'] = 'contract v0'
+        result = self.restore(host)
+        self.assertNotIn('crm_pre_0ld0ld00', host.databases, 'only the latest restore keeps a previous copy')
+        self.assertNotIn('crm-x_documents-pre-0ld0ld00', host.volumes)
+        self.assertEqual(host.databases['crm'], {'public.customers': 30})
+        self.assertEqual(host.databases['crm_pre_abcdef12'], {'public.customers': 25}, 'the previous data is kept')
+        self.assertEqual(host.volumes['crm-x_documents'], 'contract v1')
+        self.assertEqual(host.volumes['crm-x_documents-pre-abcdef12'], 'contract v2')
+        self.assertNotIn('crm-x_documents-restore-abcdef12', host.volumes, 'staged copies are removed')
+        self.assertEqual((result['activation'], result['outbound']), ('staged', 'disabled'))
+        self.assertEqual(host.rendered, ['staged'])
+        self.assertLess(host.events.index('stage database'), host.events.index('stop'), 'staging happens while the app still runs')
+
+    def test_a_restore_without_a_pre_restore_point_is_refused(self):
+        host = FakeHost(self)
+        with self.assertRaisesRegex(ControlError, 'pre-restore recovery point'):
+            self.restore(host, recovery_point=None)
+        self.assertEqual(host.events, [])
+
+    def test_an_incomplete_recovery_point_changes_nothing_live(self):
+        for failing in ('stage database', 'stage volumes'):
+            with self.subTest(failing):
+                host = FakeHost(self, fail={failing})
+                with self.assertRaisesRegex(ControlError, 'simulated'):
+                    self.restore(host)
+                self.assertTrue(host.running, 'the application never stopped')
+                self.assertNotIn('stop', host.events)
+                self.assertEqual((host.databases, host.volumes), ({'crm': {'public.customers': 25}}, {'crm-x_documents': 'contract v2'}))
+
+    def test_a_failed_swap_is_rolled_back_and_checked(self):
+        for failing in ('copy crm-x_documents-restore-abcdef12 -> crm-x_documents', 'start'):
+            with self.subTest(failing):
+                host = FakeHost(self, fail={failing})
+                with self.assertRaisesRegex(ControlError, 'rolled back; the data is as it was before'):
+                    self.restore(host)
+                self.assertEqual(host.databases['crm'], {'public.customers': 25})
+                self.assertEqual(host.volumes['crm-x_documents'], 'contract v2')
+                self.assertEqual(host.rendered[-1], 'active', 'the original activation is restored')
+                self.assertTrue(host.running)
+                self.assertFalse([name for name in host.volumes if 'abcdef12' in name], 'no staging or aside copies are left')
+                self.assertFalse([name for name in host.databases if 'abcdef12' in name or 'failed' in name])
+
+    def test_outbound_that_cannot_be_confirmed_off_is_rolled_back(self):
+        host = FakeHost(self)
+        host.suppressed = False
+        with self.assertRaisesRegex(ControlError, 'Outbound delivery could not be confirmed off'):
+            self.restore(host)
+        self.assertEqual(host.databases['crm'], {'public.customers': 25})
+
+    def test_a_rollback_that_cannot_be_proven_needs_review_and_keeps_the_previous_copy(self):
+        host = FakeHost(self, fail={'start'})
+        original = host.copy
+
+        def corrupt(packages, source, target):
+            original(packages, source, target)
+            if source.endswith('-pre-abcdef12'):
+                host.volumes[target] = 'half copied'
+
+        host.copy = corrupt
+        patch.object(backup_agent, 'copy_volume', corrupt).start()
+        self.addCleanup(patch.stopall)
+        with self.assertRaises(__import__('runtime').OutcomeUnknown):
+            self.restore(host)
+        self.assertEqual(host.volumes['crm-x_documents-pre-abcdef12'], 'contract v2', 'kept for the operator')
+
+
 class SchemaTests(unittest.TestCase):
     def test_phase_three_database_upgrades_to_version_four(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -297,7 +596,7 @@ class SchemaTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 schema.migrate(db)
                 schema.migrate(db)
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 5)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 6)
                 columns = {row[1] for row in db.execute('PRAGMA table_info(backups)')}
                 self.assertTrue({'snapshot', 'seconds', 'forgotten', 'copied'} <= columns)
                 self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_repositories'").fetchone())

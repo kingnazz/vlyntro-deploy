@@ -40,6 +40,7 @@ FORMS = {
     'onboard-begin': ({'server'}, set(), 4096),
     'onboard-scan': ({'server', 'port'}, set(), 4096),
     'onboard-trust': ({'server', 'fingerprint'}, set(), 4096),
+    'onboard-discard': ({'server', 'confirmation'}, set(), 4096),
     'onboard-settings': ({'root', 'archive_image', 'caddy_image', 'acme_email', 'controller_url', 'registries', 'tls', 'steps'}, set(), 4096),
     'budget': ({'name', 'memory'}, set(), 4096),
     'remote-logs': ({'server', 'project'}, set(), 4096),

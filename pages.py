@@ -20,7 +20,7 @@ TONES = {
     'provisioning': 'progress', 'queued': 'progress', 'dispatched': 'progress', 'in progress': 'progress', 'onboarding': 'progress',
     'awaiting first report': 'progress', 'awaiting server': 'progress', 'confirm host key': 'warning', 'ready to bootstrap': 'progress',
     'pending': 'neutral', 'skipped': 'neutral', 'suspended': 'neutral', 'retired': 'neutral', 'interrupted': 'neutral',
-    'offline': 'critical', 'failed': 'critical', 'revoked': 'critical', 'unhealthy': 'critical', 'bootstrap failed': 'critical',
+    'offline': 'critical', 'failed': 'critical', 'revoked': 'critical', 'unhealthy': 'critical', 'bootstrap failed': 'critical', 'cleanup required': 'critical',
     'rolled back': 'warning', 'expired': 'warning', 'lost': 'neutral', 'churned': 'neutral', 'prospect': 'neutral',
     'demo': 'progress', 'proposal': 'progress', 'paused': 'neutral',
     'protected': 'good', 'passed': 'good', 'failing': 'critical', 'overdue': 'warning', 'setting up': 'progress',
@@ -42,7 +42,7 @@ OK_MESSAGES = {
     'password': 'New password requested. Show the login again in a few seconds to share it.',
     'backup-queued': 'Backup started. This page updates when it finishes.',
     'test-queued': 'Restore test started. It restores into an isolated database and compares every table.',
-    'restore-queued': 'Restore started. Deploy takes a recovery point of the current state first.',
+    'restore-queued': 'Restore started. Deploy takes a recovery point of the current state first, restores beside the live data and swaps only once the copy is verified. The CRM comes back staged with outbound delivery off: go live when it looks right.',
     'protecting': 'Creating the backup repository. The first backup follows within a minute.',
     'recovery-queued': 'Recovery started on the replacement server. Follow it under Customers.',
 }
@@ -684,13 +684,24 @@ def onboarding_panel(server, record, settings, fingerprint, token, operator):
         steps.append('<li><h3>Confirm the fingerprint</h3><p>Compare with the fingerprint in the provider’s console or welcome email. Choose the one that matches exactly.</p>'
                      + form('onboard-trust', token, {'server': server['host']}, select('Fingerprint', 'fingerprint', options) + button('It matches'), back, 'stack') + '</li>')
     if record['status'] == 'ready to bootstrap':
-        steps.append(f'<li><h3>Bootstrap</h3><p>Host key pinned: <code>{esc(record["host_key"])}</code>. The controller connects once, installs Docker, the agent, the managed proxy, firewall and SSH hardening, then removes its key.</p>'
+        steps.append(f'<li><h3>Bootstrap</h3><p>Host key pinned: <code>{esc(record["host_key"])}</code>. The controller connects once, removes its key from the server first, installs Docker, the agent, the managed proxy and the firewall, then hardens SSH and checks the settings SSH actually applies.</p>'
                      + form('review', token, {'server': 'controller', 'project': server['host'], 'action': 'bootstrap'}, button('Review bootstrap'), back) + '</li>')
     if record['status'] in ('bootstrapped',):
-        steps.append('<li class="done-step"><h3>Bootstrapped</h3><p>The bootstrap key was removed. The agent reports within a minute.</p></li>')
+        steps.append('<li class="done-step"><h3>Bootstrapped</h3><p>The bootstrap key was removed and SSH hardening verified. The agent reports within a minute.</p></li>')
     if record['status'] == 'bootstrap failed':
-        steps.append('<li><h3>Bootstrap failed</h3><p>Check the audit log for the step that stopped. The key was destroyed; create a new one to retry.</p>'
+        steps.append('<li><h3>Bootstrap failed</h3><p>Check the audit log for the step that stopped. The server removed the bootstrap key and the controller destroyed its copy; create a new one to retry.</p>'
                      + form('onboard-begin', token, {'server': server['host']}, button('Create a new bootstrap key', 'secondary'), back) + '</li>')
+    if record['status'] == 'cleanup required':
+        phrase = f'KEY REMOVED {server["host"]}'
+        steps.append('<li><h3>Remove the bootstrap key</h3><p>The bootstrap stopped before the server confirmed removing its key, so the key may still let root in. '
+                     'The controller kept it only to remove it.</p>'
+                     + form('review', token, {'server': 'controller', 'project': server['host'], 'action': 'bootstrap-cleanup'},
+                            button('Review key removal'), back)
+                     + f'<p>If SSH no longer answers, remove the line ending in <code>vlyntro-deploy-bootstrap-{esc(server["host"])}</code> from '
+                     '<code>/root/.ssh/authorized_keys</code> in the provider console, or rebuild the server, then confirm here.</p>'
+                     + form('onboard-discard', token, {'server': server['host']},
+                            field(f'Type {phrase}', 'confirmation', required=True, ident=True) + button('Confirm key removed', 'secondary'), back, 'stack')
+                     + '</li>')
     return f'<section class="panel panel-accent"><h2>Onboarding</h2><p>Controller fingerprint <code>{esc(fingerprint)}</code></p><ol class="steps">{"".join(steps)}</ol></section>'
 
 
@@ -1018,10 +1029,13 @@ def backup_detail(data, token, operator):
                            + button('Save backup policy', 'secondary'), back, 'stack')
         restore = ''
         if options:
-            restore = form('backup-restore', token, target,
+            restore = ('<p class="hint">The current data is kept: Deploy restores beside it, verifies every table and volume, then '
+                       'swaps. If anything fails it puts the current data back. The CRM restarts staged, with outbound delivery off, '
+                       'until you go live again.</p>'
+                       + form('backup-restore', token, target,
                            select('Recovery point', 'snapshot', [('', 'Choose a recovery point')] + options, required=True)
                            + phrase_field(f'RESTORE {project}@{server}', 'restore')
-                           + button('Restore this recovery point', 'danger'), back, 'stack')
+                           + button('Restore this recovery point', 'danger'), back, 'stack'))
         targets = [(item['host'], item['label']) for item in data.get('targets', [])]
         if targets and instance.get('id'):
             recover = form('backup-recover', token, {'instance': instance['id']},

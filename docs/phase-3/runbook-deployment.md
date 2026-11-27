@@ -72,8 +72,26 @@ further shell work is needed:
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the console,
    **It matches**, then **Review bootstrap** and type the confirmation.
 
-Check: the server shows Online with CPU, memory and disk; the onboarding panel
-reports the bootstrap key was removed.
+Check: the server shows Online with CPU, memory and disk. The onboarding panel reports that the bootstrap
+key was removed and SSH hardening verified.
+
+How the bootstrap protects the key and SSH:
+
+- **Key first.** The bootstrap removes its own key from `/root/.ssh/authorized_keys` before any other step.
+  The controller destroys its copy only once the server reported the key gone.
+- **Hardening that wins.** SSH hardening goes into `sshd_config.d/00-vlyntro.conf`, which takes precedence
+  over provider files such as `50-cloud-init.conf`.
+- **Verified as applied.** The bootstrap fails unless `sshd -T` reports password and keyboard-interactive
+  logins off and root limited to keys.
+
+If a bootstrap stops before the server confirmed removing the key, the panel shows **Remove the bootstrap
+key**:
+
+- **Review key removal** connects once more, only to remove it.
+- If SSH no longer answers, delete the line ending in `vlyntro-deploy-bootstrap-<server>` from
+  `/root/.ssh/authorized_keys` in the provider console, or rebuild the server. Then type the confirmation shown.
+
+A new bootstrap key cannot be issued until one of these is done.
 
 For every later server, set the agent connection back to
 `https://agents.vlyntro.com` and add that server's service token to its

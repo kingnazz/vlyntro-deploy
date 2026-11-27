@@ -380,6 +380,13 @@ def backup_finished(db, job, status, payload):
                                      f'Backup of {project} on {server} failed', detail))
 
 
+def restored(db, job, status, payload):
+    """An in-place restore leaves a production instance staged, with outbound delivery off, until it goes live again."""
+    if status == 'succeeded' and isinstance(payload, dict) and payload.get('activation') == 'staged':
+        db.execute("UPDATE instances SET status='staged', updated=? WHERE server=? AND project=? AND status='active'",
+                   (now(), job['server'], job['project']))
+
+
 def restore_test_finished(db, job, status, payload):
     server, project = job['server'], job['project']
     args = json.loads(job['args'] or '{}')
@@ -647,6 +654,43 @@ def restore_controller(repository, password, target, snapshot='latest', force=Fa
 
 # Recovery onto a newly provisioned server ---------------------------------------------------------
 
+def fenced(db, server, project):
+    row = db.execute('SELECT target FROM fences WHERE server=? AND project=?', (server, project)).fetchone()
+    return row[0] if row else None
+
+
+def fence(db, executor, actor, server, project, target):
+    """Cut a server off from a project before its backup credentials are rotated for a recovery elsewhere.
+
+    In one transaction: the repository stops being issued to anyone (status 'recovering'), nothing more is dispatched
+    to the old server for this project, and commands it has not collected yet are withdrawn. Rotation only happens
+    after this commits, so the old server can never be handed the new password.
+    """
+    db.execute('INSERT OR IGNORE INTO fences (server, project, target, reason, actor, created) VALUES (?,?,?,?,?,?)',
+               (server, project, target, 'recovered onto ' + target, actor, now()))
+    db.execute("UPDATE backup_repositories SET status='recovering' WHERE server=? AND project=?", (server, project))
+    withdrawn = [row['job'] for row in db.execute(
+        "SELECT job FROM commands WHERE server=? AND project=? AND status='pending'", (server, project))]
+    db.execute("UPDATE commands SET status='cancelled', finished=? WHERE server=? AND project=? AND status='pending'",
+               (now(), server, project))
+    for job in withdrawn:
+        db.execute("UPDATE jobs SET status='failed', updated=?, detail=? WHERE id=? AND status IN ('dispatched','queued')",
+                   (now(), f'Withdrawn: {project} is being recovered onto {target}', job))
+    lifecycle.audit(executor, db, actor, server, project, 'recovery', 'fenced',
+                    f'Nothing more is sent to {server} for {project}; {len(withdrawn)} undelivered command(s) withdrawn')
+
+
+def guard_dispatch(original):
+    """Refuse to build any command for a fenced server and project, whatever the action."""
+    def command_args(executor, db, row, archive):
+        target = fenced(db, row['server'], row['project'])
+        if target:
+            raise ControlError(f'{row["project"]} on {row["server"]} was fenced when it was recovered onto {target}; '
+                               'nothing is sent to that server for it')
+        return original(db, row, archive)
+    return command_args
+
+
 def recover(executor, actor, request):
     """Rebuild a production instance on another onboarded server from its latest (or a chosen) recovery point."""
     instance = lifecycle.instance_row(executor, lifecycle.text(request, 'instance', 16))
@@ -667,10 +711,16 @@ def recover(executor, actor, request):
     snapshot = lifecycle.text(request, 'snapshot', 64) or verified or (points[0]['snapshot'] if points else '')
     if snapshot not in {p['snapshot'] for p in points}:
         raise ControlError('Choose a recovery point Deploy recorded; it never restores an unrecorded snapshot')
-    with executor.store.connection() as db:
+    with executor.store.connection(write=True) as db:
         if db.execute('SELECT 1 FROM instances WHERE server=? AND project=?', (target, instance['project'])).fetchone():
             raise ControlError(f'{target} already has {instance["project"]}; a recovery may already be running')
-    # Cut the old server off first: from here on its NAS password no longer works, whatever it does next.
+        started = fenced(db, instance['server'], instance['project'])
+        if started and started != target:
+            raise ControlError(f'A recovery of {instance["project"]} onto {started} was started; resume it onto {started}')
+        # Fence first and commit: from here on nothing for this project is built or sent to the old server, so
+        # it can never receive the password the next step creates. An interrupted recovery resumes from here.
+        fence(db, executor, actor, instance['server'], instance['project'], target)
+    # Then cut the old server's NAS access: its current password stops working, whatever it does next.
     rotate(executor, repository)
     repository = repository_row(executor, instance['server'], instance['project'])
     manifest = lifecycle.template(executor, instance['template'], instance['version'])
@@ -703,6 +753,8 @@ def adopt_job(executor, row):
     with executor.store.connection(write=True) as db:
         for table in ('backup_repositories', 'backup_policies', 'backups', 'restore_tests'):
             db.execute(f'UPDATE {table} SET server=? WHERE server=? AND project=?', (server, previous, project))
+        db.execute("UPDATE backup_repositories SET status='active' WHERE server=? AND project=? AND status='recovering'",
+                   (server, project))
         db.execute("UPDATE instances SET status='replaced', updated=? WHERE server=? AND project=? AND status IN ('active','staged','suspended')",
                    (now(), previous, project))
         lifecycle.audit(executor, db, row['actor'], server, project, 'recovery', 'completed', f'Backups moved from {previous}')
@@ -994,6 +1046,10 @@ def install(executor, state_dir):
         actions = original(server, project)
         return actions + list(CONTROLLER_JOBS) if server == 'controller' else actions
     executor.remote_actions = remote_actions
+    executor.command_args = guard_dispatch(executor.command_args).__get__(executor)
+    executor.fleet.completions['restore-offsite'] = restored
+    # A restored production instance comes back staged; the generic go-live is what makes it active again.
+    executor.fleet.completions.setdefault('go-live', lifecycle.instance_finished('active'))
     executor.fleet.completions['backup-offsite'] = backup_finished
     executor.fleet.completions['restore-test'] = restore_test_finished
     executor.fleet.observers.append(observe)

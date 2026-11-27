@@ -140,7 +140,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertGreaterEqual(len(calls), 3)
 
-    def test_a_hung_bootstrap_still_erases_its_key(self):
+    def test_a_hung_bootstrap_without_confirmation_keeps_its_key_for_cleanup(self):
         h = self.h
         h.request('register', host='northwind-vps', label='Northwind', environment='production', address='203.0.113.7')
         started = h.request('onboard-begin', server='northwind-vps')
@@ -155,9 +155,12 @@ class DeliveryTests(unittest.TestCase):
         job = h.job(draft['id'])
         self.assertEqual(job['status'], 'failed')
         self.assertIn('did not finish', job['detail'])
+        self.assertIn('may still be authorized', job['detail'])
         with h.executor.store.connection() as db:
             record = db.execute('SELECT private_key, status FROM onboarding').fetchone()
-        self.assertEqual((record['private_key'], record['status']), ('', 'bootstrap failed'))
+        # Review finding: nothing confirmed the server removed the key, so the controller keeps the one copy that can.
+        self.assertTrue(record['private_key'])
+        self.assertEqual(record['status'], 'cleanup required')
         with self.assertRaisesRegex(ControlError, 'plain email'):
             h.request('onboard-settings', acme_email='ops@vlyntro.com\n}\nimport /etc/passwd')
 

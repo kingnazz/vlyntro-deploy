@@ -28,6 +28,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -37,6 +38,7 @@ spec.loader.exec_module(phase3)
 sh, wait, step, ensure, digest, Run = phase3.sh, phase3.wait, phase3.step, phase3.ensure, phase3.digest, phase3.Run
 
 import agent as agent_module  # noqa: E402
+import backup_agent  # noqa: E402
 import backup_registrar  # noqa: E402
 import backups  # noqa: E402
 import executor  # noqa: E402
@@ -278,6 +280,11 @@ def scenario(run, base):
     def job_done(job_id, timeout=600):
         return wait(f'job {job_id[:8]}', lambda: job_row(job_id), timeout, 2)
 
+    def instance_status(project):
+        with service.store.connection() as db:
+            return db.execute("SELECT status FROM instances WHERE server='alpha-vps' AND project=? "
+                              "AND status NOT IN ('replaced', 'retired', 'deleted')", (project,)).fetchone()[0]
+
     manual = job_done(queue('backup-now', server='alpha-vps', project='crm-alpha'))
     assert manual['status'] == 'succeeded', manual
     points = backups.recovery_points(service, 'alpha-vps', 'crm-alpha')
@@ -337,7 +344,35 @@ def scenario(run, base):
     assert int(psql('crm-alpha', 'SELECT count(*) FROM customers')) == alpha_rows
     assert web_exec('crm-alpha', 'cat', '/srv/documents/contract-001.txt') == 'signed contract (synthetic)'
     assert 'pre-restore' in [p['origin'] for p in backups.recovery_points(service, 'alpha-vps', 'crm-alpha')]
-    print(f'   {alpha_rows} customer rows and the document are back; a pre-restore point was taken first')
+    assert instance_status('crm-alpha') == 'staged', 'A restored production CRM comes back staged'
+    env = json.loads(sh('docker', 'inspect', '--format', '{{json .Config.Env}}', sh('docker', 'ps', '-q', '--filter',
+                     'label=com.docker.compose.project=crm-alpha', '--filter', 'label=com.docker.compose.service=web')))
+    assert 'VLYNTRO_OUTBOUND=disabled' in env, 'Outbound delivery must be off after a restore'
+    assert not sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=crm-alpha', '--filter',
+                  'label=com.docker.compose.service=worker'), 'Singletons stay stopped until go-live'
+    assert psql('crm-alpha', "SELECT count(*) FROM pg_database WHERE datname LIKE 'crm\\_pre\\_%'") == '1', 'The previous data is kept'
+    print(f'   {alpha_rows} customer rows and the document are back, verified before the swap; a pre-restore point was taken '
+          'first; the CRM is staged with outbound off and the previous database is kept')
+    relive = secrets.token_hex(16)  # Going live again is the operator's separate, approved step.
+    service.store.enqueue(OP, 'alpha-vps', 'crm-alpha', 'go-live', {}, 'Go live after the restore', relive)
+    live = job_done(relive)
+    assert live['status'] == 'succeeded' and instance_status('crm-alpha') == 'active', live
+
+    # A swap that fails on real Docker and PostgreSQL must put back exactly what was there.
+    psql('crm-alpha', "DELETE FROM customers WHERE id = (SELECT min(id) FROM customers)")
+    web_exec('crm-alpha', 'sh', '-c', 'echo amended > /srv/documents/contract-001.txt')
+    rows_before = psql('crm-alpha', 'SELECT count(*) FROM customers')
+    with patch.object(backup_agent, 'outbound_suppressed', return_value=False):
+        failed = job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
+                                confirmation='RESTORE crm-alpha@alpha-vps'))
+    assert failed['status'] == 'failed' and 'rolled back' in failed['detail'], failed
+    wait('application back after the rollback', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+    assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before
+    assert web_exec('crm-alpha', 'cat', '/srv/documents/contract-001.txt') == 'amended'
+    assert instance_status('crm-alpha') == 'active', 'A rolled-back restore keeps the instance live'
+    assert not sh('docker', 'volume', 'ls', '-q', '--filter', 'name=-restore-'), 'No staged copies are left'
+    print(f'   a restore failing after the swap rolled back on real Docker and PostgreSQL: {rows_before} rows and the amended '
+          'document are exactly as before, and the CRM stays live')
 
     step('Retention by explicit IDs, unexpected snapshots, secondary copy')
     request('backup-policy', server='alpha-vps', project='crm-alpha', keep_last=1, keep_daily=1, keep_weekly=0, keep_monthly=0,
@@ -392,8 +427,8 @@ def scenario(run, base):
                                                              'alpha-vps', late_job), {'job': late_job, 'purpose': 'repository'})
     assert restic_as(late, ['snapshots']).returncode == 0
     final_point = backups.recovery_points(service, 'alpha-vps', 'crm-alpha')[0]['snapshot']
-    agents['alpha-vps'].halt.set()
     instances.teardown_files(alpha, alpha.policy()['packages'], 'crm-alpha', volumes=True)
+    fenced_from = int(time.time())  # Alpha's agent stays online and polling throughout, like a compromised server.
     recovery = request('backup-recover', instance=customers['crm-alpha'], target='alpha-spare', snapshot=final_point,
                        confirmation='RECOVER crm-alpha@alpha-spare')
     finished = job_done(recovery['job'], 900)
@@ -404,8 +439,15 @@ def scenario(run, base):
     assert restic_as(late, ['snapshots']).returncode != 0, 'Credentials captured on the lost server still work'
     after = job_done(queue('backup-now', server='alpha-spare', project='crm-alpha'))
     assert after['status'] == 'succeeded', after
-    print(f'   {before} customer rows and the document recovered on alpha-spare (staged, outbound off); '
-          'the lost server’s NAS password no longer works; backups continue from the new server')
+    refused = job_done(backups.enqueue(service, 'alpha-vps', 'crm-alpha', 'backup-offsite', {'kind': 'manual'}, 'After recovery'))
+    assert refused['status'] == 'failed' and 'fenced' in refused['detail'], refused
+    with service.store.connection() as db:
+        sent = db.execute('SELECT count(*) FROM commands WHERE server=? AND project=? AND created >= ?',
+                          ('alpha-vps', 'crm-alpha', fenced_from)).fetchone()[0]
+    assert sent == 0, f'{sent} command(s) for crm-alpha reached the fenced server'
+    agents['alpha-vps'].halt.set()
+    print(f'   {before} customer rows and the document recovered on alpha-spare (staged, outbound off); the online old '
+          'server was fenced first: no command reached it and its NAS password no longer works; backups continue from the new server')
 
     step('Storage monitoring and the audit trail')
     usage = backups.refresh_usage(service, force=True)

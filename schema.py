@@ -200,6 +200,16 @@ PHASE_5 = [
 ]
 
 
+PHASE_6 = [
+    # A server cut off from one project when the project is recovered elsewhere: nothing is dispatched to it for
+    # that project again, so it can never be handed the rotated backup credentials.
+    '''CREATE TABLE IF NOT EXISTS fences (
+        server TEXT NOT NULL, project TEXT NOT NULL, target TEXT NOT NULL, reason TEXT NOT NULL,
+        actor TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (server, project)
+    )''',
+]
+
+
 def _apply(db, statements):
     for statement in statements:
         if 'ADD COLUMN' in statement:
@@ -238,6 +248,9 @@ def migrate(db):
     if db.execute('PRAGMA user_version').fetchone()[0] < 5:
         _apply(db, PHASE_5)
         db.execute('PRAGMA user_version=5')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 6:
+        _apply(db, PHASE_6)
+        db.execute('PRAGMA user_version=6')
 
 
 def verify_chain(db):

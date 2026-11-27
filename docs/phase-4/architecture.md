@@ -68,6 +68,9 @@ customer server (agent, tag:vlyntro-server)        Synology (tag:vlyntro-backup)
 | It uses maintenance or account management | Separate maintenance account; signed registrar | 401; forged request 403 |
 | It writes fake snapshots to push real ones out of retention | Retention only counts controller-recorded IDs | Planted snapshot reported and kept |
 | Credentials taken from a lost server are reused | Recovery rotates the account password | Old password rejected after recovery |
+| The old server is handed the rotated password during a recovery | It is fenced before rotation: no credentials are issued for the old mapping and nothing is dispatched to it | Unit test with the source online; acceptance asserts no command reached it |
+| A restore fails half-way and leaves the CRM down | Staged restore beside the live data, atomic database swap, verified rollback | Unit tests for every failure point; real rollback in the acceptance |
+| A restored CRM sends email from old data | It restarts staged; outbound off is confirmed on the running containers | Acceptance checks the containers' environment and singletons |
 | A manifest or controller redirects data elsewhere | Endpoint allowlist in the root-owned agent policy | Unit test |
 | Backups silently stop | Overdue detection, failure and restore-test alerts, signed webhook | Failure webhook verified |
 | Deploy itself is lost | Self-backup and `backups.py restore-controller` | Chain verified, identity restored |
@@ -85,7 +88,10 @@ customer server (agent, tag:vlyntro-server)        Synology (tag:vlyntro-backup)
    - it runs migrations;
    - it starts with activation `staged`, so outbound email and background jobs stay off until go-live is
      approved.
-3. Before the replacement is dispatched, the account's NAS password is rotated, so the old server is cut off
-   whatever it does next. Only a recovery point Deploy recorded can be chosen; the default is the newest
+3. Before the replacement is dispatched, the old server is fenced for this instance. In one committed
+   transaction its repository stops being issued, its uncollected commands are withdrawn, and nothing is
+   dispatched to it for this instance again. Only then is the account's NAS password rotated, so the old
+   server is cut off whatever it does next and can never receive the new password. An interrupted recovery
+   resumes onto the same target. Only a recovery point Deploy recorded can be chosen; the default is the newest
    one that passed a restore test. Afterwards, a persisted hand-over job moves the repository, policy,
    recovery points and restore tests to the new server.

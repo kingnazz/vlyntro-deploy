@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import io
 import json
+import os
 import shutil
 import subprocess
 import tarfile
@@ -283,6 +284,105 @@ class OnboardingTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlError, 'Images must be pinned'):
             h.request('onboard-settings', caddy_image='caddy:latest')
         self.assertNotIn('public_key', h.request('onboarding', VIEW)['onboarding'][0])
+
+
+class BootstrapHardeningTests(unittest.TestCase):
+    """Review finding: an interrupted bootstrap must not orphan an authorized key, and SSH hardening must be verified."""
+
+    SETTINGS = {'root': '/srv/vlyntro', 'registries': ['ghcr.io/kingnazz/'], 'archive_image': 'b@sha256:' + '0' * 64,
+                'caddy_image': 'c@sha256:' + '0' * 64, 'max_projects': 5, 'acme_email': 'ops@vlyntro.com'}
+
+    def test_the_key_is_removed_before_any_step_and_only_reported_once_gone(self):
+        text = onboarding.script('northwind-vps', 'c', self.SETTINGS, 'f', 'https://a.example')
+        self.assertLess(text.index('\nremove_key\n'), text.index('step packages'), 'removal must come before every step')
+        with tempfile.TemporaryDirectory() as folder:
+            keys = Path(folder) / 'authorized_keys'
+            keys.write_text('ssh-ed25519 AAAA operator@laptop\nssh-ed25519 BBBB vlyntro-deploy-bootstrap-northwind-vps\n')
+            snippet = onboarding.REMOVE_KEY.replace('/root/.ssh/authorized_keys', str(keys))
+            for _ in range(2):  # Idempotent: a cleanup run after a removal still confirms.
+                ran = subprocess.run(['bash', '-c', 'set -euo pipefail\nMARKER=vlyntro-deploy-bootstrap-northwind-vps\n' + snippet],
+                                     capture_output=True, text=True)
+                self.assertEqual((ran.returncode, ran.stdout.strip()), (0, 'VLYNTRO-KEY-REMOVED'), ran.stderr)
+            self.assertEqual(keys.read_text(), 'ssh-ed25519 AAAA operator@laptop\n', 'other keys are kept')
+            keys.write_text('ssh-ed25519 BBBB vlyntro-deploy-bootstrap-northwind-vps\n')
+            Path(folder).chmod(0o500)  # The key cannot be removed here, so nothing may claim it was.
+            try:
+                ran = subprocess.run(['bash', '-c', 'set -euo pipefail\nMARKER=vlyntro-deploy-bootstrap-northwind-vps\n' + snippet],
+                                     capture_output=True, text=True)
+                if os.geteuid() != 0:  # Root ignores directory permissions; the Mac worker runs unprivileged.
+                    self.assertNotIn('VLYNTRO-KEY-REMOVED', ran.stdout)
+            finally:
+                Path(folder).chmod(0o700)
+
+    def test_hardening_wins_over_provider_drop_ins_and_is_verified_as_applied(self):
+        text = onboarding.script('northwind-vps', 'c', self.SETTINGS, 'f', 'https://a.example', ('ssh',))
+        self.assertIn('/etc/ssh/sshd_config.d/00-vlyntro.conf', text)  # Sorts before 50-cloud-init.conf.
+        self.assertIn('rm -f /etc/ssh/sshd_config.d/60-vlyntro.conf', text)
+        self.assertIn('-T -C', text)
+        for setting in ('passwordauthentication no', 'kbdinteractiveauthentication', 'permitrootlogin (prohibit-password'):
+            self.assertIn(setting, text)
+        self.assertLess(text.index('-T -C'), text.index('VLYNTRO-SSH-VERIFIED'))
+        self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True).returncode, 0)
+
+    def ready(self):
+        h = harness(self)
+        h.request('register', host='northwind-vps', label='Northwind', environment='production', address='203.0.113.7')
+        started = h.request('onboard-begin', server='northwind-vps')
+        line = '203.0.113.7 ' + started['public_key'].rsplit(' ', 1)[0]
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, line + '\n', '')):
+            scanned = h.request('onboard-scan', server='northwind-vps')
+        h.request('onboard-trust', server='northwind-vps', fingerprint=scanned['fingerprints'][0])
+        return h
+
+    def run_controller_job(self, h, action, session):
+        draft = h.confirm('controller', 'northwind-vps', action)
+        with patch('onboarding.ssh_session', return_value=session) as ssh:
+            h.executor.run_job()
+        return h.job(draft['id']), ssh
+
+    def stored(self, h):
+        with h.executor.store.connection() as db:
+            return dict(db.execute('SELECT status, private_key FROM onboarding').fetchone())
+
+    def test_an_interrupted_bootstrap_keeps_the_key_until_the_server_confirms_removal(self):
+        h = self.ready()
+        job, _ = self.run_controller_job(h, 'bootstrap', ('', 'Connection reset by peer', False))
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('may still be authorized', job['detail'])
+        self.assertEqual(self.stored(h)['status'], 'cleanup required')
+        self.assertTrue(self.stored(h)['private_key'], 'the only copy that can remove the key must not be destroyed')
+        with self.assertRaisesRegex(ControlError, 'Remove it first'):
+            h.request('onboard-begin', server='northwind-vps')  # A new key would overwrite the one still authorized.
+        with self.assertRaisesRegex(ControlError, 'host key'):
+            h.request('review', server='controller', project='northwind-vps', action='bootstrap')
+        job, ssh = self.run_controller_job(h, 'bootstrap-cleanup', ('', 'Connection timed out', False))
+        self.assertEqual((job['status'], self.stored(h)['status']), ('failed', 'cleanup required'))
+        self.assertIn('VLYNTRO-KEY-REMOVED', ssh.call_args.args[3], 'the cleanup session only removes the key')
+        self.assertNotIn('step packages', ssh.call_args.args[3])
+        job, _ = self.run_controller_job(h, 'bootstrap-cleanup', ('VLYNTRO-KEY-REMOVED\n', '', True))
+        self.assertEqual(job['status'], 'succeeded')
+        self.assertEqual(self.stored(h), {'status': 'bootstrap failed', 'private_key': ''})
+        h.request('onboard-begin', server='northwind-vps')  # Retrying is possible again with a fresh key.
+
+    def test_console_removal_must_be_confirmed_with_the_phrase(self):
+        h = self.ready()
+        self.run_controller_job(h, 'bootstrap', ('VLYNTRO-STEP packages\n', 'Connection reset', False))
+        with self.assertRaisesRegex(ControlError, 'Type KEY REMOVED northwind-vps'):
+            h.request('onboard-discard', server='northwind-vps', confirmation='yes')
+        h.request('onboard-discard', server='northwind-vps', confirmation='KEY REMOVED northwind-vps')
+        self.assertEqual(self.stored(h), {'status': 'bootstrap failed', 'private_key': ''})
+
+    def test_a_timeout_after_removal_destroys_the_key_and_unverified_hardening_fails(self):
+        h = self.ready()
+        job, _ = self.run_controller_job(h, 'bootstrap', ('VLYNTRO-KEY-REMOVED\nVLYNTRO-STEP packages\n',
+                                                          'The SSH session did not finish within 30 minutes', False))
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(self.stored(h), {'status': 'bootstrap failed', 'private_key': ''})
+        h = self.ready()
+        finished = 'VLYNTRO-KEY-REMOVED\nVLYNTRO-STEP ssh\nVLYNTRO-BOOTSTRAP-OK\n'  # Hardening ran but was never confirmed.
+        job, _ = self.run_controller_job(h, 'bootstrap', (finished, '', True))
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('SSH hardening could not be verified', job['detail'])
 
 
 if __name__ == '__main__':

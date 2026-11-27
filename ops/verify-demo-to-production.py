@@ -339,7 +339,9 @@ def scenario(run, base):
     run.cleanup.append(remove_production)
     # What the provider does at purchase: install the operator's chosen SSH key for root.
     sh('docker', 'exec', vps, 'sh', '-c', f'printf "%s\\n" "{started["public_key"]}" > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys'
-       ' && (getent group docker || groupadd -o -g "$(stat -c %g /var/run/docker.sock)" docker)')
+       ' && (getent group docker || groupadd -o -g "$(stat -c %g /var/run/docker.sock)" docker)'
+       # As Ubuntu cloud images do: a provider drop-in enabling passwords, which a later-sorting file cannot override.
+       ' && printf "PasswordAuthentication yes\\n" > /etc/ssh/sshd_config.d/50-cloud-init.conf')
     address = container_ip(vps)
     request('server-update', host='northwind-vps', address=address)  # Typed in from the provider's email.
     request('onboard-settings', root=str(vps_root), archive_image=images['busybox'], caddy_image=images['caddy'],
@@ -362,7 +364,11 @@ def scenario(run, base):
     assert request('onboarding')['onboarding'][0]['status'] == 'bootstrapped'
     policy_mode = sh('docker', 'exec', vps, 'stat', '-c', '%U %a', '/etc/vlyntro/agent-policy.json')
     assert policy_mode == 'root 644', policy_mode
-    print('   bootstrap key removed from the VPS and erased from the controller; agent policy root-owned')
+    applied = sh('docker', 'exec', vps, 'sshd', '-T', '-C', 'user=root,host=check,addr=192.0.2.10')
+    assert 'passwordauthentication no' in applied.splitlines(), 'Password logins must be off as sshd applies its settings'
+    assert 'SSH hardening verified' in result['detail'], result['detail']
+    print('   bootstrap key removed from the VPS and erased from the controller; password logins off as sshd applies them, '
+          'despite the provider\'s 50-cloud-init drop-in; agent policy root-owned')
     sh('docker', 'exec', '-d', '-u', 'vlyntro-agent', vps, 'sh', '-c',
        'cd /var/lib/vlyntro-agent && exec python3 /opt/vlyntro/agent/agent.py run --state /var/lib/vlyntro-agent '
        '--policy /etc/vlyntro/agent-policy.json --controller unix:/run/vlyntro/agent.sock > /var/lib/vlyntro-agent/agent.log 2>&1')

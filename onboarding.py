@@ -139,7 +139,21 @@ def script(server, code, settings, controller_fingerprint, controller_url, steps
     return '#!/usr/bin/env bash\nset -euo pipefail\numask 027\n' + header + BOOTSTRAP
 
 
-BOOTSTRAP = r'''
+# Removes the provider-installed bootstrap key and reports it only once the file no longer contains it. Runs first,
+# before any other step, so a session that stops part-way has still removed the key.
+REMOVE_KEY = r'''
+remove_key() {
+  local keys=/root/.ssh/authorized_keys
+  if [ -f "$keys" ] && grep -qF -- "$MARKER" "$keys"; then
+    grep -vF -- "$MARKER" "$keys" > "$keys.new" || true
+    chmod 0600 "$keys.new" && mv "$keys.new" "$keys"
+  fi
+  if [ ! -f "$keys" ] || ! grep -qF -- "$MARKER" "$keys"; then echo VLYNTRO-KEY-REMOVED; fi
+}
+remove_key
+'''
+
+BOOTSTRAP = REMOVE_KEY + r'''
 has() { [[ " $STEPS " == *" $1 "* ]]; }
 step() { echo "VLYNTRO-STEP $1"; }
 if has packages; then
@@ -210,14 +224,27 @@ if has firewall; then
 fi
 if has ssh; then
   step ssh
-  if [ -d /etc/ssh/sshd_config.d ]; then
-    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/60-vlyntro.conf
-    if command -v systemctl >/dev/null && sshd -t; then systemctl reload ssh 2>/dev/null || systemctl reload sshd; fi
+  sshd=$(command -v sshd || echo /usr/sbin/sshd)
+  if [ ! -d /etc/ssh/sshd_config.d ] || ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+    echo "sshd does not read /etc/ssh/sshd_config.d; harden SSH from the provider console" >&2; exit 1
   fi
-  if [ -f /root/.ssh/authorized_keys ]; then
-    grep -v -- "$MARKER" /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.new || true
-    chmod 0600 /root/.ssh/authorized_keys.new && mv /root/.ssh/authorized_keys.new /root/.ssh/authorized_keys
-  fi
+  # sshd keeps the first value it reads and reads drop-ins in name order: 00- wins over a provider's
+  # 50-cloud-init.conf. The old 60- file lost to such files and is removed.
+  rm -f /etc/ssh/sshd_config.d/60-vlyntro.conf
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/00-vlyntro.conf
+  chmod 0644 /etc/ssh/sshd_config.d/00-vlyntro.conf
+  "$sshd" -t
+  if command -v systemctl >/dev/null; then systemctl reload ssh 2>/dev/null || systemctl reload sshd; fi
+  # Verify what sshd actually applies, for root and for any other account, including Match blocks.
+  for spec in user=root,host=vlyntro-check,addr=192.0.2.10 user=vlyntro-check,host=vlyntro-check,addr=198.51.100.10; do
+    effective=$("$sshd" -T -C "$spec")
+    grep -qx 'passwordauthentication no' <<< "$effective" || { echo "SSH still accepts passwords ($spec)" >&2; exit 1; }
+    grep -qxE '(kbdinteractiveauthentication|challengeresponseauthentication) no' <<< "$effective" \
+      || { echo "SSH still accepts keyboard-interactive logins ($spec)" >&2; exit 1; }
+    grep -qxE 'permitrootlogin (prohibit-password|without-password|no)' <<< "$effective" \
+      || { echo "SSH still allows root password logins ($spec)" >&2; exit 1; }
+  done
+  echo VLYNTRO-SSH-VERIFIED
 fi
 echo VLYNTRO-BOOTSTRAP-OK
 '''
@@ -251,6 +278,10 @@ def begin(executor, actor, request):
     registered = next((item for item in executor.fleet.servers() if item['host'] == server), None)
     if registered is None or registered['status'] == 'enrolled':
         raise ControlError('Onboard a registered server that has not enrolled yet')
+    with executor.store.connection() as db:
+        previous = db.execute('SELECT status FROM onboarding WHERE server=?', (server,)).fetchone()
+    if previous and previous['status'] == 'cleanup required':
+        raise ControlError('The last bootstrap key may still be authorized on this server. Remove it first.')
     private, public = keypair(server)
     sealed = base64.b64encode(vault.seal_bytes(private.encode(), [executor.fleet.identity.box_public],
                                                {'onboarding': server})).decode()
@@ -305,20 +336,16 @@ def check(executor, server, project):
         raise ControlError('Pin the server’s host key before bootstrapping')
 
 
-def bootstrap(executor, job):
-    """Controller-side job: one SSH session with the pinned host key, then the key is destroyed."""
-    server = job['project']
-    record = row(executor, server)
+def ssh_session(executor, server, record, text, timeout=1800):
+    """Run one script as root over SSH with the stored bootstrap key and the pinned host key.
+
+    Returns (stdout, stderr, finished). Output written before a timeout is kept: it says which steps ran and
+    whether the key was already removed.
+    """
     registered = next(item for item in executor.fleet.servers() if item['host'] == server)
     pinned = json.loads(record['host_key'])
-    config = settings(executor)
-    import backups
-    if backups.configured(executor):
-        config = {**config, 'backup': backups.agent_section(executor)}  # Written into the root-owned policy.
-    code = executor.fleet.issue_code(job['actor'], server)
     private, _ = vault.open_bytes(base64.b64decode(record['private_key']), executor.fleet.identity.box,
                                   context={'onboarding': server})
-    text = script(server, code['code'], config, code['controller_fingerprint'], config['controller_url'], config['steps'])
     with tempfile.TemporaryDirectory() as scratch:
         key, known = Path(scratch, 'key'), Path(scratch, 'known_hosts')
         fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -330,26 +357,100 @@ def bootstrap(executor, job):
         command = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known}',
                    '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15',
                    '-i', str(key), '-p', str(pinned['port']), f'root@{host}', 'bash -s']
-        stdout, stderr, ok = '', 'The SSH session did not finish within 30 minutes', False
         try:
-            result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=1800)
-            stdout, stderr = result.stdout, result.stderr
-            ok = result.returncode == 0 and 'VLYNTRO-BOOTSTRAP-OK' in stdout
-        except (subprocess.TimeoutExpired, OSError) as error:
-            stderr = stderr if isinstance(error, subprocess.TimeoutExpired) else 'The SSH client could not run'
-        finally:
-            steps = [line.split()[1] for line in stdout.splitlines() if line.startswith('VLYNTRO-STEP ')]
-            with executor.store.connection(write=True) as db:
-                # The bootstrap key is single-use whatever the outcome, including a timeout; a retry issues a fresh one.
-                db.execute('UPDATE onboarding SET private_key=?, status=?, steps=?, updated=? WHERE server=?',
-                           ('', 'bootstrapped' if ok else 'bootstrap failed', json.dumps([{'completed': steps}]), now(), server))
-                lifecycle.audit(executor, db, job['actor'], server, server, 'onboarding', 'bootstrapped' if ok else 'bootstrap failed',
-                                ', '.join(steps))
-    result = SimpleNamespace(stdout=stdout, stderr=stderr)
+            result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=timeout)
+            return result.stdout, result.stderr, result.returncode == 0
+        except subprocess.TimeoutExpired as error:
+            partial = error.stdout.decode(errors='replace') if isinstance(error.stdout, bytes) else (error.stdout or '')
+            return partial, f'The SSH session did not finish within {timeout // 60} minutes', False
+        except OSError:
+            return '', 'The SSH client could not run', False
+
+
+def settle_key(executor, db, actor, server, removed, status, detail):
+    """Erase the stored bootstrap key only once the server confirmed it no longer accepts it.
+
+    Otherwise the key stays sealed on the controller and onboarding waits in 'cleanup required': it can still be
+    used to remove itself, or the operator confirms they removed it from the provider console.
+    """
+    if removed:
+        db.execute("UPDATE onboarding SET private_key='', status=?, updated=? WHERE server=?", (status, now(), server))
+    else:
+        db.execute("UPDATE onboarding SET status='cleanup required', updated=? WHERE server=?", (now(), server))
+    lifecycle.audit(executor, db, actor, server, server, 'onboarding', status if removed else 'cleanup required',
+                    detail + ('; bootstrap key removed from the server and destroyed' if removed
+                              else '; the server did not confirm removing the bootstrap key, so the controller keeps it'))
+
+
+def bootstrap(executor, job):
+    """Controller-side job: one SSH session with the pinned host key. The key is destroyed once the server removed it."""
+    server = job['project']
+    record = row(executor, server)
+    config = settings(executor)
+    import backups
+    if backups.configured(executor):
+        config = {**config, 'backup': backups.agent_section(executor)}  # Written into the root-owned policy.
+    code = executor.fleet.issue_code(job['actor'], server)
+    text = script(server, code['code'], config, code['controller_fingerprint'], config['controller_url'], config['steps'])
+    stdout, stderr, finished = ssh_session(executor, server, record, text)
+    steps = [line.split()[1] for line in stdout.splitlines() if line.startswith('VLYNTRO-STEP ')]
+    removed = 'VLYNTRO-KEY-REMOVED' in stdout.splitlines()
+    verified = 'ssh' not in config['steps'] or 'VLYNTRO-SSH-VERIFIED' in stdout.splitlines()
+    ok = finished and removed and verified and 'VLYNTRO-BOOTSTRAP-OK' in stdout.splitlines()
+    with executor.store.connection(write=True) as db:
+        db.execute('UPDATE onboarding SET steps=?, updated=? WHERE server=?', (json.dumps([{'completed': steps}]), now(), server))
+        settle_key(executor, db, job['actor'], server, removed, 'bootstrapped' if ok else 'bootstrap failed', ', '.join(steps))
     if not ok:
-        tail = (result.stderr or result.stdout).strip().splitlines()[-3:]
-        raise ControlError('Bootstrap stopped after ' + (steps[-1] if steps else 'connecting') + ': ' + ' / '.join(tail)[:300])
-    return {'steps': steps, 'detail': 'Bootstrap complete: ' + ', '.join(steps) + '. Bootstrap key removed.'}
+        tail = ' / '.join((stderr or stdout).strip().splitlines()[-3:])[:300]
+        if finished and not verified:
+            tail = 'SSH hardening could not be verified. ' + tail
+        advice = '' if removed else (' The bootstrap key may still be authorized on the server: use Remove bootstrap key, '
+                                     'or remove it in the provider console and confirm that here.')
+        raise ControlError('Bootstrap stopped after ' + (steps[-1] if steps else 'connecting') + ': ' + tail + advice)
+    return {'steps': steps, 'detail': 'Bootstrap complete: ' + ', '.join(steps) + '. Bootstrap key removed and SSH hardening verified.'}
+
+
+def cleanup_script(server):
+    return f'#!/usr/bin/env bash\nset -euo pipefail\nMARKER={shlex.quote(f"vlyntro-deploy-bootstrap-{server}")}\n' + REMOVE_KEY
+
+
+def check_cleanup(executor, server, project):
+    if server != 'controller':
+        raise ControlError('Key removal runs on the controller')
+    record = row(executor, project)
+    if record['status'] != 'cleanup required' or not record['private_key'] or not record['host_key']:
+        raise ControlError('There is no bootstrap key waiting to be removed from this server')
+
+
+def cleanup(executor, job):
+    """Controller-side job after an interrupted bootstrap: connect once more, only to remove the bootstrap key."""
+    server = job['project']
+    record = row(executor, server)
+    stdout, stderr, finished = ssh_session(executor, server, record, cleanup_script(server), timeout=120)
+    removed = finished and 'VLYNTRO-KEY-REMOVED' in stdout.splitlines()
+    with executor.store.connection(write=True) as db:
+        settle_key(executor, db, job['actor'], server, removed, 'bootstrap failed', 'cleanup after an interrupted bootstrap')
+    if not removed:
+        raise ControlError('The server did not confirm removing the bootstrap key: '
+                           + ' / '.join((stderr or stdout).strip().splitlines()[-2:])[:200]
+                           + '. Remove it in the provider console, then confirm that here.')
+    return {'detail': 'Bootstrap key removed from the server and destroyed. Create a new key to bootstrap again.'}
+
+
+def discard(executor, actor, request):
+    """The operator removed the key through the provider console (or rebuilt the server): destroy the stored copy."""
+    server = lifecycle.text(request, 'server', 63)
+    record = row(executor, server)
+    if record['status'] != 'cleanup required':
+        raise ControlError('There is no bootstrap key waiting to be removed from this server')
+    phrase = f'KEY REMOVED {server}'
+    if str(request.get('confirmation', '')).strip() != phrase:
+        raise ControlError(f'Type {phrase} once the key is gone from /root/.ssh/authorized_keys on the server')
+    with executor.store.connection(write=True) as db:
+        db.execute("UPDATE onboarding SET private_key='', status='bootstrap failed', updated=? WHERE server=?", (now(), server))
+        lifecycle.audit(executor, db, actor, server, server, 'onboarding', 'bootstrap key discarded',
+                        'The operator confirmed removing it through the provider console')
+    return {'server': server}
 
 
 def onboarding_view(executor, actor, operator, request):
@@ -411,11 +512,12 @@ def save_settings(executor, actor, request):
 def install(executor, state_dir):
     executor.views['onboarding'] = onboarding_view
     executor.operator_routes.update({'onboard-begin': begin, 'onboard-scan': scan, 'onboard-trust': trust,
-                                     'onboard-settings': save_settings})
+                                     'onboard-settings': save_settings, 'onboard-discard': discard})
     executor.job_actions['bootstrap'] = {'controller': bootstrap, 'check': check}
+    executor.job_actions['bootstrap-cleanup'] = {'controller': cleanup, 'check': check_cleanup}
     original = executor.remote_actions
 
     def remote_actions(server, project):
         actions = original(server, project)
-        return actions + ['bootstrap'] if server == 'controller' else actions
+        return actions + ['bootstrap', 'bootstrap-cleanup'] if server == 'controller' else actions
     executor.remote_actions = remote_actions

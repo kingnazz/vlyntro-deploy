@@ -50,8 +50,15 @@ the chain verified.
    recovery point (normally the latest), then type the confirmation. Deploy provisions the same package
    version and restores the original secrets, the database and the volumes. It runs migrations and leaves
    the CRM staged, with email and background jobs off.
-3. Deploy moves the repository to the new server and rotates its NAS password, so credentials held by the
-   lost server stop working.
+3. Before anything changes, Deploy fences the old server for this CRM:
+   - its backup repository stops being issued to anyone;
+   - commands the old server has not collected are withdrawn;
+   - nothing for this CRM is sent to it again, even if it comes back online.
+
+   Only then does Deploy rotate the NAS password, so credentials held by the lost server stop working and the
+   old server cannot be handed the new ones. The repository moves to the new server once it is provisioned.
+   If the recovery is interrupted, for example because the NAS is unreachable, the fence stays: start the
+   recovery again onto the same server. Deploy refuses a different target until that recovery is finished.
 4. Point the customer's DNS at the new address. Then enable the route and go-live, which needs approval.
 
 Check: sign in on the new server, compare record counts with the recovery point's row counts on the
@@ -60,8 +67,25 @@ Backups page, then approve go-live.
 ## Scenario: data deleted or corrupted inside a CRM
 
 **Backups → the CRM → Restore or recover → Restore in place**: choose the recovery point from before the
-damage and type the confirmation. Deploy takes a recovery point of the current state first, so the restore
-can itself be undone. The CRM restarts.
+damage and type the confirmation.
+
+1. Deploy takes a recovery point of the current state first. Without it the restore does not start.
+2. Deploy restores beside the live data while the CRM keeps running:
+   - into a new database, checked table by table against the row counts recorded at backup time;
+   - into new volumes, read back against the snapshot.
+
+   If the recovery point is incomplete, nothing live changes and the CRM never stops.
+3. The CRM stops. In one transaction its database is renamed aside and the restored one takes its name. Each
+   volume is copied aside and replaced from its restored copy, checked by digest.
+4. The CRM starts **staged**: outbound delivery off and background jobs stopped. Deploy confirms that on the
+   running containers. Check the data, then approve go-live to resume delivery.
+
+If anything in steps 3 and 4 fails, Deploy puts back the previous database and volumes, checks them against
+the row counts and digests taken just before the swap, and restarts the CRM as it was. If it cannot prove
+that, the job ends as **needs review** and the previous copies are kept for you.
+
+The previous database (`<name>_pre_<job>`) and volumes (`<volume>-pre-<job>`) from the latest restore are kept
+for a manual rollback. The next restore replaces them, and removing the CRM removes them.
 
 ## Scenario: the NAS is lost, or its backups are encrypted by ransomware
 

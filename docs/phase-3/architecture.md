@@ -114,19 +114,20 @@ remains for the existing `vlyntro-dev` deployment.
 
 ## CI and the Mac Studio
 
-Hosted Linux runners run the unit suite, the Phase 2 Compose rehearsal and the
-Demo-to-Production acceptance test, and build the image without publishing it.
-Production images must be built by CI and referenced by digest; no server
-builds images.
+The Mac Studio worker runs all of CI: the repository's own isolated Linux ARM64 VM with rootless Docker, with
+no hosted fallback (see the README's CI section). It runs:
 
-Moving Deploy's CI to the Mac Studio is possible but not recommended yet. The
-existing runner registrations are scoped to other repositories and the Studio
-is limited to two concurrent jobs. The acceptance test needs a disposable
-Docker daemon, privileged enough to run Caddy, PostgreSQL and an sshd target,
-so it belongs on an ephemeral Linux VM, not on the shared macOS host. When a
-slot is available, register a repository-scoped, ephemeral Linux ARM64 runner
-in a VM with the `vlyntro-deploy-mac-studio-linux-arm64` label, keep it to one
-concurrent job, and keep the existing owner-only dispatch gate.
+- the unit suite;
+- the Phase 2 Compose rehearsal;
+- the Demo-to-Production and backup acceptance tests;
+- an image build that is not published.
+
+Production images must be built by CI and referenced by digest; no server builds images.
+
+The acceptance tests need a disposable Docker daemon able to run Caddy, PostgreSQL and an sshd target. The VM's
+rootless daemon is that daemon. `ops/docker-netns.sh` enters its user and network namespaces, so the tests reach
+container addresses and clean up container-owned files without root on the VM. Keep the runner to one concurrent
+job: the tests share the daemon.
 
 ## Docker isolation limits
 

@@ -1,12 +1,50 @@
 # Synology runbook: the Vlyntro backup server
 
-Installs the offsite backup destination for every Vlyntro-managed server on the existing Synology NAS.
+Installs the offsite backup destination for every Vlyntro-managed server on the existing Synology NAS,
+**TITAN**: a Synology RS3617xs+ (rackmount, 12 bays, Intel Xeon D, x86-64) with about 64 GB of RAM and a Btrfs
+volume. TITAN already runs **Active Backup for Business**; this runbook adds Vlyntro's restic backups beside it
+and changes nothing that Active Backup for Business uses ([coexistence](#coexistence-with-active-backup-for-business)).
+
 Nothing here has been run against the real NAS. Each section ends with a check; stop at any failed check.
-Steps marked **[verify]** depend on the NAS model or DSM version and must be confirmed on the device.
-Steps marked **approval** change the NAS or the tailnet and need the owner's go-ahead at the time.
+Steps marked **[verify]** depend on the DSM version or the existing configuration and must be confirmed on
+TITAN. Steps marked **approval** change the NAS or the tailnet and need the owner's go-ahead at the time.
 
 Before starting, read [the integration specification](synology-integration-spec.md) for how this
 coexists with the backups ArcSales already sends to this NAS. Leave that existing setup untouched.
+
+## Coexistence with Active Backup for Business
+
+The two systems do different jobs, and both stay:
+
+| | Active Backup for Business (existing) | Vlyntro Deploy with restic (new) |
+| --- | --- | --- |
+| What it protects | Whole machines, volumes or file shares, as Active Backup for Business is configured today | Each CRM: a consistent `pg_dump`, its configuration and secrets, and its named volumes |
+| Database consistency | Crash-consistent copy of a running data directory | Application-consistent logical dump, row-counted at backup time |
+| Restore | The ABB Portal (files, volumes or a whole device) | One CRM in place, or onto a new VPS with its original secrets |
+| Verified by | The operator, when they restore | Automatic restore tests with exact row counts |
+| Isolation | Managed by DSM; each device's versions are kept on the NAS | One account, repository and password per CRM; append-only |
+
+Rules for every step below:
+
+1. **Do not modify Active Backup for Business.** Leave its tasks, schedules, retention, its shared folder
+   (normally `ActiveBackupforBusiness`) and that folder's snapshot settings exactly as they are. Nothing in
+   this runbook needs ABB to stop, restart or reindex.
+2. **Separate storage.** Vlyntro uses its own shared folder, `vlyntro-backups`, with its own quota (step 1). Size
+   the quota from what is free *after* leaving room for ABB's growth: check ABB's folder size and trend in
+   **Storage Manager** first.
+3. **Keep ABB's network paths.** Merge the tailnet entries in step 3 into the existing policy without removing or
+   narrowing any rule ABB uses, and add only the new firewall rules in step 6. **[verify]** Note which devices
+   reach ABB and on which ports (ABB's agent normally connects to the NAS on TCP 5510) before changing anything,
+   and check them again afterwards (step 6).
+4. **Stagger the heavy work.** Put Deploy's nightly backup window and its weekly prune and check outside ABB's
+   backup windows (**Active Backup for Business → Task List** shows them). TITAN has ample CPU and memory for
+   both. The disks are shared, so overlapping windows only slow each other down.
+5. **Restore PostgreSQL from Deploy's recovery points.** ABB's copy of a running data directory is
+   crash-consistent and a last resort. **[verify]** A bare-metal ABB restore needs the VPS to boot recovery
+   media, which most VPS providers do not offer; file-level restores through the ABB Portal still work. Moving a
+   CRM to a new VPS uses Deploy's recovery, not ABB.
+6. **Optional, owner's decision:** immutable snapshots for ABB's own shared folder add the same ransomware
+   protection to the ABB layer. They are not part of this rollout.
 
 ## What gets installed
 
@@ -20,13 +58,15 @@ coexists with the backups ArcSales already sends to this NAS. Leave that existin
 
 ## 0. Prerequisites
 
-- **[verify]** DSM 7.2 or later and a model that lists **Container Manager** in Package Center (most
-  Intel/AMD Plus models and some ARM64 models). Check under **Package Center → All Packages**. If it is not
-  offered, see [No Container Manager](#no-container-manager).
-- The volume holding the backups is **Btrfs** (**Storage Manager → Volume**). Immutable snapshots and shared
-  folder quotas need Btrfs.
-- **[verify]** Immutable snapshots need **Snapshot Replication** 8.2 or later, on models Synology lists as
-  supported.
+- **[verify]** DSM 7.2 or later (**Control Panel → Info Center**). The RS3617xs+ is an x86-64 model;
+  confirm that **Package Center → All Packages** offers **Container Manager**. If it does not, see
+  [No Container Manager](#no-container-manager).
+- The volume holding the backups is **Btrfs** (**Storage Manager → Volume**), as TITAN's is. Immutable snapshots
+  and shared folder quotas need Btrfs. Note the volume's free space and ABB's share of it.
+- **[verify]** Immutable snapshots need **Snapshot Replication** 8.2 or later, and the RS3617xs+ must be on
+  Synology's list of models that support them. If it is not, keep ordinary scheduled snapshots and rely on the
+  optional object-locked secondary (step 9) for ransomware protection.
+- Memory: the backup server container is capped at 512 MB, well within TITAN's 64 GB and DSM's own needs.
 - An admin account with 2-factor authentication, and the default `admin` account disabled
   (**Control Panel → User & Group**).
 - The digest-pinned backup server image published by CI (`ghcr.io/kingnazz/vlyntro-backup-server@sha256:…`),
@@ -96,7 +136,9 @@ message about immutability.
 4. Note its Tailscale IPv4 address (100.x.y.z) and MagicDNS name (`<nas>.<tailnet>.ts.net`).
 
 Tailnet policy (Tailscale admin console → **Access controls**). Merge these entries into the existing
-policy; keep whatever rules the existing ArcSales backups need until they are retired:
+policy. Keep whatever rules the existing ArcSales backups and Active Backup for Business need. **[verify]** If
+ABB devices reach TITAN over the tailnet, add a `tests` entry for each of them (for example accepting
+`<nas>:5510`), so a later policy edit cannot silently cut ABB off:
 
 ```json
 {
@@ -120,6 +162,7 @@ No rule lets servers reach each other, or the NAS reach any server. Join each se
 one-off, pre-approved auth keys generated per server, never a reusable key.
 
 Check: the policy's `tests` pass when saving it. From a tagged server, `nc -z <nas> 8001` is refused.
+ABB's **Task List** shows the next scheduled ABB backups succeeding as before.
 
 ## 4. TLS certificate
 
@@ -175,14 +218,16 @@ listed separately, add the rules on that interface; otherwise use **All interfac
 | 2 | 8000, 8001, 8002 (TCP) | All | Deny |
 
 The tailnet policy is what limits which tagged devices reach which port; the firewall makes sure nothing
-outside the tailnet reaches them at all. Also confirm:
+outside the tailnet reaches them at all. Add these two rules only: do not reorder, edit or remove the existing
+rules, including those for ABB and DSM. Both rules match only ports 8000 to 8002. Also confirm:
 
 - no router port forwarding for these ports;
 - QuickConnect is not relaying them;
 - DSM's own interface is not exposed to the internet.
 
 Check: from a phone on mobile data (off the tailnet), the ports do not answer. From a tagged server,
-`curl -s -o /dev/null -w '%{http_code}' https://<nas>.<tailnet>.ts.net:8000/` prints `401`.
+`curl -s -o /dev/null -w '%{http_code}' https://<nas>.<tailnet>.ts.net:8000/` prints `401`. Run one ABB backup
+task manually (**Back up now**); it succeeds as it did before the change.
 
 ## 7. Connect Deploy
 
@@ -192,7 +237,8 @@ In Deploy, **Settings → Backup server**:
 - **Maintenance address:** `https://<nas>.<tailnet>.ts.net:8001`
 - **Registrar address:** `https://<nas>.<tailnet>.ts.net:8002`
 - **Restic image:** the digest-pinned `restic/restic` image.
-- **Defaults:** frequency, restore-test interval and retention.
+- **Defaults:** frequency, restore-test interval and retention. Choose a backup window outside ABB's (see
+  [coexistence](#coexistence-with-active-backup-for-business)).
 - **Failure notifications:** a Slack or Teams webhook, or an email relay.
 - **Secondary copy (optional):** see step 9.
 
@@ -249,8 +295,8 @@ Deploy copies each repository after maintenance. Only Deploy holds this key, nev
 
 ## No Container Manager
 
-If the model has no Container Manager, run the same image on a small always-on Docker host on the LAN,
-such as the Mac Studio or a mini PC:
+If DSM does not offer Container Manager, run the same image on a small always-on Docker host on the LAN, such
+as a mini PC. Do not use the Mac Studio's CI virtual machine: it is disposable and runs pull-request code. On that host:
 
 - join that host to the tailnet as `tag:vlyntro-backup`;
 - mount the NAS's `vlyntro-backups` folder on it over NFS, restricted to that host's IP;
@@ -261,4 +307,5 @@ Everything else in this runbook applies unchanged.
 ## Rollback
 
 Stop the Container Manager project and remove the tailnet grants. Existing repositories stay on the NAS,
-and so do the immutable snapshots. The existing ArcSales backup arrangement is not touched by any step here.
+and so do the immutable snapshots. The existing ArcSales backup arrangement and Active Backup for Business are
+not touched by any step here.

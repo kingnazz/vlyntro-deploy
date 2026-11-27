@@ -102,15 +102,24 @@ recovery checks.
 
 ## CI
 
-GitHub-hosted Linux validates every PR and main branch push, including an
-isolated Docker build and HTTPS authentication test. The same Python suite
-can run on the existing Mac Studio Linux ARM64 VM. The optional manual
-Mac Studio job is restricted to an owner dispatch of `main` and requires an
-online repository-scoped runner with the
-`vlyntro-deploy-mac-studio-linux-arm64` label plus `MAC_STUDIO_CI=true`.
-The existing Mac registrations are scoped to other repositories, and the
-Studio's operating limit is two active runner jobs. Activate the workflow
-only once a slot and an isolated repository registration are available.
+Every check runs on the Mac Studio worker only: this repository's own isolated Linux ARM64 VM with rootless
+Docker (runner label `vlyntro-deploy-mac-studio-linux-arm64`). There is no GitHub-hosted fallback.
+
+- **Trigger gate.** Only the owner's pushes to `main`, manual runs, the owner's own pull requests, or a pull
+  request the owner approved reach the worker. An approval runs exactly the approved commit.
+- **Jobs, in order.**
+  1. The unit suite, the Compose preview check and the Access check.
+  2. The Phase 2 Compose operations rehearsal.
+  3. The Demo-to-Production acceptance.
+  4. The backup and disaster recovery acceptance.
+
+  The acceptance jobs run one after another on the worker's daemon. Each still runs when an earlier one fails.
+- **Rootless Docker.** `ops/docker-netns.sh` runs them inside the rootless daemon's user and network namespaces,
+  so they reach container addresses without root on the VM.
+- **One job at a time.** Keep the runner registration to one concurrent job. The acceptance tests share the
+  daemon and its test registry on `127.0.0.1:5000`.
+- **Worker packages.** Besides Docker with Compose and Buildx, the VM needs `python3-venv`, `curl`, `openssl`,
+  `openssh-client` (for `ssh-keyscan`) and `util-linux` (for `nsenter`).
 
 ## Phase 2
 

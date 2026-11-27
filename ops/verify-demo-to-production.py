@@ -7,7 +7,8 @@ Every step uses the same controller routes the dashboard calls. The "VPS" is
 a disposable sshd container that only has the provider-installed bootstrap
 key; it reaches the host's Docker daemon the way a real server uses its own.
 
-Synthetic data only. Run on a disposable Docker host (CI or a scratch VM).
+Synthetic data only. Run on a disposable Docker host (CI or a scratch VM) through
+ops/docker-netns.sh, which makes container addresses reachable under rootless Docker.
 """
 import base64
 import hashlib
@@ -30,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 import agent as agent_module  # noqa: E402
 import executor  # noqa: E402
 import instances  # noqa: E402
+import runtime  # noqa: E402
 
 OP = 'operator@example.test'
 REGISTRY = 'localhost:5000'
@@ -41,6 +43,22 @@ def sh(*args, check=True, **options):
     if check and result.returncode:
         raise AssertionError(f'{args[:4]} failed: {result.stderr[-600:]}')
     return result.stdout.strip()
+
+
+def docker_socket():
+    """The local daemon's Unix socket (rootless Docker puts it under XDG_RUNTIME_DIR)."""
+    host = os.environ.get('DOCKER_HOST') or sh('docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}')
+    if not host.startswith('unix://'):
+        raise AssertionError(f'The acceptance tests need a local Docker daemon, not {host}')
+    return host.removeprefix('unix://')
+
+
+def disposable_host():
+    """Refuse to run anywhere but a disposable Docker host."""
+    hosted = os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted'
+    if not hosted and os.getenv('VLYNTRO_DISPOSABLE_DOCKER') != '1':
+        sys.exit('Run on a disposable Docker host: a GitHub-hosted runner, or set VLYNTRO_DISPOSABLE_DOCKER=1 '
+                 '(the Mac Studio worker sets it).')
 
 
 def digest(image):
@@ -85,10 +103,10 @@ def prepare_images(run):
         ensure(image)
     base = os.environ.get('REFERENCE_BASE', 'postgres:17-alpine')
     if not sh('docker', 'ps', '-q', '--filter', 'name=^vlyntro-test-registry$'):
-        sh('docker', 'rm', '-f', 'vlyntro-test-registry', check=False)
+        sh('docker', 'rm', '-f', '-v', 'vlyntro-test-registry', check=False)
         sh('docker', 'run', '-d', '--name', 'vlyntro-test-registry', '-p', '127.0.0.1:5000:5000',
            'ghcr.io/distribution/distribution:3.0.0')
-        run.cleanup.append(lambda: sh('docker', 'rm', '-f', 'vlyntro-test-registry', check=False))
+        run.cleanup.append(lambda: sh('docker', 'rm', '-f', '-v', 'vlyntro-test-registry', check=False))
     network = ['--network', os.environ['BUILD_NETWORK']] if os.environ.get('BUILD_NETWORK') else []
     sh('docker', 'build', '-q', *network, '--build-arg', f'BASE={base}', '-t', f'{REGISTRY}/reference-crm:ci', str(ROOT / 'ops/reference-crm'))
     sh('docker', 'push', '-q', f'{REGISTRY}/reference-crm:ci')
@@ -111,7 +129,7 @@ def caddy(run, name, sites):
     caddyfile.write_text('{\n\tlocal_certs\n\tskip_install_trust\n}\nimport /etc/caddy/sites/*.caddy\n')
     sh('docker', 'run', '-d', '--name', name, '-v', f'{caddyfile}:/etc/caddy/Caddyfile:ro', '-v', f'{sites}:/etc/caddy/sites:ro',
        'caddy:2.10-alpine')
-    run.cleanup.append(lambda: sh('docker', 'rm', '-f', name, check=False))
+    run.cleanup.append(lambda: sh('docker', 'rm', '-f', '-v', name, check=False))
 
 
 def https(address, host, path='/', user=None, data=None, cookie=None):
@@ -132,6 +150,7 @@ def container_ip(name):
 
 
 def main(base):
+    runtime.DOCKER_SOCKET = 'unix://' + docker_socket()  # The in-process agents use the same daemon as the test.
     run = Run(base)
     try:
         scenario(run, base)
@@ -246,23 +265,29 @@ def scenario(run, base):
     vps_root = base / 'vps-root'  # Bind-mounted at the same path so the host daemon and the VPS agree.
     vps_root.mkdir(mode=0o755)
     run.cleanup.append(lambda: shutil.rmtree(vps_root, ignore_errors=True))
-    docker_gid = sh('stat', '-c', '%g', '/var/run/docker.sock')
     vps = f'vlyntro-e2e-vps-{SUFFIX}'
     request('register', host='northwind-vps', label='Northwind production', environment='production', provider='SSD Nodes',
             location='Seattle', purpose='Dedicated Northwind Glass CRM')
     started = request('onboard-begin', server='northwind-vps')
     print('   bootstrap key to paste at purchase:', started['public_key'][:44] + '…')
-    sh('docker', 'run', '-d', '--name', vps, '-v', '/var/run/docker.sock:/var/run/docker.sock', '-v', f'{vps_root}:{vps_root}',
+    sh('docker', 'run', '-d', '--name', vps, '-v', f'{docker_socket()}:/var/run/docker.sock', '-v', f'{vps_root}:{vps_root}',
        '-v', f'{socket_dir}:/run/vlyntro', 'vlyntro-test-vps')
-    run.cleanup.append(lambda: sh('docker', 'rm', '-f', vps, check=False))
+    run.cleanup.append(lambda: sh('docker', 'rm', '-f', '-v', vps, check=False))
+
+    # Registered before the bootstrap, so a failed run leaves no proxy or production project behind.
+    def remove_production():
+        sh('docker', 'compose', '-p', 'crm-northwind-glass', 'down', '-v', '-t', '0', check=False)
+        sh('docker', 'compose', '-p', 'vlyntro-caddy', 'down', '-v', '-t', '0', check=False)
+        sh('docker', 'network', 'rm', 'vlyntro-edge-crm-northwind-glass', check=False)
+    run.cleanup.append(remove_production)
     # What the provider does at purchase: install the operator's chosen SSH key for root.
     sh('docker', 'exec', vps, 'sh', '-c', f'printf "%s\\n" "{started["public_key"]}" > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys'
-       f' && (getent group docker || groupadd -g {docker_gid} docker)')
+       ' && (getent group docker || groupadd -o -g "$(stat -c %g /var/run/docker.sock)" docker)')
     address = container_ip(vps)
     request('server-update', host='northwind-vps', address=address)  # Typed in from the provider's email.
     request('onboard-settings', root=str(vps_root), archive_image=images['busybox'], caddy_image=images['caddy'],
             registries=f'{REGISTRY}/', controller_url='unix:/run/vlyntro/agent.sock', tls='internal',
-            steps='accounts proxy agent ssh')
+            steps='accounts proxy agent ssh', publish='none')  # Reached over the Docker network, like the demo host.
     wait('sshd', lambda: subprocess.run(['ssh-keyscan', '-T', '2', address], capture_output=True, text=True).stdout.strip(), 30)
     scanned = request('onboard-scan', server='northwind-vps')
     console = sh('docker', 'exec', vps, 'ssh-keygen', '-lf', '/etc/ssh/ssh_host_ed25519_key.pub').split()[1]
@@ -285,11 +310,6 @@ def scenario(run, base):
        'cd /var/lib/vlyntro-agent && exec python3 /opt/vlyntro/agent/agent.py run --state /var/lib/vlyntro-agent '
        '--policy /etc/vlyntro/agent-policy.json --controller unix:/run/vlyntro/agent.sock > /var/lib/vlyntro-agent/agent.log 2>&1')
     wait('VPS online', lambda: any(row['host'] == 'northwind-vps' and row['presence'] == 'online' for row in request('fleet')['servers']), 120)
-    def remove_production():
-        sh('docker', 'compose', '-p', 'crm-northwind-glass', 'down', '-v', '-t', '0', check=False)
-        sh('docker', 'compose', '-p', 'vlyntro-caddy', 'down', '-v', '-t', '0', check=False)
-        sh('docker', 'network', 'rm', 'vlyntro-edge-crm-northwind-glass', check=False)
-    run.cleanup.append(remove_production)
     print('   VPS agent enrolled and reporting')
 
     step('Promote to production: selective data, verification, domain, go-live')
@@ -358,7 +378,6 @@ def scenario(run, base):
 
 
 if __name__ == '__main__':
-    if os.getenv('GITHUB_ACTIONS') != 'true' and os.getenv('VLYNTRO_DISPOSABLE_DOCKER') != '1':
-        sys.exit('Run on a disposable Docker host (GitHub-hosted runner, or set VLYNTRO_DISPOSABLE_DOCKER=1).')
+    disposable_host()
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory).resolve())

@@ -20,6 +20,8 @@ MAX_BACKUP_REPOSITORY = 1024 ** 3
 SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 # Resolved once from a fixed search path: the binary never depends on an environment a caller supplies.
 DOCKER = shutil.which('docker', path=SAFE_PATH) or '/usr/bin/docker'
+# The daemon is fixed too, never DOCKER_HOST or a CLI context. Acceptance tests on a rootless worker repoint it.
+DOCKER_SOCKET = 'unix:///var/run/docker.sock'
 # Names that change how the Docker CLI process itself behaves. Callers (and package manifests) may not set them.
 RESERVED_ENV = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD', 'TMPDIR', 'TMP', 'TEMP', 'IFS', 'ENV',
                 'BASH_ENV', 'CDPATH', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'NO_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
@@ -50,7 +52,7 @@ def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False, input=N
             raise ControlError(f'{name} cannot be passed to a container')
         env[name] = value
     streamed = input is not None and hasattr(input, 'fileno')
-    with subprocess.Popen((DOCKER, '--host', 'unix:///var/run/docker.sock', *args), env=env,
+    with subprocess.Popen((DOCKER, '--host', DOCKER_SOCKET, *args), env=env,
                           stdin=input if streamed else subprocess.PIPE if input is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
         if input is not None and not streamed:

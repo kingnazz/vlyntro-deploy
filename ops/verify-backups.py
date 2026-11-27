@@ -44,6 +44,7 @@ import instances  # noqa: E402
 import lifecycle  # noqa: E402
 import package  # noqa: E402
 import protocol  # noqa: E402
+import runtime  # noqa: E402
 from control import ControlError  # noqa: E402
 
 OP = phase3.OP
@@ -136,6 +137,7 @@ def web_exec(project, *command):
 
 
 def main(base):
+    runtime.DOCKER_SOCKET = 'unix://' + phase3.docker_socket()
     run = Run(base)
     try:
         scenario(run, base)
@@ -164,7 +166,7 @@ def scenario(run, base):
        '-v', f'{nas / "trust"}:/trust:ro',
        '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', '--cap-add', 'FOWNER',
        '--security-opt', 'no-new-privileges', f'vlyntro-backup-server:{SUFFIX}')
-    run.cleanup.append(lambda: sh('docker', 'rm', '-f', nas_name, check=False))
+    run.cleanup.append(lambda: sh('docker', 'rm', '-f', '-v', nas_name, check=False))
     nas_ip = phase3.container_ip(nas_name)
     wait('backup server', lambda: curl_status(f'http://{nas_ip}:8000/') == 401, 60)
     socket_dir = base / 'run'
@@ -217,7 +219,7 @@ def scenario(run, base):
 
     for host, label in (('alpha-vps', 'Alpha production'), ('beta-vps', 'Beta production'), ('alpha-spare', 'Alpha replacement')):
         add_server(host, label)
-    print('   three servers enrolled with a root-owned backup policy pinning the backup server')
+    print('   three servers enrolled; each agent policy pins the backup server')
 
     step('Provision two customer CRMs; Deploy protects each automatically')
     request('template-register', manifest=phase3.manifest_text(built))
@@ -415,7 +417,6 @@ def scenario(run, base):
 
 
 if __name__ == '__main__':
-    if os.getenv('GITHUB_ACTIONS') != 'true' and os.getenv('VLYNTRO_DISPOSABLE_DOCKER') != '1':
-        sys.exit('Run on a disposable Docker host (GitHub-hosted runner, or set VLYNTRO_DISPOSABLE_DOCKER=1).')
+    phase3.disposable_host()
     with tempfile.TemporaryDirectory() as directory:
         main(Path(directory).resolve())

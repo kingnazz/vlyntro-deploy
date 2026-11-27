@@ -109,9 +109,12 @@ def script(server, code, settings, controller_fingerprint, controller_url, steps
     encoded, digest = bundle()
     policy = json.dumps(policy_for(server, settings), indent=1)
     root = settings['root']
+    # Every real server publishes 80 and 443. An isolated test server reached over the Docker network publishes
+    # nothing (rootless CI cannot bind ports below 1024); only the API sets this, never the settings form.
+    ports = '' if settings.get('publish') == 'none' else '    ports: ["80:80", "443:443", "443:443/udp"]\n'
     caddy_compose = (f'name: vlyntro-caddy\nservices:\n  caddy:\n    image: "{settings["caddy_image"]}"\n'
                      '    container_name: vlyntro-caddy\n    restart: unless-stopped\n'
-                     '    ports: ["80:80", "443:443", "443:443/udp"]\n'
+                     + ports +
                      f'    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "{root}/caddy/sites:/etc/caddy/sites:ro", '
                      '"data:/data", "config:/config"]\n'
                      '    cap_drop: [ALL]\n    cap_add: [NET_BIND_SERVICE]\n    security_opt: ["no-new-privileges:true"]\n'
@@ -372,6 +375,11 @@ def save_settings(executor, actor, request):
         if tls not in ('acme', 'internal'):
             raise ControlError('TLS must be acme or internal')
         update['tls'] = tls
+    publish = lifecycle.text(request, 'publish', 10)
+    if publish:
+        if publish not in ('ports', 'none'):
+            raise ControlError('Publish must be ports or none')
+        update['publish'] = publish
     for key in ('root', 'archive_image', 'caddy_image', 'acme_email', 'controller_url'):
         value = lifecycle.text(request, key, 300)
         if value:

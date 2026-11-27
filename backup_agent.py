@@ -127,7 +127,7 @@ def ensure_image(image):
 def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
     """Run restic in its container. Its own error line is reported (restic masks passwords in URLs)."""
     name = f'vlyntro-restic-{secrets.token_hex(6)}'
-    command = [runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'run', '--name', name, *RESTIC_FLAGS, *caps,
+    command = [runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, 'run', '--name', name, *RESTIC_FLAGS, *caps,
                '--network', section['network'], '--mount', f'type=bind,src={(root / "secrets").resolve()},dst=/run/vlyntro,readonly']
     for mount in mounts:
         command += ['--mount', mount]
@@ -141,7 +141,7 @@ def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
             raise ControlError('restic did not finish in time') from error
         finally:
             # A killed client leaves the container running with the credentials mounted; remove it.
-            subprocess.run([runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'rm', '--force', name],
+            subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, 'rm', '--force', name],
                            capture_output=True, timeout=60, env={'PATH': runtime.SAFE_PATH})
         if result.returncode:
             errors.seek(0)
@@ -368,7 +368,7 @@ def disposable_restore(manifest, dump, job):
                              '-d', database['name'], '-c', COUNT_TABLES, timeout=600)
         return json.loads(raw.decode().strip() or '{}')
     finally:
-        subprocess.run([runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'rm', '--force', '--volumes', name],
+        subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, 'rm', '--force', '--volumes', name],
                        capture_output=True, timeout=60, env={'PATH': runtime.SAFE_PATH})
 
 

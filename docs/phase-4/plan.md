@@ -63,9 +63,11 @@ socket.
 | Separate privileged maintenance credentials | Built | Maintenance listener with its own account, controller only |
 | Optional secondary S3-compatible destination | Built | `restic copy` by the controller; tested against moto's S3 API |
 | Backup management interface | Built | Backups overview and instance pages, desktop and iPhone |
-| Synology runbook | Written | Steps marked **[verify]** depend on the NAS model and DSM version |
+| Synology runbook | Written for TITAN (RS3617xs+, Btrfs), alongside Active Backup for Business | Steps marked **[verify]** depend on the DSM version and the existing configuration |
+| Acceptance on rootless Docker (the Mac Studio worker) | Passes in a rootless sandbox; not yet run on the worker | `ops/docker-netns.sh`; [release readiness](../release-readiness.md#verification) |
 | Independent security review | 12 findings fixed | [Phase 4 security review](security-review.md) |
 
+Remaining blockers are listed in [release readiness](../release-readiness.md#blockers-before-the-seattle-migration).
 Not covered: the live audit of the existing ArcSales backups (needs the SSH connection), real Tailscale and
 Synology hardware, and adopting ArcSales (not yet a package; see the
 [integration specification](synology-integration-spec.md#adopting-arcsales-before-it-is-packaged)).

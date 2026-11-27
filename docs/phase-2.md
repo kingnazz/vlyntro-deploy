@@ -169,9 +169,6 @@ approximately 630 MiB available memory and 510 MiB swap in use on one vCPU.
 The access dashboard and tunnel have explicit CPU, memory and PID limits. Keep
 image builds and recovery rehearsals on isolated infrastructure.
 
-The two active Mac Studio runner registrations are scoped to other
-repositories. Keep the two-job operating limit and use the hosted workflow
-while a dedicated Linux ARM64 slot is unavailable. When available, register a
-dedicated repo-scoped runner with the `vlyntro-deploy-mac-studio-linux-arm64`
-label and enable `MAC_STUDIO_CI`. The workflow only routes an owner dispatch
-from `main` to that runner.
+CI now runs on the Mac Studio worker only: a dedicated, repository-scoped Linux ARM64 VM with rootless Docker
+and the `vlyntro-deploy-mac-studio-linux-arm64` label. It accepts only trusted triggers. The Compose rehearsal
+runs there against the VM's rootless daemon; see the README's CI section.

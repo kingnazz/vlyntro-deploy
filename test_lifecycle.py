@@ -254,12 +254,17 @@ class OnboardingTests(unittest.TestCase):
         policy = json.loads(text.split("POLICY='", 1)[1].split("'\n", 1)[0])
         self.assertEqual(policy['packages']['prefixes'], ['demo-', 'crm-'])
         self.assertFalse(policy['projects'])
+        self.assertIn('ports: ["80:80", "443:443", "443:443/udp"]', text)
+        isolated = onboarding.script('northwind-vps', 'c', {**settings, 'publish': 'none'}, 'f', 'https://a.example', ('agent',))
+        self.assertNotIn('ports:', isolated)
         for server, steps in (('bad;id', ('agent',)), ('ok', ('agent', 'rm -rf'))):
             with self.subTest(server), self.assertRaisesRegex(ControlError, 'Invalid'):
                 onboarding.script(server, 'c', settings, 'f', 'https://a.example', steps)
 
     def test_flow_requires_pinned_host_key_before_bootstrap(self):
         h = harness(self)
+        with self.assertRaisesRegex(ControlError, 'Publish'):
+            h.request('onboard-settings', publish='0.0.0.0:80')
         h.request('register', host='northwind-vps', label='Northwind', environment='production', address='203.0.113.7')
         started = h.request('onboard-begin', server='northwind-vps')
         with self.assertRaisesRegex(ControlError, 'host key'):

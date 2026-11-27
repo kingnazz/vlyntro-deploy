@@ -21,7 +21,7 @@ Baseline on this branch: 33 unit tests pass, and the PR #2 Docker rehearsal
 | Identity | `access.py` verifies Cloudflare Access RS256 assertions with issuer, audience, `type=app` and exact email roles. Fails closed when JWKS is unreachable. | Unchanged. Reused by the gateway. |
 | Privileged path | `executor.py` + `runtime.py`: Unix socket, independent JWT verification, typed actor-bound confirmation, single worker, persistent journal, interrupted/uncertain outcomes held for review, Compose fingerprint pinning, hard-protected projects. | The controller's queue and approval model, and the agent's fixed operation library. |
 | Recovery | PostgreSQL 17 logical dumps, idle-volume tar, checksummed manifest, restore verified in network-disabled containers in CI. | The backup data plane. |
-| CI | Hosted Linux job with isolated Docker tests; owner-only Mac Studio job gated by a variable. | Extended with the fleet rehearsal. |
+| CI | Hosted Linux job with isolated Docker tests; owner-only Mac Studio job gated by a variable. | Mac Studio worker only (rootless Docker), with the fleet, Demo-to-Production and backup acceptance tests. |
 
 ### Gaps against the Phase 3 objective
 

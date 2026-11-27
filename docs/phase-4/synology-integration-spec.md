@@ -3,9 +3,31 @@
 How Vlyntro Deploy reuses the existing Synology NAS as the central offsite backup destination for every
 current and future VPS, starting with ArcSales. Sanitized: no credentials, addresses or host names.
 
-**Inputs.** The ArcSales repository review (`kingnazz/ArcSales` `docs/BACKUP_ARCHITECTURE.md`, 2026-11-27).
+**Inputs.**
+
+- The ArcSales repository review (`kingnazz/ArcSales` `docs/BACKUP_ARCHITECTURE.md`, 2026-11-27).
+- The owner's description of the NAS: **TITAN**, a Synology RS3617xs+ (x86-64) with about 64 GB of RAM and Btrfs
+  storage, already running **Active Backup for Business** backups that must be preserved.
+
 The live audit of the ArcSales VPS and the NAS has **not** run yet; decisions that depend on it are marked
 **[audit]** and resolved by the [coexistence table](#coexistence-with-the-existing-arcsales-backup).
+
+## Division of labour on TITAN
+
+- **Active Backup for Business stays** as the machine-level layer, unchanged: its tasks, shared folder, retention
+  and schedules are not touched.
+- **Restic, through Deploy, is the application-aware layer** for every Deploy-managed CRM:
+  - consistent `pg_dump` with row counts;
+  - configuration and secrets, so a dump is restorable;
+  - named volumes;
+  - per-customer isolation;
+  - automatic restore tests;
+  - recovery onto a new VPS.
+- **Where both protect the same server,** Deploy's recovery points are the ones used to restore or move a CRM.
+  ABB remains the fallback for anything Deploy does not cover (for example files outside a CRM) and for
+  whole-machine restores where the provider supports them.
+- **Separation on the NAS.** The two never share a shared folder, quota, account or listener port. The
+  [runbook](runbook-synology.md#coexistence-with-active-backup-for-business) lists the rules.
 
 ## Requirements carried in from ArcSales
 
@@ -110,7 +132,8 @@ decides which row applies:
 | --- | --- |
 | restic to the NAS (SFTP or rest-server) | Keep the repository. Serve it through the new append-only rest-server path for ArcSales, add a key escrowed by the controller, and record existing snapshots as legacy recovery points. Replace the VPS credentials with append-only ones and remove any delete rights it had. |
 | rsync or SFTP push of dumps or files | Runs in parallel with Deploy, then retired. If the VPS account can delete or overwrite on the NAS, tighten it to write-only during the overlap. |
-| The NAS pulls from the VPS (Hyper Backup, Active Backup for Business, rsync pull) | Keep it as an independent second layer: the VPS holds no NAS credentials, so it is good ransomware protection. Deploy adds its push-based restic copy alongside. Confirm what the pull covers (the env files in particular). |
+| Active Backup for Business (present on TITAN; whether it covers the ArcSales VPS is **[audit]**) | Keep it unchanged as an independent layer. Deploy adds its restic recovery points alongside. Confirm which devices and paths ABB covers (the env files in particular) and how its agent reaches TITAN, so the tailnet and firewall changes keep that path open. |
+| The NAS pulls from the VPS (Hyper Backup, an ABB file-server task, rsync pull) | Keep it as an independent second layer: the VPS holds no NAS credentials, so it is good ransomware protection. Deploy adds its push-based restic copy alongside. Confirm what the pull covers (the env files in particular). |
 | SMB or NFS share mounted on the VPS | Replace first. A mounted share lets a compromised VPS delete every copy. Unmount only after Deploy's backups pass restore tests. |
 | None found, or only the pre-deploy dumps | Deploy becomes the offsite backup; schedule and restore tests start immediately. |
 
@@ -147,6 +170,11 @@ In every case the audit must also confirm two things:
 2. Does the VPS hold NAS credentials, and can they delete or overwrite old copies?
 3. Is Tailscale already on the VPS and the NAS, with tags and access rules, or is the NAS reachable another
    way?
-4. Which DSM version, model and volume type does the NAS run (Container Manager and immutable snapshots
-   need DSM 7.2+ and Btrfs), and how much space is free?
+4. Model and volume type are known (RS3617xs+, Btrfs). Still to confirm on TITAN:
+   - the DSM and Snapshot Replication versions;
+   - that Container Manager is offered;
+   - whether the RS3617xs+ supports immutable snapshots;
+   - how much space is free after ABB's share.
 5. When did the last offsite backup succeed, and has a restore from the NAS ever been tested?
+6. Which devices does Active Backup for Business protect, with which task types, schedules and retention, and
+   on which network path and ports do they reach TITAN?

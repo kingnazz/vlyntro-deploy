@@ -7,8 +7,10 @@
   "images": {"app": "IMAGE_DIGEST"},
   "database": {"engine": "postgres", "image": "POSTGRES_DIGEST", "name": "crm", "user": "crm"},
   "public": {"service": "web", "roles": ["app"], "primary": "app"},
+  "volumes": {"documents": {"class": "customer"}},
   "services": {
     "web": {"image": "app", "port": 8000, "health": "/api/health", "read_only": true, "tmpfs": ["/tmp"],
+            "volumes": {"documents": "/srv/documents"},
             "resources": {"demo": {"mem_limit": "160m", "cpus": 0.5, "pids_limit": 128},
                           "production": {"mem_limit": "256m", "cpus": 1.0, "pids_limit": 256}}},
     "worker": {"image": "app", "command": ["python3", "/app/crm.py", "worker"], "singleton": true, "demo": "stopped",

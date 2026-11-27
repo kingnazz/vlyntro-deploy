@@ -92,10 +92,12 @@ def bundle():
 
 def policy_for(server, settings):
     root = settings['root']
-    return {'server': server, 'operations': True, 'shared_networks': ['vlyntro-proxy'], 'projects': {},
+    backup = {'backup': settings['backup']} if settings.get('backup') else {}
+    return {**backup, 'server': server, 'operations': True, 'shared_networks': ['vlyntro-proxy'], 'projects': {},
             'packages': {'root': f'{root}/projects', 'prefixes': ['demo-', 'crm-'], 'registries': settings['registries'],
                          'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'teardown',
-                                     'transfer-out', 'transfer-in', 'dns-check', 'resources', 'logs'],
+                                     'transfer-out', 'transfer-in', 'dns-check', 'resources', 'logs',
+                                     'backup-offsite', 'restore-test', 'restore-offsite'],
                          'caddy': {'container': 'vlyntro-caddy', 'sites': f'{root}/caddy/sites'},
                          'archive_image': settings['archive_image'], 'max_projects': settings['max_projects']}}
 
@@ -307,6 +309,9 @@ def bootstrap(executor, job):
     registered = next(item for item in executor.fleet.servers() if item['host'] == server)
     pinned = json.loads(record['host_key'])
     config = settings(executor)
+    import backups
+    if backups.configured(executor):
+        config = {**config, 'backup': backups.agent_section(executor)}  # Written into the root-owned policy.
     code = executor.fleet.issue_code(job['actor'], server)
     private, _ = vault.open_bytes(base64.b64decode(record['private_key']), executor.fleet.identity.box,
                                   context={'onboarding': server})

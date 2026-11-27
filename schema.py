@@ -170,6 +170,40 @@ def chain_hash(prev, row):
     return hashlib.sha256((prev + json.dumps(fields, separators=(',', ':'), ensure_ascii=True)).encode()).hexdigest()
 
 
+PHASE_4 = [
+    # One restic repository per protected instance, with its own NAS account and password. Secrets are sealed
+    # to the controller's key (and escrowed to the offline recovery key when one is configured).
+    '''CREATE TABLE IF NOT EXISTS backup_repositories (
+        server TEXT NOT NULL, project TEXT NOT NULL, user TEXT NOT NULL UNIQUE, rest_secret TEXT NOT NULL,
+        password_secret TEXT NOT NULL, escrow TEXT NOT NULL DEFAULT '', secondary_secret TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL, created INTEGER NOT NULL, rotated INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (server, project)
+    )''',
+    "ALTER TABLE backup_policies ADD COLUMN every INTEGER NOT NULL DEFAULT 86400",
+    "ALTER TABLE backup_policies ADD COLUMN last_success INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backup_policies ADD COLUMN failures INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backup_policies ADD COLUMN detail TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE backup_policies ADD COLUMN last_maintenance INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backups ADD COLUMN snapshot TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE backups ADD COLUMN seconds REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE backups ADD COLUMN added INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backups ADD COLUMN files INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backups ADD COLUMN forgotten INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backups ADD COLUMN copied TEXT NOT NULL DEFAULT ''",
+    'CREATE INDEX IF NOT EXISTS backup_snapshots ON backups(snapshot)',
+]
+
+
+def _apply(db, statements):
+    for statement in statements:
+        if 'ADD COLUMN' in statement:
+            words = statement.split()
+            table, column = words[2], words[5]
+            if any(row[1] == column for row in db.execute(f'PRAGMA table_info({table})')):
+                continue
+        db.execute(statement)
+
+
 def migrate(db):
     db.executescript(PHASE_2)
     version = db.execute('PRAGMA user_version').fetchone()[0]
@@ -192,6 +226,9 @@ def migrate(db):
             db.execute('UPDATE journal SET prev=?, hash=? WHERE seq=?', (prev, digest, row['seq']))
             prev = digest
         db.execute('PRAGMA user_version=3')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 4:
+        _apply(db, PHASE_4)
+        db.execute('PRAGMA user_version=4')
 
 
 def verify_chain(db):

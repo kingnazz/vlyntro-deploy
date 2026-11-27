@@ -37,7 +37,8 @@ SELF_ACTIONS = {'backup-offsite', 'resources', 'logs', 'restore-test'}
 COMPOSE_ACTIONS = {'start', 'stop', 'restart', 'redeploy', 'backup', 'archive', 'restore'}
 EXTENDED_ACTIONS = {'logs', 'resources', 'release', 'backup-offsite', 'restore-test', 'migrate-inspect',
                     'migrate-export', 'migrate-import', 'migrate-activate', 'suspend', 'resume', 'delete',
-                    'provision', 'route', 'job', 'go-live', 'upgrade', 'teardown', 'transfer-out', 'transfer-in', 'dns-check'}
+                    'provision', 'route', 'job', 'go-live', 'upgrade', 'teardown', 'transfer-out', 'transfer-in', 'dns-check',
+                    'restore-offsite'}
 KNOWN_ACTIONS = COMPOSE_ACTIONS | EXTENDED_ACTIONS
 ENVIRONMENTS = ('production', 'staging', 'development', 'protected')
 HEX64 = re.compile(r'[a-f0-9]{64}')
@@ -112,8 +113,10 @@ def load_policy(path, check_owner=True):
         if type(rule.setdefault('logs', False)) is not bool:
             raise ValueError(f'{name}: logs must be true or false')
         rule['budget'] = str(rule.get('budget', ''))[:60]
+    import backup_agent
     import instances
     instances.check_section(policy)
+    backup_agent.check_section(policy)
     return policy
 
 
@@ -141,7 +144,7 @@ def capabilities(policy, packaged):
         return {'packages': False}
     return {'packages': True, 'prefixes': section['prefixes'], 'registries': section['registries'],
             'proxy': bool(section.get('caddy')), 'max_projects': section['max_projects'], 'projects': packaged,
-            'actions': sorted(section['actions'])}
+            'actions': sorted(section['actions']), 'backup': bool(policy.get('backup'))}
 
 
 class State:
@@ -283,6 +286,8 @@ class Agent:
         import resources
         self.actions['resources'] = resources.apply_action
         self.actions.update(instances.ACTIONS)
+        import backup_agent
+        self.actions.update(backup_agent.ACTIONS)
         self.packages = instances.Registry(state.directory)
 
     @property
@@ -389,7 +394,15 @@ class Agent:
             try:
                 policy = self.policy()
                 rule = permitted(policy, command['project'], command['action'])
+                point = None
+                if command['args'].get('recovery_point'):
+                    import backup_agent
+                    # A recovery point first; if it cannot be taken, the change does not happen.
+                    kind = backup_agent.PRE_ACTION_KINDS.get(command['action'], 'pre-deploy')
+                    point = backup_agent.take(self, command, kind, field='recovery_point')
                 result = self.actions[command['action']](self, command, rule) or {}
+                if point:
+                    result['recovery_point'] = {key: value for key, value in point.items() if key != 'detail'}
                 status, detail = 'succeeded', result.pop('detail', '')
             except runtime.OutcomeUnknown as error:
                 status, detail, result = 'needs review', str(error), {}

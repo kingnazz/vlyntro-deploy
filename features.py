@@ -181,8 +181,9 @@ def _modules():
     import lifecycle
     import onboarding
     import promotion
+    import backups
     import resources
-    return [resources, lifecycle, promotion, onboarding]
+    return [resources, lifecycle, promotion, onboarding, backups]  # backups last: it wraps other modules' job builds
 
 
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')

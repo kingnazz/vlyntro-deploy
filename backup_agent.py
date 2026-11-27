@@ -1,0 +1,379 @@
+"""Agent side of offsite backups: recovery points in each customer's own restic repository.
+
+Credentials arrive sealed with every job and exist on disk only inside a short-lived 0700 workspace.
+Restic runs in a digest-pinned container: volumes are mounted read-only for backups, the root
+filesystem is read-only, and only the capabilities each step needs are granted. The repository
+endpoint must be listed in this server's root-owned policy, so a compromised controller cannot send a
+customer's data anywhere else.
+
+A recovery point holds the database as a custom-format pg_dump with exact row counts taken from the dump
+itself, the instance's configuration and secrets (so encrypted application data stays readable), and
+its named volumes. Restore tests load it into a database with no network and compare every count.
+"""
+import json
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import instances
+import runtime
+from control import ControlError
+
+KINDS = ('scheduled', 'manual', 'pre-deploy', 'pre-migration', 'pre-restore', 'pre-delete')
+META_FILES = ('package.json', 'instance.json', 'generated.json', 'supplied.json', 'gate.json', 'app.env', 'db.env',
+              'compose.yaml', 'compose.resources.yaml')
+SNAPSHOT = re.compile(r'[a-f0-9]{8,64}|latest')
+REPOSITORY = re.compile(r'rest:(https?)://[^\s/@:]+:[A-Za-z0-9_-]{32,128}@([a-z0-9.-]+(?::\d{1,5})?)/[a-z0-9-]+/[a-z0-9-]+/?')
+# DAC_READ_SEARCH: restic runs as root in the container and must read the agent's 0600 files and volumes.
+RESTIC_FLAGS = ('--rm', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL', '--cap-add', 'DAC_READ_SEARCH',
+                '--security-opt', 'no-new-privileges', '--memory', '1g', '--pids-limit', '256', '--pull', 'never')
+RESTORE_CAPS = ('--cap-add', 'CHOWN', '--cap-add', 'FOWNER', '--cap-add', 'DAC_OVERRIDE')
+COUNT_TABLES = ("SELECT coalesce(json_object_agg(table_schema || '.' || table_name, (xpath('/row/c/text()', "
+                "query_to_xml(format('select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]"
+                "::text::bigint), '{}') FROM information_schema.tables WHERE table_type = 'BASE TABLE' "
+                "AND table_schema NOT IN ('pg_catalog', 'information_schema')")
+UNLIMITED = 1 << 42
+
+
+def check_section(policy):
+    """Validate the optional ``backup`` policy section (called from agent.load_policy)."""
+    section = policy.get('backup')
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        raise ValueError('backup must be an object')
+    if not runtime.PINNED_IMAGE.fullmatch(str(section.get('restic_image', ''))):
+        raise ValueError('backup.restic_image must be pinned by digest')
+    endpoints = section.get('endpoints')
+    if not endpoints or not all(isinstance(item, str) and re.fullmatch(r'https?://[a-z0-9.-]+(?::\d{1,5})?', item)
+                                for item in endpoints):
+        raise ValueError('backup.endpoints must list the allowed repository origins, such as https://nas.example.ts.net:8000')
+    if not runtime.NAME.fullmatch(str(section.setdefault('network', 'bridge'))):
+        raise ValueError('backup.network must be a Docker network name')
+
+
+def settings(agent):
+    section = agent.policy().get('backup')
+    if not section:
+        raise ControlError('Offsite backups are not enabled in this server’s local policy')
+    return section
+
+
+def credentials(agent, command, section, field='repository'):
+    value = instances.opened(agent, command['args'].get(field), {'job': command['job'], 'purpose': 'repository'})
+    repository, password = value.get('repository', ''), value.get('password', '')
+    match = REPOSITORY.fullmatch(repository)
+    if not match or not isinstance(password, str) or not 16 <= len(password) <= 256:
+        raise ControlError('The repository credentials are not valid')
+    if f'{match.group(1)}://{match.group(2)}' not in section['endpoints']:
+        raise ControlError('This repository endpoint is not allowed by the server’s local policy')
+    return repository, password
+
+
+@contextmanager
+def workspace(agent, repository, password):
+    root = Path(tempfile.mkdtemp(prefix='backup-', dir=agent.work_dir))
+    try:
+        root.chmod(0o700)
+        for name in ('payload/meta', 'payload/database', 'secrets', 'restore'):
+            (root / name).mkdir(parents=True, mode=0o700)
+        for name, value in (('repository', repository), ('password', password)):
+            instances.write(root / 'secrets' / name, value + '\n', 0o600)
+        yield root
+    finally:
+        for name in ('repository', 'password'):
+            target = root / 'secrets' / name
+            if target.exists():
+                target.write_bytes(b'\0' * 256)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def ensure_image(image):
+    try:
+        runtime.docker('image', 'inspect', image, timeout=30)
+    except ControlError:
+        runtime.mutate('pull', image, timeout=900)
+
+
+def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
+    """Run restic in its container. Its own error line is reported (restic masks passwords in URLs)."""
+    command = [runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'run', *RESTIC_FLAGS, *caps, '--network', section['network'],
+               '--mount', f'type=bind,src={root / "secrets"},dst=/run/vlyntro,readonly']
+    for mount in mounts:
+        command += ['--mount', mount]
+    command += [section['restic_image'], '--repository-file', '/run/vlyntro/repository', '--password-file',
+                '/run/vlyntro/password', '--no-cache', *args]
+    with tempfile.TemporaryFile() as errors:
+        try:
+            result = subprocess.run(command, stdout=output if output is not None else subprocess.PIPE, stderr=errors,
+                                    timeout=timeout, env={'PATH': runtime.SAFE_PATH, 'LC_ALL': 'C'})
+        except subprocess.TimeoutExpired as error:
+            raise ControlError('restic did not finish in time') from error
+        if result.returncode:
+            errors.seek(0)
+            lines = [line for line in errors.read()[-4096:].decode('utf-8', 'replace').splitlines() if line.strip()]
+            raise ControlError('restic failed: ' + (lines[-1][:240] if lines else f'exit {result.returncode}'))
+    return result.stdout if output is None else b''
+
+
+def summary(raw):
+    for line in reversed(raw.decode('utf-8', 'replace').splitlines()):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get('message_type') == 'summary':
+            return data
+    raise ControlError('Restic did not report a summary')
+
+
+class CopyCounter:
+    """Rows per table in a ``pg_restore --data-only`` stream: COPY text format writes one row per line."""
+
+    HEADER = re.compile(rb'^COPY (.+?) (?:\(|FROM stdin)')
+
+    def __init__(self):
+        self.counts, self.table, self.pending = {}, None, b''
+
+    def write(self, chunk):
+        lines = (self.pending + chunk).split(b'\n')
+        self.pending = lines.pop()
+        for line in lines:
+            if self.table is None:
+                match = self.HEADER.match(line)
+                if match:
+                    self.table = match.group(1).decode('utf-8', 'replace').replace('"', '')
+                    self.counts.setdefault(self.table, 0)
+            elif line == b'\\.':
+                self.table = None
+            else:
+                self.counts[self.table] += 1
+
+
+def compose_exec(section, project, *args, **options):
+    return runtime.docker(*runtime.command_prefix(project, instances.files(section, project)), 'exec', '-T', *args, **options)
+
+
+def dump_database(section, project, manifest, folder):
+    """Custom-format dump plus exact row counts read back from that same dump."""
+    database = manifest['database']
+    dump = folder / 'database.dump'
+    with open(dump, 'wb') as stream:
+        compose_exec(section, project, 'db', 'pg_dump', '--format=custom', '--no-owner', '-U', database['user'],
+                     '-d', database['name'], timeout=3600, output=stream, limit=UNLIMITED)
+    counter = CopyCounter()
+    with open(dump, 'rb') as stream:
+        compose_exec(section, project, 'db', 'pg_restore', '--data-only', '-f', '-', input=stream, timeout=3600,
+                     output=counter, limit=UNLIMITED)
+    instances.write(folder / 'counts.json', json.dumps(counter.counts, sort_keys=True), 0o600)
+    return counter.counts
+
+
+def volumes(manifest):
+    """Persistent volumes worth protecting: caches and the transient transfer volume are left out."""
+    return [name for name, spec in manifest.get('volumes', {}).items()
+            if name != 'vlyntro-transfer' and spec.get('class') != 'cache']
+
+
+def take(agent, command, kind, field='repository'):
+    """Create one recovery point for a packaged instance and return what the controller records."""
+    if kind not in KINDS:
+        raise ControlError('Unknown recovery point kind')
+    section = settings(agent)
+    packages = agent.policy()['packages']
+    project = command['project']
+    directory, manifest, _, _ = instances.load(packages, project)
+    repository, password = credentials(agent, command, section, field)
+    ensure_image(section['restic_image'])
+    started = time.monotonic()
+    with workspace(agent, repository, password) as root:
+        for name in META_FILES:
+            if (directory / name).exists():
+                shutil.copy2(directory / name, root / 'payload' / 'meta' / name)
+        counts = dump_database(packages, project, manifest, root / 'payload' / 'database') if manifest.get('database') else {}
+        mounts = [f'type=bind,src={root / "payload" / "meta"},dst=/backup/meta,readonly',
+                  f'type=bind,src={root / "payload" / "database"},dst=/backup/database,readonly']
+        mounts += [f'type=volume,src={instances.volume_name(project, manifest, name)},dst=/backup/volumes/{name},readonly'
+                   for name in volumes(manifest)]
+        raw = restic(section, root, ['backup', '/backup', '--host', project, '--tag', 'vlyntro', '--tag', f'kind:{kind}',
+                                     '--tag', f'job:{command["job"]}', '--quiet', '--json'],
+                     mounts)
+        result = summary(raw)
+    return {'snapshot': result['snapshot_id'], 'kind': kind, 'files': result.get('total_files_processed', 0),
+            'bytes': result.get('total_bytes_processed', 0), 'added': result.get('data_added_packed', result.get('data_added', 0)),
+            'seconds': round(time.monotonic() - started, 1), 'tables': len(counts), 'rows': sum(counts.values()),
+            'detail': f'Recovery point {result["snapshot_id"][:8]} ({kind})'}
+
+
+def snapshot_of(command):
+    value = str(command['args'].get('snapshot', 'latest'))
+    if not SNAPSHOT.fullmatch(value):
+        raise ControlError('Invalid recovery point')
+    return value
+
+
+def backup_action(agent, command, rule):
+    return take(agent, command, command['args'].get('kind', 'manual'))
+
+
+def restore_database(section, packages, project, manifest, root, snapshot):
+    database = manifest['database']
+    dump = root / 'restore' / 'database.dump'
+    with open(dump, 'wb') as stream:
+        restic(section, root, ['dump', snapshot, '/backup/database/database.dump'], output=stream)
+    statements = (f'DROP DATABASE IF EXISTS "{database["name"]}" WITH (FORCE);\n'
+                  f'CREATE DATABASE "{database["name"]}" OWNER "{database["user"]}";\n')
+    compose_exec(packages, project, 'db', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', database['user'], '-d', 'postgres',
+                 input=statements.encode(), timeout=300)
+    with open(dump, 'rb') as stream:
+        compose_exec(packages, project, 'db', 'pg_restore', '--exit-on-error', '--no-owner', '-U', database['user'],
+                     '-d', database['name'], input=stream, timeout=3600)
+
+
+def restore_volumes(section, project, manifest, root, snapshot):
+    for name in volumes(manifest):
+        target = instances.volume_name(project, manifest, name)
+        try:
+            runtime.docker('volume', 'inspect', target, timeout=30)
+        except ControlError:
+            # Created with Compose's labels, so Compose adopts it and teardown removes it.
+            runtime.mutate('volume', 'create', '--label', f'com.docker.compose.project={project}',
+                           '--label', f'com.docker.compose.volume={name}', target, timeout=30)
+        # snapshot:path restores that subtree straight into the mounted volume; --delete only touches /target.
+        restic(section, root, ['restore', f'{snapshot}:/backup/volumes/{name}', '--target', '/target', '--delete'],
+               [f'type=volume,src={target},dst=/target'], RESTORE_CAPS)
+
+
+def restore_action(agent, command, rule):
+    """Replace an instance's data with a recovery point. The controller takes a pre-restore point first."""
+    section, packages = settings(agent), agent.policy()['packages']
+    project, snapshot = command['project'], snapshot_of(command)
+    _, manifest, _, _ = instances.load(packages, project)
+    repository, password = credentials(agent, command, section)
+    ensure_image(section['restic_image'])
+    services = list(manifest['services'])
+    instances.compose(packages, project, 'stop', '--timeout', '20', *services, timeout=180)
+    with workspace(agent, repository, password) as root:
+        if manifest.get('database'):
+            restore_database(section, packages, project, manifest, root, snapshot)
+        restore_volumes(section, project, manifest, root, snapshot)
+    instances.start(packages, project, manifest)
+    return {'snapshot': snapshot, 'detail': f'Restored recovery point {snapshot[:8]}; the application was restarted'}
+
+
+def wait_for_database(container, user, name, attempts=90):
+    for _ in range(attempts):
+        try:
+            # TCP, not the socket: the image's init server answers on the socket before the database exists.
+            runtime.docker('exec', container, 'pg_isready', '-h', '127.0.0.1', '-U', user, '-d', name, timeout=10)
+            return
+        except ControlError:
+            time.sleep(1)
+    raise ControlError('The test database did not start')
+
+
+def restore_test_action(agent, command, rule):
+    """Restore into an isolated, disposable environment and prove the data is complete."""
+    section, packages = settings(agent), agent.policy()['packages']
+    project, snapshot = command['project'], snapshot_of(command)
+    _, manifest, _, _ = instances.load(packages, project)
+    repository, password = credentials(agent, command, section)
+    ensure_image(section['restic_image'])
+    started, checks = time.monotonic(), []
+    with workspace(agent, repository, password) as root:
+        target = root / 'restore'
+        # restic dump writes through stdout, so every restored file belongs to the agent, not the container's root.
+        present = []
+        for name in ('generated.json', 'instance.json', 'package.json'):
+            try:
+                with open(target / name, 'wb') as stream:
+                    restic(section, root, ['dump', snapshot, f'/backup/meta/{name}'], output=stream)
+                present.append(name)
+            except ControlError:
+                pass
+        checks.append({'check': 'configuration and secrets restored', 'ok': len(present) == 3, 'detail': ', '.join(present)})
+        dry = summary(restic(section, root, ['restore', snapshot, '--target', '/nowhere', '--include', '/backup/volumes',
+                                             '--dry-run', '--json']))
+        checks.append({'check': 'volume files readable from the repository', 'ok': True,
+                       'detail': f'{dry.get("total_files", 0)} files, {dry.get("total_bytes", 0)} bytes'})
+        tables = rows = 0
+        if manifest.get('database'):
+            for name in ('counts.json', 'database.dump'):
+                with open(target / name, 'wb') as stream:
+                    restic(section, root, ['dump', snapshot, f'/backup/database/{name}'], output=stream)
+            expected = json.loads((target / 'counts.json').read_text())
+            actual = disposable_restore(manifest, target / 'database.dump', command['job'])
+            mismatched = sorted(name for name, count in expected.items() if actual.get(name) != count)
+            tables, rows = len(actual), sum(actual.values())
+            checks.append({'check': 'database restores into an isolated server', 'ok': True, 'detail': f'{tables} tables'})
+            checks.append({'check': 'row counts match the recovery point', 'ok': not mismatched,
+                           'detail': f'{rows} rows' if not mismatched else 'Different: ' + ', '.join(mismatched[:5])})
+    passed = all(item['ok'] for item in checks)
+    result = {'snapshot': snapshot, 'checks': checks, 'passed': passed, 'tables': tables, 'rows': rows,
+              'seconds': round(time.monotonic() - started, 1),
+              'detail': f'Restore test {"passed" if passed else "failed"}: {sum(item["ok"] for item in checks)} of {len(checks)} checks'}
+    if not passed:
+        raise ControlError(result['detail'] + '. ' + '; '.join(item['check'] for item in checks if not item['ok']))
+    return result
+
+
+def disposable_restore(manifest, dump, job):
+    database = manifest['database']
+    name = f'vlyntro-restore-test-{job[:12]}'
+    runtime.mutate('run', '--detach', '--rm', '--name', name, '--network', 'none', '--pull', 'never', '--memory', '768m',
+                   '--pids-limit', '256', '--security-opt', 'no-new-privileges', '--label', 'vlyntro.restore-test=true',
+                   '--mount', 'type=volume,dst=/var/lib/postgresql/data', '-e', f'POSTGRES_USER={database["user"]}',
+                   '-e', f'POSTGRES_DB={database["name"]}', '-e', f'POSTGRES_PASSWORD={secrets.token_hex(16)}',
+                   database['image'], timeout=120)
+    try:
+        wait_for_database(name, database['user'], database['name'])
+        with open(dump, 'rb') as stream:
+            runtime.docker('exec', '-i', name, 'pg_restore', '--exit-on-error', '--no-owner', '-U', database['user'],
+                           '-d', database['name'], input=stream, timeout=3600)
+        raw = runtime.docker('exec', name, 'psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-U', database['user'],
+                             '-d', database['name'], '-c', COUNT_TABLES, timeout=600)
+        return json.loads(raw.decode().strip() or '{}')
+    finally:
+        subprocess.run([runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'rm', '--force', '--volumes', name],
+                       capture_output=True, timeout=60, env={'PATH': runtime.SAFE_PATH})
+
+
+def fetch_meta(agent, command, field='restore'):
+    """Configuration files from a recovery point, for provisioning a replacement server."""
+    section = settings(agent)
+    repository, password = credentials(agent, command, section, field)
+    snapshot = str(command['args'][field + '_snapshot'] if command['args'].get(field + '_snapshot') else 'latest')
+    if not SNAPSHOT.fullmatch(snapshot):
+        raise ControlError('Invalid recovery point')
+    ensure_image(section['restic_image'])
+    files = {}
+    with workspace(agent, repository, password) as root:
+        for name in ('generated.json', 'supplied.json', 'gate.json'):
+            try:
+                files[name] = json.loads(restic(section, root, ['dump', snapshot, f'/backup/meta/{name}']).decode())
+            except (ControlError, ValueError):
+                if name == 'generated.json':
+                    raise ControlError('The recovery point has no generated secrets; it cannot rebuild this instance')
+    return files, snapshot
+
+
+def restore_into_new(agent, command, packages, project, manifest, field='restore'):
+    """After provisioning from a recovery point: load the database and volumes before the application starts."""
+    section = settings(agent)
+    repository, password = credentials(agent, command, section, field)
+    snapshot = str(command['args'].get(field + '_snapshot') or 'latest')
+    with workspace(agent, repository, password) as root:
+        if manifest.get('database'):
+            restore_database(section, packages, project, manifest, root, snapshot)
+        restore_volumes(section, project, manifest, root, snapshot)
+
+
+ACTIONS = {'backup-offsite': backup_action, 'restore-offsite': restore_action, 'restore-test': restore_test_action}
+# Actions that first take a recovery point when the controller attaches repository credentials to them.
+PRE_ACTION_KINDS = {'go-live': 'pre-deploy', 'resources': 'pre-deploy', 'route': 'pre-deploy', 'job': 'pre-migration',
+                    'transfer-in': 'pre-migration', 'teardown': 'pre-delete', 'restore-offsite': 'pre-restore'}

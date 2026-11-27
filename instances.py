@@ -349,9 +349,15 @@ def provision(agent, command, rule):
         raise ControlError('Docker still has containers or volumes for this project name. Remove them before reusing it.')
     login = opened(agent, args.get('login'), {'job': command['job'], 'purpose': 'login'})
     supplied = opened(agent, args.get('supplied'), {'job': command['job'], 'purpose': 'supplied'})
+    restored = {}
+    if args.get('restore'):
+        # Recovery: the original secrets come back first, so encrypted application data stays readable.
+        import backup_agent
+        restored, _ = backup_agent.fetch_meta(agent, command)
     ensure_images(manifest, section['registries'])
     directory.mkdir(mode=0o750, parents=True)
-    generated = {}
+    generated = dict(restored.get('generated.json') or {})
+    supplied = supplied or dict(restored.get('supplied.json') or {})
     try:
         render_files(agent, section, project, manifest, instance, generated, supplied)
         network = edge(section, project, instance['profile'])
@@ -362,13 +368,19 @@ def provision(agent, command, rule):
         if manifest.get('database'):
             compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '120', 'db',
                     timeout=180)
-        results = {'migrate': run_job(section, project, manifest, instance, generated, 'migrate')}
-        if instance['profile'] == 'demo' and args.get('sample_data', True):
-            results['seed-demo'] = run_job(section, project, manifest, instance, generated, 'seed-demo', login)
-        if login and manifest['login']['mode'] == 'password':
-            results['create-login'] = run_job(section, project, manifest, instance, generated, 'create-login', login)
+        if restored:
+            import backup_agent
+            backup_agent.restore_into_new(agent, command, section, project, manifest)
+            results = {'restored': str(args.get('restore_snapshot') or 'latest'),
+                       'migrate': run_job(section, project, manifest, instance, generated, 'migrate')}
+        else:
+            results = {'migrate': run_job(section, project, manifest, instance, generated, 'migrate')}
+            if instance['profile'] == 'demo' and args.get('sample_data', True):
+                results['seed-demo'] = run_job(section, project, manifest, instance, generated, 'seed-demo', login)
+            if login and manifest['login']['mode'] == 'password':
+                results['create-login'] = run_job(section, project, manifest, instance, generated, 'create-login', login)
         start(section, project, manifest)
-        gate = new_gate(section, login) if args.get('gate') and login else None
+        gate = new_gate(section, login) if args.get('gate') and login else (restored.get('gate.json') or None)
         save_gate(directory, gate)
         if section.get('caddy') and instance.get('hostnames'):
             apply_route(section, project, site(project, instance['hostnames'], package.upstream(manifest, instance),
@@ -502,6 +514,8 @@ def go_live(agent, command, rule):
     if instance['profile'] != 'production':
         raise ControlError('Only production instances can go live')
     supplied = opened(agent, command['args'].get('supplied'), {'job': command['job'], 'purpose': 'supplied'})
+    if not supplied and (directory / 'supplied.json').exists():
+        supplied = json.loads((directory / 'supplied.json').read_text())  # Kept from go-live or a recovery.
     missing = [name for name, entry in manifest['env'].items()
                if entry.get('supply') and entry.get('required') and name not in supplied]
     if missing:

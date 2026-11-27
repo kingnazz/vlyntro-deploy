@@ -360,7 +360,8 @@ def scenario(run, base):
 
     # A swap that fails on real Docker and PostgreSQL must put back exactly what was there.
     psql('crm-alpha', "DELETE FROM customers WHERE id = (SELECT min(id) FROM customers)")
-    web_exec('crm-alpha', 'sh', '-c', 'echo amended > /srv/documents/contract-001.txt')
+    # Not in the recovery point: a restore that was not rolled back would delete it (restic --delete).
+    web_exec('crm-alpha', 'sh', '-c', 'echo amendment > /srv/documents/amendment-002.txt')
     rows_before = psql('crm-alpha', 'SELECT count(*) FROM customers')
     with patch.object(backup_agent, 'outbound_suppressed', return_value=False):
         failed = job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
@@ -368,11 +369,12 @@ def scenario(run, base):
     assert failed['status'] == 'failed' and 'rolled back' in failed['detail'], failed
     wait('application back after the rollback', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
     assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before
-    assert web_exec('crm-alpha', 'cat', '/srv/documents/contract-001.txt') == 'amended'
+    assert web_exec('crm-alpha', 'cat', '/srv/documents/amendment-002.txt') == 'amendment'
+    assert web_exec('crm-alpha', 'cat', '/srv/documents/contract-001.txt') == 'signed contract (synthetic)'
     assert instance_status('crm-alpha') == 'active', 'A rolled-back restore keeps the instance live'
     assert not sh('docker', 'volume', 'ls', '-q', '--filter', 'name=-restore-'), 'No staged copies are left'
-    print(f'   a restore failing after the swap rolled back on real Docker and PostgreSQL: {rows_before} rows and the amended '
-          'document are exactly as before, and the CRM stays live')
+    print(f'   a restore failing after the swap rolled back on real Docker and PostgreSQL: {rows_before} rows and a document added '
+          'after the recovery point are exactly as before, and the CRM stays live')
 
     step('Retention by explicit IDs, unexpected snapshots, secondary copy')
     request('backup-policy', server='alpha-vps', project='crm-alpha', keep_last=1, keep_daily=1, keep_weekly=0, keep_monthly=0,

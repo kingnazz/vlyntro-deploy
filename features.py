@@ -158,8 +158,9 @@ def install(executor, state_dir):
 
 
 def _modules():
-    """Feature modules installed after the fleet core. Extended as Phase 3 lands."""
-    return []
+    """Feature modules installed after the fleet core."""
+    import resources
+    return [resources]
 
 
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')

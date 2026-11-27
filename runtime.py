@@ -93,9 +93,14 @@ def managed_fingerprint(raw, policy):
     for name, service in (document.get('services') or {}).items():
         for key in MANAGED_KEYS:
             service.pop(key, None)
-        resources = (service.get('deploy') or {}).pop('resources', None)
-        if resources is not None and not service['deploy']:
-            service.pop('deploy')
+        if isinstance(service.get('deploy'), dict):
+            # Compose adds empty sections such as placement once any deploy key exists.
+            deploy = {key: value for key, value in service['deploy'].items()
+                      if key != 'resources' and value not in ({}, [], None)}
+            if deploy:
+                service['deploy'] = deploy
+            else:
+                service.pop('deploy')
         if name in release_services:
             service.pop('image', None)
     encoded = json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()

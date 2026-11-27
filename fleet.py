@@ -59,7 +59,9 @@ def check_policy_summary(policy):
             raise ProtocolError('Invalid policy summary')
         clean[name] = {'environment': rule['environment'], 'actions': sorted(set(actions)), 'services': services,
                        'logs': rule.get('logs') is True, 'budget': str(rule.get('budget', ''))[:60],
-                       'singletons': [item for item in rule.get('singletons', []) if isinstance(item, str)][:20]}
+                       'singletons': [item for item in rule.get('singletons', []) if isinstance(item, str)][:20],
+                       **{key: rule[key] if re.fullmatch('[a-f0-9]{64}', str(rule.get(key, ''))) else ''
+                          for key in ('resources_sha256', 'release_sha256')}}
     return clean
 
 

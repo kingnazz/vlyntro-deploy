@@ -8,6 +8,7 @@ a root-owned local policy that the controller cannot change.
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -113,11 +114,20 @@ def load_policy(path, check_owner=True):
     return policy
 
 
+def digest(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ''
+
+
 def summarize(policy):
     return {name: {'environment': rule['environment'],
                    'actions': rule['actions'] if policy['operations'] and rule['environment'] != 'protected' else [],
                    'services': rule['services'], 'logs': rule['logs'], 'budget': rule['budget'],
-                   'singletons': rule['singletons']}
+                   'singletons': rule['singletons'],
+                   'resources_sha256': digest(rule['resources_file']) if 'resources_file' in rule else '',
+                   'release_sha256': digest(rule['release_file']) if 'release_file' in rule else ''}
             for name, rule in policy['projects'].items()}
 
 
@@ -253,6 +263,8 @@ class Agent:
         self.sizes, self.sizes_at = {}, 0
         self.actions = dict.fromkeys(COMPOSE_ACTIONS, compose_action)
         self.actions['logs'] = logs_action
+        import resources
+        self.actions['resources'] = resources.apply_action
 
     @property
     def server(self):

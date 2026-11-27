@@ -5,38 +5,137 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mac_worker:
+        description: Internal Mac worker invocation
+        type: boolean
+        default: false
+      commit:
+        description: Commit for the internal Mac worker
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.ref }}
+  group: verify-${{ inputs.mac_worker && format('worker-{0}', github.run_id) || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  route:
+    name: Choose Python runner
+    if: ${{ !inputs.mac_worker }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      hosted: ${{ steps.route.outputs.hosted }}
+    steps:
+      - name: Try the Mac or use GitHub-hosted Linux
+        id: route
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.sha }}
+          WORKER_REF: ${{ github.event.pull_request.head.ref || 'main' }}
+          TRUST_MAC: >-
+            ${{ github.actor == 'kingnazz' && github.triggering_actor == 'kingnazz' &&
+                (vars.MAC_STUDIO_CI == 'true') &&
+                ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+                 (github.event_name == 'pull_request' && github.event.pull_request.user.login == 'kingnazz' &&
+                  github.event.pull_request.head.repo.full_name == github.repository)) }}
+        run: |
+          if [[ $TRUST_MAC != true ]]; then
+            echo 'hosted=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ ]]
+          api() { timeout 20s gh api -H 'X-GitHub-Api-Version: 2026-03-10' "$@"; }
+          endpoint="repos/$GITHUB_REPOSITORY/actions"
+          payload=$(jq -nc --arg ref "$WORKER_REF" --arg commit "$COMMIT" '{ref:$ref,inputs:{commit:$commit,mac_worker:true}}')
+          run_id=$(api --method POST "$endpoint/workflows/verify.yml/dispatches" --input - --jq .workflow_run_id <<< "$payload")
+          [[ $run_id =~ ^[0-9]+$ ]]
+          run="$endpoint/runs/$run_id"
+          echo "Mac worker: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          trap 'api --method POST "$run/cancel" >/dev/null 2>&1 || true' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          jobs() {
+            local response errors attempt
+            errors=$(mktemp)
+            for ((attempt=0; attempt<10; attempt++)); do
+              if response=$(api "$run/jobs" --jq '.jobs[] | select(.name == "Python and packaging") | .status' 2>"$errors"); then
+                rm -f "$errors"; printf '%s\n' "$response"; return 0
+              fi
+              if ! grep -q 'HTTP 404' "$errors"; then cat "$errors" >&2; rm -f "$errors"; return 1; fi
+              sleep 2
+            done
+            cat "$errors" >&2; rm -f "$errors"; return 1
+          }
+          deadline=$((SECONDS + 75))
+          state=queued
+          while (( SECONDS < deadline )); do
+            state=$(jobs)
+            [[ $state == in_progress || $state == completed ]] && break
+            sleep 5
+          done
+          if [[ $state != in_progress && $state != completed ]]; then
+            state=$(jobs)
+            if [[ $state != in_progress && $state != completed ]]; then
+              if api --method POST "$run/cancel" >/dev/null; then
+                for ((attempt=0; attempt<12; attempt++)); do
+                  status=$(api "$run" --jq .status)
+                  if [[ $status == completed ]]; then
+                    if [[ $(api "$run" --jq .conclusion) == cancelled ]]; then
+                      trap - EXIT
+                      echo 'hosted=true' >> "$GITHUB_OUTPUT"
+                      exit 0
+                    fi
+                    break
+                  fi
+                  sleep 5
+                done
+                [[ $status == completed ]] || { echo '::error::Could not confirm worker cancellation.'; exit 1; }
+              elif [[ $(api "$run" --jq .status) != completed ]]; then
+                exit 1
+              fi
+            fi
+          fi
+          status=$(api "$run" --jq .status)
+          while [[ $status != completed ]]; do sleep 15; status=$(api "$run" --jq .status); done
+          trap - EXIT
+          result=$(api "$run/jobs" --jq '.jobs[] | select(.name == "Python and packaging") | .conclusion')
+          [[ $result == success ]] || { echo "::error::Mac worker finished with ${result:-missing}."; exit 1; }
+          echo 'hosted=false' >> "$GITHUB_OUTPUT"
+
   tests:
     name: Python and packaging
-    runs-on: ubuntu-24.04
+    needs: route
+    if: >-
+      ${{ !cancelled() && (!inputs.mac_worker ||
+          (github.repository == 'kingnazz/vlyntro-deploy' &&
+           github.actor == 'github-actions[bot]' && github.triggering_actor == 'github-actions[bot]')) }}
+    runs-on: ${{ inputs.mac_worker && 'vlyntro-deploy-mac-studio-linux-arm64' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
+      - name: Require the routing result
+        if: ${{ !inputs.mac_worker && needs.route.result != 'success' }}
+        run: exit 1
+      - name: Validate worker commit and architecture
+        if: inputs.mac_worker
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ inputs.mac_worker && inputs.commit || github.sha }}
           persist-credentials: false
       - run: bash ops/verify.sh
+        if: inputs.mac_worker || needs.route.outputs.hosted == 'true'
       - run: bash ops/verify-preview.sh
-
-  mac-studio:
-    name: Mac Studio Linux ARM64
-    if: >-
-      vars.MAC_STUDIO_CI == 'true' &&
-      github.repository == 'kingnazz/vlyntro-deploy' &&
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-      github.actor == 'kingnazz' && github.triggering_actor == 'kingnazz'
-    runs-on: vlyntro-deploy-mac-studio-linux-arm64
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
-      - run: bash ops/verify.sh
+        if: ${{ !inputs.mac_worker }}

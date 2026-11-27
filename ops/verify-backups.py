@@ -442,8 +442,9 @@ def scenario(run, base):
     after = job_done(queue('backup-now', server='alpha-spare', project='crm-alpha'))
     assert after['status'] == 'succeeded', after
     refused = job_done(backups.enqueue(service, 'alpha-vps', 'crm-alpha', 'backup-offsite', {'kind': 'manual'}, 'After recovery'))
-    assert refused['status'] == 'failed' and 'fenced' in refused['detail'], refused
+    assert refused['status'] == 'failed', refused  # Refused by policy or by the fence; never dispatched either way.
     with service.store.connection() as db:
+        assert backups.fenced(db, 'alpha-vps', 'crm-alpha') == 'alpha-spare', 'The old server stays fenced'
         sent = db.execute('SELECT count(*) FROM commands WHERE server=? AND project=? AND created >= ?',
                           ('alpha-vps', 'crm-alpha', fenced_from)).fetchone()[0]
     assert sent == 0, f'{sent} command(s) for crm-alpha reached the fenced server'

@@ -142,7 +142,7 @@ uses an isolated destination. The backup set is capped at 128 MiB per job and
 stored in the worker's private data directory, with a 1 GiB aggregate limit. Transfer backups to an approved
 encrypted off-host store before relying on them for recovery.
 
-Hosted CI exercises the operator queue against an isolated Compose project. It
+Mac Studio CI exercises the operator queue against an isolated Compose project. It
 restores the PostgreSQL dump in a new network-disabled database container and
 extracts the named-volume archive into a new volume. Both restorations are
 checked against fixture contents. These fixtures contain no customer data.

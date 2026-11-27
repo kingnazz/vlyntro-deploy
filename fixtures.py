@@ -20,15 +20,21 @@ SERVERS = {
     },
     'vlyntro-dev': {
         'label': 'Vlyntro Dev', 'environment': 'production', 'hostname': 'vlyntro-dev',
-        'address': '198.51.100.17', 'provider': 'Legacy VPS', 'location': 'Unspecified',
+        'address': '198.51.100.17', 'provider': 'Legacy VPS', 'location': '',
         'purpose': 'Legacy CRM and Summit host. Migration source.',
         'cpus': 1, 'memory': int(1.6 * GiB), 'disk': 40 * 10 ** 9, 'os': 'Ubuntu 26.04.1 LTS',
     },
     'arcsales-01': {
         'label': 'ArcSales', 'environment': 'production', 'hostname': 'arcsales-01',
-        'address': '203.0.113.60', 'provider': 'Legacy VPS', 'location': 'Unspecified',
+        'address': '203.0.113.60', 'provider': 'Legacy VPS', 'location': '',
         'purpose': 'ArcSales application, workers and database. Migration source.',
         'cpus': 2, 'memory': 4 * GiB, 'disk': 80 * 10 ** 9, 'os': 'Ubuntu 24.04 LTS',
+    },
+    'northwind-vps': {
+        'label': 'Northwind production', 'environment': 'production', 'hostname': 'northwind-vps',
+        'address': '192.0.2.88', 'provider': 'SSD Nodes', 'location': 'Seattle',
+        'purpose': 'Dedicated CRM for Northwind Glass',
+        'cpus': 2, 'memory': 4 * GiB, 'disk': 80 * 10 ** 9, 'os': 'Ubuntu 26.04 LTS',
     },
 }
 
@@ -52,6 +58,11 @@ WORKLOADS = {
         ('vlyntro-crm', 'backup', 'ghcr.io/kingnazz/vlyntro-crm-backup@sha256:' + 'e5' * 32, 12, 0.0, '', True),
         ('summitcrm', 'app', 'summitcrm-app:local', 142, 1.4, '', False),
         ('summitcrm', 'db', 'postgres:17', 88, 0.5, 'postgres', False),
+    ],
+    'northwind-vps': [
+        ('vlyntro-caddy', 'caddy', 'caddy:2.10-alpine', 31, 0.2, '', False),
+        ('crm-northwind-glass', 'web', 'ghcr.io/kingnazz/reference-crm@sha256:' + '9e' * 32, 118, 1.2, '', False),
+        ('crm-northwind-glass', 'db', 'postgres:17-alpine', 74, 0.4, 'postgres', False),
     ],
     'arcsales-01': [
         ('caddy', 'caddy', 'caddy:2.11', 36, 0.3, '', False),
@@ -78,6 +89,7 @@ DOMAINS = {
                     ('invoice.vlyntro.com', 'vlyntro-crm-app-1:3000'), ('summit-dev.vlyntro.com', 'summitcrm-app:3000'),
                     ('dev.vlyntro.com', 'Caddy response')],
     'arcsales-01': [('app.arcsales.example', 'arcsales-web-1:8000'), ('api.arcsales.example', 'arcsales-web-1:8000')],
+    'northwind-vps': [('crm.northwind.example', 'crm-northwind-glass-web:8000')],
 }
 
 
@@ -133,7 +145,7 @@ def snapshot(server, at):
         row.pop('singleton')
     used = sum(row['memory_bytes'] for row in containers) + int(spec['memory'] * 0.11)
     cpu = min(97.0, sum(row['cpu_percent'] for row in containers) / spec['cpus'] + wave(at, server + 'cpu', 3, 0.5, 0.3))
-    disk_growth = (at % (86400 * 365)) / 86400 * 0.05 * GiB
+    disk_growth = (at % (86400 * 30)) / 86400 * 0.12 * GiB
     disk_used = int(spec['disk'] * (0.31 if server == 'vlyntro-core-01' else 0.55) + disk_growth)
     collected = dt.datetime.fromtimestamp(at, dt.timezone.utc).isoformat()
     swap = int(512 * MiB) if server == 'vlyntro-dev' else 0

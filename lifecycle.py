@@ -243,7 +243,8 @@ def create_demo(executor, actor, request):
                    (job, actor, project, now(), now(), f'Demo for {record["company"]}', server, json.dumps(args)))
         executor.store.record(db, {'id': job, 'actor': actor, 'server': server, 'project': project, 'action': 'provision'},
                               'queued', f'{manifest["title"]} demo for {record["company"]}')
-    return {'instance': instance_id, 'job': job, 'project': project, 'server': server, 'hostnames': instance['hostnames']}
+    return {'instance': instance_id, 'job': job, 'project': project, 'server': server, 'hostnames': instance['hostnames'],
+            'customer': customer_id}
 
 
 def provisioned(db, job, status, result):

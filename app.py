@@ -129,6 +129,10 @@ class Handler(BaseHTTPRequestHandler):
     public_origin = 'https://deploy.vlyntro.com'
     actor = None
     assertion = ''
+    fleet_mode = False
+
+    def is_operator(self):
+        return bool(self.access and self.control_socket and self.actor in self.access.operators)
 
 
     def authorized(self):
@@ -140,9 +144,9 @@ class Handler(BaseHTTPRequestHandler):
                         ('vlyntro-form-v2:' + binding).encode(), hashlib.sha256).hexdigest()
     def respond(self,status,body='',kind='text/html; charset=utf-8',extra=None):
         self.send_response(status)
-        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         for k,v in (extra or {}).items(): self.send_header(k,v)
-        raw=body.encode();self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+        raw=body if isinstance(body, bytes) else body.encode();self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
     def guard(self):
         if self.access:
             values = self.headers.get_all(ASSERTION_HEADER, [])
@@ -194,6 +198,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, Path(__file__).with_name('style.css').read_text(), 'text/css; charset=utf-8')
         if path.path == '/brand.svg' and not path.query:
             return self.respond(200, Path(__file__).with_name('brand.svg').read_text(), 'image/svg+xml')
+        if path.path == '/manrope.woff2' and not path.query:
+            return self.respond(200, Path(__file__).with_name('manrope.woff2').read_bytes(), 'font/woff2',
+                                {'Cache-Control': 'private, max-age=86400'})
+        if self.fleet_mode:
+            import console
+            query = urllib.parse.parse_qs(path.query, max_num_fields=4) if path.query.count('&') < 4 else {}
+            return console.get(self, path.path, query)
         if path.path != '/':
             return self.respond(404, 'Not found', 'text/plain')
         if path.query:
@@ -207,13 +218,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, 'Not found', 'text/plain')
         self.index()
 
-    def form(self):
+    def form(self, limit=4096, fields=8):
         length = int(self.headers.get('Content-Length', '0'))
-        if (not 0 < length <= 4096 or self.headers.get('Transfer-Encoding') or
+        if (not 0 < length <= limit or self.headers.get('Transfer-Encoding') or
                 len(self.headers.get_all('Content-Length', [])) != 1 or
                 self.headers.get_content_type() != 'application/x-www-form-urlencoded'):
             raise ValueError('Invalid form')
-        data = urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True, max_num_fields=8)
+        data = urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True, max_num_fields=fields)
         if any(len(values) != 1 for values in data.values()):
             raise ValueError('Repeated form values')
         return {key: values[0] for key, values in data.items()}
@@ -221,8 +232,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.guard():
             return
-        routes = {'review', 'confirm', 'register', 'migration'}
         route = self.path.removeprefix('/control/')
+        if self.fleet_mode:
+            return self.fleet_post(route)
+        routes = {'review', 'confirm', 'register', 'migration'}
         control_route = self.path.startswith('/control/') and route in routes and self.control_socket and self.access
         lifecycle = self.path == '/lifecycle' and not self.access and (provider_configured() or os.getenv('DEMO_MODE') == '1')
         if not (control_route or lifecycle):
@@ -260,6 +273,22 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.respond(400, 'Could not save lifecycle record. Check inputs and inventory connection.', 'text/plain')
         self.respond(303, '', 'text/plain', {'Location': '/'})
+    def fleet_post(self, route):
+        import console
+        if not (self.path.startswith('/control/') and route in console.FORMS and self.control_socket and self.access):
+            return self.respond(404, 'Not found', 'text/plain')
+        if self.headers.get_all('Origin', []) != [self.public_origin]:
+            return self.respond(403, 'Invalid request origin', 'text/plain')
+        try:
+            fields = self.form(console.FORMS[route][2], 64)
+        except (ValueError, OSError):
+            return self.respond(400, 'Invalid form', 'text/plain')
+        if not hmac.compare_digest(fields.pop('csrf', '').encode(), self.csrf().encode()):
+            return self.respond(403, 'Invalid request token', 'text/plain')
+        if not self.is_operator():
+            return self.respond(403, 'Operator role required', 'text/plain')
+        return console.post(self, route, fields)
+
     def log_message(self,fmt,*args): pass
 
 def main():
@@ -270,6 +299,9 @@ def main():
         Handler.access = Access.configured()
         Handler.public_origin = os.getenv('PUBLIC_ORIGIN', 'https://deploy.vlyntro.com')
     Handler.control_socket = os.getenv('CONTROL_SOCKET')
+    Handler.fleet_mode = os.getenv('DASHBOARD_MODE') == 'fleet'
+    if Handler.fleet_mode and not (Handler.control_socket and auth_mode == 'cloudflare'):
+        raise SystemExit('Fleet mode requires Cloudflare Access and the controller socket')
     if Handler.control_socket and auth_mode != 'cloudflare':
         raise SystemExit('Execution service requires Cloudflare Access')
     for key in ('CSRF_SECRET',) if Handler.access else ('ADMIN_PASSWORD', 'CSRF_SECRET'):
@@ -278,7 +310,7 @@ def main():
     snapshot_path = os.getenv('INVENTORY_FILE')
     if demo and snapshot_path:
         raise SystemExit('Use a separate process and database for demo mode')
-    if not (demo or snapshot_path or provider_configured()):
+    if not (demo or snapshot_path or provider_configured() or Handler.fleet_mode):
         raise SystemExit('Configure INVENTORY_FILE, Dokploy, or DEMO_MODE=1')
     db_path = os.getenv('DB_PATH', 'data/deploy.db')
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)

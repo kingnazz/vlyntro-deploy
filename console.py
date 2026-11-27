@@ -1,0 +1,158 @@
+"""Multi-page dashboard routing for fleet mode. Pages read controller views; forms call operator routes."""
+import re
+import urllib.parse
+
+import pages
+from control import ControlError
+
+PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64})?)?')
+SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'new-demo', '/servers': 'servers',
+          '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
+          '/alerts': 'alerts', '/audit': 'audit', '/settings': 'settings', '/more': 'more'}
+# route: (allowed exact fields, allowed field prefixes, maximum body bytes)
+FORMS = {
+    'review': ({'server', 'project', 'action'}, set(), 4096),
+    'confirm': ({'id', 'confirmation'}, set(), 4096),
+    'acknowledge': ({'id'}, set(), 4096),
+    'register': ({'host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose'}, set(), 4096),
+    'server-update': ({'host', 'address', 'hostname', 'label', 'provider', 'location', 'purpose'}, set(), 4096),
+    'enroll-code': ({'server'}, set(), 4096),
+    'template-register': ({'manifest'}, set(), 160 * 1024),
+    'customer-create': ({'company', 'contact', 'email', 'crm_ref', 'notes'}, set(), 4096),
+    'customer-stage': ({'customer', 'stage', 'reason'}, set(), 4096),
+    'demo-create': ({'customer', 'company', 'contact', 'email', 'crm_ref', 'template', 'version', 'slug', 'server', 'days',
+                     'gate', 'sample_data', 'login_email'}, {'branding.', 'module.'}, 16 * 1024),
+    'reveal': ({'instance'}, set(), 4096),
+    'demo-extend': ({'instance', 'days'}, set(), 4096),
+    'demo-suspend': ({'instance'}, set(), 4096),
+    'demo-resume': ({'instance'}, set(), 4096),
+    'login-rotate': ({'instance'}, set(), 4096),
+    'lifecycle-setting': ({'key', 'value'}, set(), 4096),
+    'recovery-key': ({'public_key'}, set(), 4096),
+    'promotion-start': ({'instance', 'server', 'mode', 'owner_email', 'override'}, set(), 4096),
+    'promotion-select': ({'plan', 'confirm'}, {'scope.'}, 4096),
+    'promotion-domain': ({'plan', 'dns_override'}, {'host.'}, 4096),
+    'promotion-approve': ({'plan', 'confirmation'}, {'supply.'}, 16 * 1024),
+    'promotion-retry': ({'plan'}, set(), 4096),
+    'promotion-rollback': ({'plan', 'confirmation'}, set(), 4096),
+    'onboard-begin': ({'server'}, set(), 4096),
+    'onboard-scan': ({'server', 'port'}, set(), 4096),
+    'onboard-trust': ({'server', 'fingerprint'}, set(), 4096),
+    'onboard-settings': ({'root', 'archive_image', 'caddy_image', 'acme_email', 'controller_url', 'registries', 'tls', 'steps'}, set(), 4096),
+    'budget': ({'name', 'memory'}, set(), 4096),
+    'remote-logs': ({'server', 'project'}, set(), 4096),
+}
+
+
+def allowed(route, fields):
+    exact, prefixes, _ = FORMS[route]
+    return all(key in exact or any(key.startswith(prefix) and len(key) <= 80 for prefix in prefixes) for key in fields)
+
+
+def view(handler, route, **fields):
+    return handler.control(route, **fields)
+
+
+def page(handler, path, query, notice=''):
+    """Return (title, active nav, body) for a GET path, or None for 404."""
+    operator = handler.is_operator()
+    token = handler.csrf()
+    key = SIMPLE.get(path)
+    parts = path.strip('/').split('/')
+    if key == 'overview':
+        return 'Overview', '/', pages.overview(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'),
+                                               view(handler, 'overview'))
+    if key == 'customers':
+        return 'Customers', '/customers', pages.customers(view(handler, 'customers'))
+    if key == 'new-demo':
+        return 'Create a demo', '/customers', pages.new_demo(view(handler, 'customers'), token, query.get('customer', [''])[0][:16])
+    if key == 'servers':
+        return 'Servers', '/servers', pages.servers(view(handler, 'fleet'), view(handler, 'onboarding'), token, operator)
+    if key == 'applications':
+        return 'Applications', '/applications', pages.applications(view(handler, 'resources'))
+    if key == 'resources':
+        return 'Resources', '/resources', pages.resources(view(handler, 'resources'), token, operator)
+    if key == 'deployments':
+        return 'Deployments', '/deployments', pages.deployments(view(handler, 'overview'), view(handler, 'customers'))
+    if key == 'backups':
+        return 'Backups', '/backups', pages.backups(view(handler, 'backups'))
+    if key == 'alerts':
+        items = pages.attention(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'), view(handler, 'overview'))
+        return 'Alerts', '/alerts', pages.alerts(items)
+    if key == 'audit':
+        return 'Audit log', '/audit', pages.audit(view(handler, 'audit'))
+    if key == 'settings':
+        return 'Settings', '/settings', pages.settings(view(handler, 'customers'), view(handler, 'onboarding'), token, operator)
+    if key == 'more':
+        return 'More', '/more', pages.more()
+    if len(parts) == 2 and parts[0] == 'customers':
+        data = view(handler, 'customer', customer=parts[1])
+        return data['customer']['company'], '/customers', pages.customer(data, token, operator)
+    if len(parts) == 2 and parts[0] == 'promotions':
+        plan = view(handler, 'promotion', plan=parts[1])
+        return 'Promote to production', '/customers', pages.promotion(plan, token, operator)
+    if len(parts) == 2 and parts[0] == 'servers':
+        chosen = query.get('range', ['24h'])[0]
+        detail = view(handler, 'server', server=parts[1], range=chosen if chosen in ('1h', '24h', '7d', '30d') else '24h')
+        return detail['server']['label'], '/servers', pages.server(detail, view(handler, 'onboarding'), token, operator)
+    return None
+
+
+def get(handler, path, query, notice='', status=200):
+    if not PATH.fullmatch(path):
+        return handler.respond(404, 'Not found', 'text/plain')
+    ok = query.get('ok', [''])[0]
+    notice = notice or pages.OK_MESSAGES.get(ok, '')
+    try:
+        found = page(handler, path, query)
+    except ControlError as error:
+        if 'not found' in str(error).lower():
+            return handler.respond(404, 'Not found', 'text/plain')
+        found = ('Unavailable', '/', pages.empty('This page is unavailable', str(error)))
+        status = 503
+    if found is None:
+        return handler.respond(404, 'Not found', 'text/plain')
+    title, active, body = found
+    mode = 'Operator' if handler.is_operator() else 'Viewer'
+    handler.respond(status, pages.layout(title, active, body, notice, handler.actor or '', mode))
+
+
+def destination(route, fields, result):
+    """Where a successful form returns to, with a fixed message key."""
+    if route == 'demo-create':
+        return f'/customers/{result["customer"]}?ok=demo'
+    if route == 'customer-create':
+        return f'/customers/{result}?ok=customer'
+    if route == 'promotion-start':
+        return f'/promotions/{result}?ok=promotion'
+    if route.startswith('promotion-'):
+        key = 'rolled back' if route == 'promotion-rollback' else 'saved'
+        return f'/promotions/{fields["plan"]}?ok={urllib.parse.quote(key)}'
+    if route == 'register':
+        return f'/servers/{fields["host"]}?ok=registered'
+    if route.startswith('onboard-') and fields.get('server'):
+        return f'/servers/{fields["server"]}?ok=saved'
+    if route == 'template-register':
+        return '/settings?ok=template'
+    if route == 'demo-extend':
+        return f'{fields.get("back") or "/customers"}?ok=extended'
+    back = fields.get('back') or '/'
+    return f'{back}?ok={"queued" if route in ("confirm", "login-rotate", "demo-suspend", "demo-resume", "remote-logs") else "saved"}'
+
+
+def post(handler, route, fields):
+    back = fields.pop('back', '/') or '/'
+    if not PATH.fullmatch(back):
+        back = '/'
+    if route not in FORMS or not allowed(route, fields):
+        return handler.respond(400, 'Invalid operation fields', 'text/plain')
+    try:
+        result = handler.control(route, **fields)
+    except ControlError as error:
+        return get(handler, back, {}, '!' + str(error), 409)
+    if route == 'review':
+        mode = 'Operator'
+        return handler.respond(200, pages.layout('Confirm', back, pages.confirm(result, handler.csrf()), '', handler.actor or '', mode))
+    if route == 'reveal':
+        return handler.respond(200, pages.layout('Login', back, pages.credentials(result, back), '', handler.actor or '', 'Operator'))
+    handler.respond(303, '', 'text/plain', {'Location': destination(route, {**fields, 'back': back}, result)})

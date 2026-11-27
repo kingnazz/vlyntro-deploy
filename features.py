@@ -138,8 +138,26 @@ def job_view(executor, actor, operator, request):
     return job
 
 
+def audit_view(executor, actor, operator, request):
+    with executor.store.connection() as db:
+        entries = [dict(row) for row in db.execute(
+            'SELECT seq, at, actor, server, project, action, event, detail FROM journal ORDER BY seq DESC LIMIT 200')]
+    if not operator:
+        for row in entries:
+            row['actor'] = ''
+    return {'entries': entries, 'chain': executor.store.verify_journal()}
+
+
+def backups_view(executor, actor, operator, request):
+    with executor.store.connection() as db:
+        policies = [dict(row) for row in db.execute('SELECT * FROM backup_policies ORDER BY server, project')]
+        backups = [dict(row) for row in db.execute('SELECT id, server, project, created, status, bytes, verify_status FROM backups '
+                                                    'ORDER BY created DESC LIMIT 50')]
+    return {'policies': policies, 'backups': backups, 'store': 'not configured'}
+
+
 def install(executor, state_dir):
-    executor.views.update(fleet=fleet_view, server=server_view, job=job_view)
+    executor.views.update(fleet=fleet_view, server=server_view, job=job_view, audit=audit_view, backups=backups_view)
     executor.operator_routes.update({'enroll-code': issue_code, 'remote-logs': remote_logs,
                                      'server-update': lambda executor, actor, request: executor.fleet.update(actor, request)})
     for action in REMOTE_COMPOSE:

@@ -1,0 +1,33 @@
+// Capture desktop and iPhone screenshots of the preview console (synthetic data).
+// Usage: node ops/screenshots.cjs <base-url> <assertion-file> <output-dir> [scale]
+const { chromium, devices } = require('playwright');
+const { readFileSync, mkdirSync } = require('node:fs');
+
+(async () => {
+
+const [base, assertionFile, out, scale = '2'] = process.argv.slice(2);
+const assertion = readFileSync(assertionFile, 'utf8').trim();
+mkdirSync(out, { recursive: true });
+const browser = await chromium.launch();
+const headers = { 'Cf-Access-Jwt-Assertion': assertion };
+const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: Number(scale), extraHTTPHeaders: headers });
+const phone = await browser.newContext({ ...devices['iPhone 15'], extraHTTPHeaders: headers });
+const page = await desktop.newPage();
+await page.goto(base + '/customers');
+const customers = await page.$$eval('.customer-card > a', (links) => links.filter((link) => link.textContent.includes('Northwind')).map((link) => link.getAttribute('href')));
+await page.goto(base + '/');
+const plan = await page.$eval('a[href^="/promotions/"]', (link) => link.getAttribute('href')).catch(() => null);
+const targets = [['overview', '/'], ['customers', '/customers'], ['customer', customers[0]], ['promotion', plan],
+  ['new-demo', '/customers/new-demo'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'],
+  ['onboarding', '/servers/harbor-vps'], ['resources', '/resources'], ['audit', '/audit']].filter(([, path]) => path);
+for (const [name, path] of targets) {
+  await page.goto(base + path);
+  await page.screenshot({ path: `${out}/desktop-${name}.png`, fullPage: true });
+  const mobile = await phone.newPage();
+  await mobile.goto(base + path);
+  await mobile.screenshot({ path: `${out}/mobile-${name}.png`, fullPage: true });
+  await mobile.close();
+}
+console.log(targets.map(([name]) => name).join(' '));
+await browser.close();
+})();

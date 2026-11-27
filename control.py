@@ -2,8 +2,8 @@
 import json
 import socket
 
-REQUEST_LIMIT = 16 * 1024
-REPLY_LIMIT = 256 * 1024
+REQUEST_LIMIT = 256 * 1024
+REPLY_LIMIT = 4 * 1024 * 1024
 ACTIONS = {
     'start': 'Start',
     'stop': 'Stop',

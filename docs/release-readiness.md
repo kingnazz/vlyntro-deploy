@@ -10,7 +10,7 @@ Audited November 26 Pacific / November 27 UTC. All source-server and TITAN check
 | --- | --- |
 | [PR #5](https://github.com/kingnazz/vlyntro-deploy/pull/5) | Already merged at `2f07cd5`. The workflow uses the repository-scoped Mac Studio Linux ARM64 runner without a paid hosted fallback. |
 | [PR #2](https://github.com/kingnazz/vlyntro-deploy/pull/2) | Reconciled with main at `7b7294e`. Preview, Cloudflare Access and isolated Compose operations and recovery passed. [Mac Studio run](https://github.com/kingnazz/vlyntro-deploy/actions/runs/45960890257) |
-| [PR #3](https://github.com/kingnazz/vlyntro-deploy/pull/3) | Reconciled with PR #2. All four jobs passed on the Mac Studio at `d3fcba7`. [Mac Studio run](https://github.com/kingnazz/vlyntro-deploy/actions/runs/45966197752) |
+| [PR #3](https://github.com/kingnazz/vlyntro-deploy/pull/3) | Reconciled with PR #2. All four jobs passed on the Mac Studio at `d3fcba7` ([run](https://github.com/kingnazz/vlyntro-deploy/actions/runs/45966197752)) and again at `f905a65` with the three high-priority fixes and their regression tests ([run](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46048556353)). |
 
 - **Unit and access.** 115 tests passed, including signing, replay handling, policy, package validation and backup controls. The HTTPS preview and unsigned-origin rejection passed. A fresh production Compose stack started and the dashboard, gateway and a fixture host agent connected to its Unix sockets.
 - **Operations.** The Compose rehearsal exercised discovery, logs, start, stop, restart, redeploy, backup, archive and resume. It restored a fixture PostgreSQL row and a persistent file to separate isolated targets.

@@ -68,6 +68,8 @@ If #2 must land on its own first, reconcile it the same way:
   - **Test-only fixes.**
     - A unit test no longer needs a reachable Docker daemon.
     - The test registry is retried until it answers.
+    - Each acceptance run first removes what an interrupted run left. A cancelled CI job is killed before its
+      cleanup, and the worker's daemon outlives the job.
     - When an agent reports "Docker command failed", the acceptance tests print the Docker command and the CLI's
       error.
 - **Docs.**

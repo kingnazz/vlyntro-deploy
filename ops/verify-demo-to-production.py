@@ -53,6 +53,32 @@ def docker_socket():
     return host.removeprefix('unix://')
 
 
+# Fixed names these acceptance tests create. A cancelled CI job is killed before its cleanup runs, and the worker's
+# daemon outlives the job, so the next run first removes whatever an interrupted run left behind.
+TEST_PROJECTS = ('demo-northwind-glass', 'crm-northwind-glass', 'vlyntro-caddy', 'crm-alpha', 'crm-beta')
+TEST_CONTAINERS = ('vlyntro-e2e-', 'vlyntro-nas-', 'vlyntro-restore-test-', 'vlyntro-restic-', 'vlyntro-test-registry')
+TEST_NETWORKS = ('vlyntro-edge-', 'vlyntro-backup-')
+
+
+def sweep_previous_runs():
+    """Remove containers, volumes and networks an interrupted earlier run left. Only on a disposable host."""
+    projects = [('--filter', f'label=com.docker.compose.project={project}') for project in TEST_PROJECTS]
+    ids = {item for flags in projects for item in sh('docker', 'ps', '-aq', *flags).split()}
+    ids |= {item for prefix in TEST_CONTAINERS for item in sh('docker', 'ps', '-aq', '--filter', f'name=^{prefix}').split()}
+    if ids:
+        sh('docker', 'rm', '-f', '-v', *sorted(ids), check=False)
+    volumes = {item for flags in projects for item in sh('docker', 'volume', 'ls', '-q', *flags).split()}
+    if volumes:
+        sh('docker', 'volume', 'rm', '-f', *sorted(volumes), check=False)
+    networks = {item for flags in projects for item in sh('docker', 'network', 'ls', '-q', *flags).split()}
+    networks |= {item for name in TEST_NETWORKS for item in sh('docker', 'network', 'ls', '-q', '--filter', f'name={name}').split()}
+    if networks:
+        sh('docker', 'network', 'rm', *sorted(networks), check=False)
+    if ids or volumes or networks:
+        print(f'   removed what an interrupted run left: {len(ids)} containers, {len(volumes)} volumes, '
+              f'{len(networks)} networks', flush=True)
+
+
 def trace_docker():
     """Diagnostics only: report the Docker command behind an agent's 'Docker command failed' with the CLI's error.
 
@@ -179,6 +205,7 @@ def container_ip(name):
 def main(base):
     runtime.DOCKER_SOCKET = 'unix://' + docker_socket()  # The in-process agents use the same daemon as the test.
     trace_docker()
+    sweep_previous_runs()
     run = Run(base)
     try:
         scenario(run, base)

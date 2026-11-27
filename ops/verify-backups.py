@@ -139,6 +139,7 @@ def web_exec(project, *command):
 def main(base):
     runtime.DOCKER_SOCKET = 'unix://' + phase3.docker_socket()
     phase3.trace_docker()
+    phase3.sweep_previous_runs()
     run = Run(base)
     try:
         scenario(run, base)

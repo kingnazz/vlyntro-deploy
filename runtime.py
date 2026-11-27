@@ -19,13 +19,23 @@ MAX_BACKUP = 128 * 1024 * 1024
 MAX_BACKUP_REPOSITORY = 1024 ** 3
 
 
-def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False):
-    """Cap both stdout size and total command duration. Never return CLI errors."""
+def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False, input=None, extra_env=None):
+    """Cap both stdout size and total command duration. Never return CLI errors.
+
+    ``input`` is written to stdin and ``extra_env`` is visible only to this
+    process, so secrets passed with ``compose run -e NAME`` never appear in argv.
+    """
     env = {key: value for key, value in os.environ.items() if not key.startswith(('COMPOSE_', 'DOCKER_'))}
+    env.update(extra_env or {})
     env['LC_ALL'] = 'C'
     with subprocess.Popen(('docker', '--host', 'unix:///var/run/docker.sock', *args), env=env,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
+        if input is not None:
+            try:
+                child.stdin.write(input)
+            finally:
+                child.stdin.close()
         chunks = []
         remaining = limit
         deadline = time.monotonic() + timeout

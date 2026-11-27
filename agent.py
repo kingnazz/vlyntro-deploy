@@ -36,7 +36,8 @@ SELF_PROJECTS = {'vlyntro-deploy', 'vlyntro-deploy-access', 'vlyntro-deploy-prev
 SELF_ACTIONS = {'backup-offsite', 'resources', 'logs', 'restore-test'}
 COMPOSE_ACTIONS = {'start', 'stop', 'restart', 'redeploy', 'backup', 'archive', 'restore'}
 EXTENDED_ACTIONS = {'logs', 'resources', 'release', 'backup-offsite', 'restore-test', 'migrate-inspect',
-                    'migrate-export', 'migrate-import', 'migrate-activate', 'suspend', 'resume', 'delete'}
+                    'migrate-export', 'migrate-import', 'migrate-activate', 'suspend', 'resume', 'delete',
+                    'provision', 'route', 'job', 'go-live', 'upgrade', 'teardown', 'transfer-out', 'transfer-in'}
 KNOWN_ACTIONS = COMPOSE_ACTIONS | EXTENDED_ACTIONS
 ENVIRONMENTS = ('production', 'staging', 'development', 'protected')
 HEX64 = re.compile(r'[a-f0-9]{64}')
@@ -111,6 +112,8 @@ def load_policy(path, check_owner=True):
         if type(rule.setdefault('logs', False)) is not bool:
             raise ValueError(f'{name}: logs must be true or false')
         rule['budget'] = str(rule.get('budget', ''))[:60]
+    import instances
+    instances.check_section(policy)
     return policy
 
 
@@ -127,8 +130,18 @@ def summarize(policy):
                    'services': rule['services'], 'logs': rule['logs'], 'budget': rule['budget'],
                    'singletons': rule['singletons'],
                    'resources_sha256': digest(rule['resources_file']) if 'resources_file' in rule else '',
-                   'release_sha256': digest(rule['release_file']) if 'release_file' in rule else ''}
+                   'release_sha256': digest(rule['release_file']) if 'release_file' in rule else '',
+                   **({'package': rule['package']} if 'package' in rule else {})}
             for name, rule in policy['projects'].items()}
+
+
+def capabilities(policy, packaged):
+    section = policy.get('packages')
+    if not section or not policy['operations']:
+        return {'packages': False}
+    return {'packages': True, 'prefixes': section['prefixes'], 'registries': section['registries'],
+            'proxy': bool(section.get('caddy')), 'max_projects': section['max_projects'], 'projects': packaged,
+            'actions': sorted(section['actions'])}
 
 
 class State:
@@ -263,8 +276,11 @@ class Agent:
         self.sizes, self.sizes_at = {}, 0
         self.actions = dict.fromkeys(COMPOSE_ACTIONS, compose_action)
         self.actions['logs'] = logs_action
+        import instances
         import resources
         self.actions['resources'] = resources.apply_action
+        self.actions.update(instances.ACTIONS)
+        self.packages = instances.Registry(state.directory)
 
     @property
     def server(self):
@@ -274,9 +290,13 @@ class Agent:
         return pinned['server']
 
     def policy(self):
+        """Root-owned rules plus rules for projects this agent rendered. Root-owned rules win."""
+        import instances
         policy = load_policy(self.policy_path, self.check_owner)
         if policy['server'] != self.server:
             raise ValueError('The policy belongs to a different server')
+        for name, rule in instances.rules(policy, self.packages).items():
+            policy['projects'].setdefault(name, rule)
         return policy
 
     # Enrollment -------------------------------------------------------------
@@ -316,7 +336,8 @@ class Agent:
     def telemetry(self):
         policy = self.policy()
         reply = self.send('telemetry', {'snapshot': self.snapshot(), 'policy': summarize(policy),
-                                        'agent': {'version': VERSION}})
+                                        'agent': {'version': VERSION},
+                                        'capabilities': capabilities(policy, len(self.packages.load()))})
         self.handle(reply.get('commands', []))
 
     def poll(self):
@@ -387,6 +408,13 @@ class Agent:
 def permitted(policy, project, action):
     if not policy['operations']:
         raise ControlError('Operations are disabled on this server')
+    if action == 'provision':
+        section = policy.get('packages')
+        if not section or 'provision' not in section['actions']:
+            raise ControlError('Packaged instances are not enabled on this server')
+        if project in policy['projects']:
+            raise ControlError('A project with this name already exists on the server')
+        return {}
     rule = policy['projects'].get(project)
     if rule is None or rule['environment'] == 'protected' or action not in rule['actions']:
         raise ControlError('This action is not approved in the server’s local policy')

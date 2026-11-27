@@ -62,7 +62,19 @@ def check_policy_summary(policy):
                        'singletons': [item for item in rule.get('singletons', []) if isinstance(item, str)][:20],
                        **{key: rule[key] if re.fullmatch('[a-f0-9]{64}', str(rule.get(key, ''))) else ''
                           for key in ('resources_sha256', 'release_sha256')}}
+        package = rule.get('package')
+        if isinstance(package, dict):
+            clean[name]['package'] = {key: str(package.get(key, ''))[:60] for key in ('name', 'version', 'profile')}
     return clean
+
+
+def check_capabilities(value):
+    if not isinstance(value, dict) or value.get('packages') is not True:
+        return {'packages': False}
+    lists = {key: [str(item)[:80] for item in value.get(key, [])][:20] for key in ('prefixes', 'registries', 'actions')
+             if isinstance(value.get(key), list)}
+    return {'packages': True, **lists, 'proxy': value.get('proxy') is True,
+            **{key: value[key] for key in ('max_projects', 'projects') if type(value.get(key)) is int}}
 
 
 def points(snapshot, previous=None):
@@ -222,6 +234,11 @@ class Fleet:
     def policy(self, host):
         return self.snapshot(host)[1]
 
+    def capabilities(self, host):
+        with self.store.connection() as db:
+            row = db.execute('SELECT capabilities FROM telemetry WHERE server=?', (host,)).fetchone()
+        return json.loads(row[0]) if row else {'packages': False}
+
     # Agent channel ----------------------------------------------------------
 
     def receive(self, envelope):
@@ -250,6 +267,7 @@ class Fleet:
         version = body.get('agent', {}).get('version', '') if isinstance(body.get('agent'), dict) else ''
         validate_snapshot(snapshot)
         policy = check_policy_summary(policy)
+        capabilities = check_capabilities(body.get('capabilities', {}))
         encoded = json.dumps(snapshot, separators=(',', ':'))
         if len(encoded) > TELEMETRY_LIMIT:
             raise ProtocolError('Telemetry exceeds the size limit')
@@ -260,8 +278,8 @@ class Fleet:
             if earlier:
                 old = json.loads(earlier['data'])
                 previous = {'network': old.get('network', {}), 'elapsed': max(1, collected - earlier['at'])}
-            db.execute('INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?)',
-                       (agent, collected, encoded, json.dumps(policy), json.dumps(previous)))
+            db.execute('INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?)',
+                       (agent, collected, encoded, json.dumps(policy), json.dumps(previous), json.dumps(capabilities)))
             db.execute('UPDATE servers SET agent_version=? WHERE host=?', (str(version)[:32], agent))
         self.metrics.record(agent, collected, points(snapshot, previous))
         for hook in self.telemetry_hooks:

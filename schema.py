@@ -63,7 +63,7 @@ PHASE_3 = [
     'CREATE INDEX IF NOT EXISTS pending_commands ON commands(server, status, created)',
     '''CREATE TABLE IF NOT EXISTS telemetry (
         server TEXT PRIMARY KEY, at INTEGER NOT NULL, data TEXT NOT NULL, policy TEXT NOT NULL,
-        previous TEXT NOT NULL DEFAULT '{}'
+        previous TEXT NOT NULL DEFAULT '{}', capabilities TEXT NOT NULL DEFAULT '{}'
     )''',
     '''CREATE TABLE IF NOT EXISTS alert_rules (
         id TEXT PRIMARY KEY, label TEXT NOT NULL, metric TEXT NOT NULL, comparison TEXT NOT NULL,

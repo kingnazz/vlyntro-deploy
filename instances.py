@@ -1,0 +1,532 @@
+"""Agent side of packaged instances: render, provision, route, pause, jobs and teardown.
+
+The root-owned agent policy pre-authorizes one class of projects: those the
+agent itself renders from a validated package under ``packages.root`` with
+an allowed prefix and images from allowed registries. Provisioning therefore
+needs no manual server edits, and the controller still cannot ask for
+anything a rendered package cannot express.
+"""
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import time
+from pathlib import Path
+
+import package
+import resources
+import runtime
+import vault
+from control import ControlError
+
+PACKAGE_ACTIONS = {'provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'upgrade', 'teardown'}
+BCRYPT = re.compile(r'\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}')
+EDGE_PREFIX = 'vlyntro-edge-'
+JOB_RESULT_LIMIT = 64 * 1024
+
+
+def check_section(policy):
+    """Validate the optional ``packages`` policy section (called from agent.load_policy)."""
+    section = policy.get('packages')
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        raise ValueError('packages must be an object')
+    root = section.get('root', '')
+    if not isinstance(root, str) or not root.startswith('/') or root.rstrip('/') in ('', '/etc', '/root', '/var/lib/docker'):
+        raise ValueError('packages.root must be a dedicated absolute directory')
+    prefixes = section.setdefault('prefixes', ['demo-', 'crm-'])
+    if not prefixes or not all(prefix in ('demo-', 'crm-') for prefix in prefixes):
+        raise ValueError('packages.prefixes may contain demo- and crm-')
+    registries = section.get('registries', [])
+    import agent
+    if not registries or not all(isinstance(item, str) and agent.REGISTRY.fullmatch(item) for item in registries):
+        raise ValueError('packages.registries must list allowed image prefixes such as ghcr.io/owner/')
+    actions = section.setdefault('actions', [])
+    if set(actions) - (agent.KNOWN_ACTIONS | PACKAGE_ACTIONS):
+        raise ValueError('packages.actions has an unknown action')
+    caddy = section.get('caddy')
+    if caddy is not None and (not isinstance(caddy, dict) or not runtime.NAME.fullmatch(str(caddy.get('container', '')))
+                              or not str(caddy.get('sites', '')).startswith('/')):
+        raise ValueError('packages.caddy needs a container name and an absolute sites directory')
+    if 'archive_image' in section and not runtime.PINNED_IMAGE.fullmatch(section['archive_image']):
+        raise ValueError('packages.archive_image must be pinned by digest')
+    if type(section.setdefault('max_projects', 25)) is not int or not 1 <= section['max_projects'] <= 200:
+        raise ValueError('packages.max_projects must be 1-200')
+
+
+class Registry:
+    """Agent-owned record of the projects it rendered, with their approved fingerprints."""
+
+    def __init__(self, state_dir):
+        self.path = Path(state_dir) / 'packages.json'
+
+    def load(self):
+        return json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def save(self, data):
+        temporary = self.path.with_suffix('.tmp')
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.path)
+
+
+def project_dir(section, project):
+    return Path(section['root']) / project
+
+
+def files(section, project):
+    directory = project_dir(section, project)
+    return [str(directory / 'compose.yaml'), str(directory / 'compose.resources.yaml')]
+
+
+def rules(policy, registry):
+    """Synthesize local-policy rules for rendered projects."""
+    section = policy.get('packages')
+    if not section:
+        return {}
+    out = {}
+    for project, entry in registry.load().items():
+        directory = project_dir(section, project)
+        try:
+            manifest = json.loads((directory / 'package.json').read_text())
+            instance = json.loads((directory / 'instance.json').read_text())
+        except (OSError, ValueError):
+            continue
+        volumes = [f'{project}_{name}' for name in manifest.get('volumes', {})]
+        services = list(manifest['services']) + (['db'] if manifest.get('database') else [])
+        rule = {'environment': 'development' if instance['profile'] == 'demo' else 'production',
+                'service': manifest['public']['service'], 'services': services, 'files': files(section, project),
+                'compose_fingerprint': entry['fingerprint'], 'actions': list(section['actions']),
+                'resources_file': files(section, project)[1], 'logs': True, 'volumes': volumes, 'hot_volumes': volumes,
+                'singletons': [name for name, service in manifest['services'].items() if service.get('singleton')],
+                'budget': 'Client deployments', 'registries': section['registries'], 'release_services': [],
+                'package': {'name': manifest['name'], 'version': manifest['version'], 'profile': instance['profile']}}
+        if manifest.get('database'):
+            rule['database_service'] = 'db'
+        if section.get('archive_image'):
+            rule['archive_image'] = section['archive_image']
+        out[project] = rule
+    return out
+
+
+def write(path, text, mode=0o640):
+    path = Path(path)
+    temporary = path.with_name(f'.{path.name}.{secrets.token_hex(4)}')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def opened(agent, sealed, context):
+    """Decrypt a value the controller sealed to this agent's encryption key."""
+    if not sealed:
+        return {}
+    plain, _ = vault.open_bytes(base64.b64decode(sealed), agent.identity.box, context=context)
+    value = json.loads(plain)
+    if not isinstance(value, dict):
+        raise ControlError('Sealed value has an unexpected shape')
+    return value
+
+
+def ensure_images(manifest, registries):
+    images = list(manifest['images'].values()) + ([manifest['database']['image']] if manifest.get('database') else [])
+    for image in images:
+        official = re.fullmatch(r'(?:docker\.io/library/)?postgres:[0-9a-z.-]+@sha256:[a-f0-9]{64}', image)
+        if not official and not any(image.startswith(prefix) for prefix in registries):
+            raise ControlError(f'{image.split("@")[0]} is not from an approved registry')
+        try:
+            runtime.docker('image', 'inspect', '--format', '{{.Id}}', image)
+        except ControlError:
+            runtime.mutate('pull', '--quiet', image, timeout=600)
+
+
+def compose(section, project, *args, timeout=180, extra_env=None, limit=1024 * 1024):
+    return runtime.docker(*runtime.command_prefix(project, files(section, project)), *args,
+                          timeout=timeout, extra_env=extra_env, limit=limit)
+
+
+def edge(section, project, profile):
+    """A per-project edge network shared only with the managed proxy. Internal (no egress) for demos."""
+    name = EDGE_PREFIX + project
+    try:
+        runtime.docker('network', 'inspect', '--format', '{{.Internal}}', name)
+    except ControlError:
+        args = ['network', 'create', '--label', f'vlyntro.project={project}']
+        if profile == 'demo':
+            args.append('--internal')
+        runtime.mutate(*args, name, timeout=30)
+    caddy = section.get('caddy')
+    if caddy:
+        members = runtime.docker('network', 'inspect', '--format', '{{json .Containers}}', name).decode()
+        if caddy['container'] not in members:
+            runtime.mutate('network', 'connect', name, caddy['container'], timeout=30)
+    return name
+
+
+def internal(network):
+    return runtime.docker('network', 'inspect', '--format', '{{.Internal}}', network).strip() == b'true'
+
+
+def run_job(section, project, manifest, instance, generated, name, login=None, extra=None):
+    if name not in manifest['jobs']:
+        return None
+    command, env, timeout = package.job_invocation(manifest, instance, generated, name, login)
+    env.update(extra or {})
+    flags = [item for key in sorted(env) for item in ('-e', key)]
+    output = compose(section, project, 'run', '--rm', '--no-deps', '-T', *flags, f'job-{name}', *command,
+                     timeout=timeout, extra_env=env, limit=JOB_RESULT_LIMIT * 16)
+    lines = [line for line in output.decode('utf-8', 'replace').splitlines() if line.strip()]
+    try:
+        result = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        result = {}
+    return result if isinstance(result, dict) and len(json.dumps(result)) <= JOB_RESULT_LIMIT else {}
+
+
+def hash_gate(section, password):
+    caddy = section.get('caddy')
+    if not caddy:
+        raise ControlError('This server has no managed proxy for access gates')
+    value = runtime.docker('exec', '-i', caddy['container'], 'caddy', 'hash-password',
+                           input=password.encode() + b'\n', timeout=30).decode().strip().splitlines()[-1]
+    if not BCRYPT.fullmatch(value):
+        raise ControlError('The proxy did not return a password hash')
+    return value
+
+
+def site(project, hostnames, upstream, profile, gate=None, paused=False):
+    names = ', '.join(sorted(set(hostnames.values())))
+    lines = [f'# Managed by Vlyntro Deploy for {project}. Do not edit; changes are overwritten.\n', f'{names} {{\n',
+             '\tencode zstd gzip\n', '\theader {\n', '\t\tStrict-Transport-Security "max-age=31536000"\n',
+             '\t\tX-Content-Type-Options "nosniff"\n', '\t\t-Server\n']
+    if profile == 'demo':
+        lines.append('\t\tX-Robots-Tag "noindex, nofollow"\n')
+    lines.append('\t}\n')
+    if gate:
+        lines += ['\tbasic_auth {\n', f'\t\t{gate["user"]} {gate["hash"]}\n', '\t}\n']
+    if paused:
+        lines.append('\trespond "This workspace is paused. Contact Vlyntro to resume it." 503\n')
+    else:
+        lines.append(f'\treverse_proxy {upstream}\n')
+    lines.append('}\n')
+    return ''.join(lines)
+
+
+def apply_route(section, project, text):
+    caddy = section.get('caddy')
+    if not caddy:
+        raise ControlError('This server has no managed proxy')
+    target = Path(caddy['sites']) / f'{project}.caddy'
+    previous = target.read_text() if target.exists() else None
+    if text is None:
+        target.unlink(missing_ok=True)
+    else:
+        write(target, text, 0o644)
+    container = caddy['container']
+    try:
+        runtime.docker('exec', container, 'caddy', 'validate', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile',
+                       timeout=60)
+    except ControlError as error:
+        if previous is None:
+            target.unlink(missing_ok=True)
+        else:
+            write(target, previous, 0o644)
+        raise ControlError('The proxy rejected the route; the previous route was kept') from error
+    runtime.mutate('exec', container, 'caddy', 'reload', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile', timeout=60)
+
+
+def load(section, project):
+    directory = project_dir(section, project)
+    manifest = package.validate(json.loads((directory / 'package.json').read_text()))
+    instance = json.loads((directory / 'instance.json').read_text())
+    generated = json.loads((directory / 'generated.json').read_text())
+    return directory, manifest, instance, generated
+
+
+def render_files(agent, section, project, manifest, instance, generated, supplied):
+    directory = project_dir(section, project)
+    env = package.environment(manifest, instance, generated, supplied)
+    write(directory / 'generated.json', json.dumps(generated), 0o600)
+    write(directory / 'app.env', package.env_file(env), 0o600)
+    if manifest.get('database'):
+        write(directory / 'db.env', package.env_file(package.database_env(manifest, generated)), 0o600)
+    write(directory / 'package.json', json.dumps(manifest, indent=1, sort_keys=True))
+    write(directory / 'instance.json', json.dumps({key: value for key, value in instance.items() if key != 'supplied'},
+                                                  indent=1, sort_keys=True))
+    write(directory / 'compose.yaml', package.render(manifest, instance, EDGE_PREFIX + project))
+    overrides = directory / 'compose.resources.yaml'
+    if not overrides.exists():
+        defaults = {name: service.get('resources', {}).get(instance['profile'])
+                    for name, service in manifest['services'].items()}
+        write(overrides, resources.render({name: spec for name, spec in defaults.items() if spec}))
+
+
+def fingerprint(section, project, manifest):
+    raw = runtime.configuration(project, files(section, project))
+    return runtime.managed_fingerprint(raw, {'release_services': []})
+
+
+def remember(agent, project, manifest, instance, fingerprint_value):
+    data = agent.packages.load()
+    data[project] = {'fingerprint': fingerprint_value, 'profile': instance['profile'],
+                     'package': f'{manifest["name"]}@{manifest["version"]}', 'digest': package.digest(manifest),
+                     'updated': int(time.time())}
+    agent.packages.save(data)
+
+
+def start(section, project, manifest, wait=180):
+    compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', str(wait),
+            '--remove-orphans', timeout=wait + 60)
+
+
+def provision(agent, command, rule):
+    policy = agent.policy()
+    section = policy.get('packages')
+    if not section:
+        raise ControlError('Packaged instances are not enabled on this server')
+    args, project = command['args'], command['project']
+    manifest = package.validate(args.get('manifest'))
+    instance = package.check_instance(manifest, {**args.get('instance', {}), 'project': project})
+    if not any(project.startswith(prefix) for prefix in section['prefixes']):
+        raise ControlError('This project name is not allowed on this server')
+    registry = agent.packages.load()
+    directory = project_dir(section, project)
+    if project in registry or directory.exists():
+        raise ControlError('A project with this name already exists on the server')
+    if len(registry) >= section['max_projects']:
+        raise ControlError('This server has reached its packaged project limit')
+    login = opened(agent, args.get('login'), {'job': command['job'], 'purpose': 'login'})
+    supplied = opened(agent, args.get('supplied'), {'job': command['job'], 'purpose': 'supplied'})
+    ensure_images(manifest, section['registries'])
+    directory.mkdir(mode=0o750, parents=True)
+    generated = {}
+    try:
+        render_files(agent, section, project, manifest, instance, generated, supplied)
+        network = edge(section, project, instance['profile'])
+        if instance['profile'] == 'demo' and not internal(network):
+            raise ControlError('Demo edge network unexpectedly allows egress')
+        approved = fingerprint(section, project, manifest)
+        remember(agent, project, manifest, instance, approved)
+        if manifest.get('database'):
+            compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '120', 'db',
+                    timeout=180)
+        results = {'migrate': run_job(section, project, manifest, instance, generated, 'migrate')}
+        if instance['profile'] == 'demo' and args.get('sample_data', True):
+            results['seed-demo'] = run_job(section, project, manifest, instance, generated, 'seed-demo', login)
+        if login and manifest['login']['mode'] == 'password':
+            results['create-login'] = run_job(section, project, manifest, instance, generated, 'create-login', login)
+        start(section, project, manifest)
+        gate = None
+        if args.get('gate') and login:
+            gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])}
+        if section.get('caddy') and instance.get('hostnames'):
+            apply_route(section, project, site(project, instance['hostnames'], package.upstream(manifest, instance),
+                                               instance['profile'], gate))
+    except Exception:
+        # Leave nothing half-provisioned: containers, networks, files and the registry entry go.
+        teardown_files(agent, section, project, volumes=True)
+        raise
+    return {'project': project, 'profile': instance['profile'], 'hostnames': instance.get('hostnames', {}),
+            'fingerprint': approved, 'package': f'{manifest["name"]}@{manifest["version"]}', 'jobs': results,
+            'egress': 'blocked' if instance['profile'] == 'demo' else 'allowed', 'gate': bool(gate),
+            'detail': f'{project} is running {manifest["title"]} {manifest["version"]}'}
+
+
+def teardown_files(agent, section, project, volumes):
+    directory = project_dir(section, project)
+    if (directory / 'compose.yaml').exists():
+        try:
+            compose(section, project, 'down', '--remove-orphans', *(['--volumes'] if volumes else []), '--timeout', '20',
+                    timeout=120)
+        except ControlError:
+            pass
+    if section.get('caddy'):
+        try:
+            apply_route(section, project, None)
+        except ControlError:
+            pass
+        try:
+            runtime.docker('network', 'disconnect', EDGE_PREFIX + project, section['caddy']['container'], timeout=30)
+        except ControlError:
+            pass
+    try:
+        runtime.docker('network', 'rm', EDGE_PREFIX + project, timeout=30)
+    except ControlError:
+        pass
+    shutil.rmtree(directory, ignore_errors=True)
+    registry = agent.packages.load()
+    registry.pop(project, None)
+    agent.packages.save(registry)
+
+
+def route(agent, command, rule):
+    section = agent.policy()['packages']
+    directory, manifest, instance, generated = load(section, command['project'])
+    hostnames = command['args'].get('hostnames', instance.get('hostnames', {}))
+    instance = package.check_instance(manifest, {**instance, 'hostnames': hostnames})
+    login = opened(agent, command['args'].get('login'), {'job': command['job'], 'purpose': 'login'})
+    gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])} if login else None
+    write(directory / 'instance.json', json.dumps(instance, indent=1, sort_keys=True))
+    render_files(agent, section, command['project'], manifest, instance, generated, {})
+    remember(agent, command['project'], manifest, instance, fingerprint(section, command['project'], manifest))
+    start(section, command['project'], manifest)
+    apply_route(section, command['project'], site(command['project'], hostnames, package.upstream(manifest, instance),
+                                                  instance['profile'], gate, paused=command['args'].get('paused', False)))
+    return {'hostnames': hostnames, 'detail': 'Route updated for ' + ', '.join(sorted(hostnames.values()))}
+
+
+def suspend(agent, command, rule):
+    section = agent.policy()['packages']
+    directory, manifest, instance, _ = load(section, command['project'])
+    compose(section, command['project'], 'stop', '--timeout', '20', timeout=120)
+    if section.get('caddy') and instance.get('hostnames'):
+        apply_route(section, command['project'], site(command['project'], instance['hostnames'], '', instance['profile'], paused=True))
+    return {'detail': 'Services stopped; the address shows a paused notice'}
+
+
+def resume(agent, command, rule):
+    section = agent.policy()['packages']
+    directory, manifest, instance, _ = load(section, command['project'])
+    start(section, command['project'], manifest)
+    login = opened(agent, command['args'].get('login'), {'job': command['job'], 'purpose': 'login'})
+    gate = {'user': login.get('gate_user', 'demo'), 'hash': hash_gate(section, login['password'])} if login else None
+    if section.get('caddy') and instance.get('hostnames'):
+        apply_route(section, command['project'], site(command['project'], instance['hostnames'],
+                                                      package.upstream(manifest, instance), instance['profile'], gate))
+    return {'detail': 'Services started and the route restored'}
+
+
+def job(agent, command, rule):
+    section = agent.policy()['packages']
+    name = command['args'].get('name')
+    if name not in ('export', 'import', 'verify'):
+        raise ControlError('Only export, import and verify jobs can be run on request')
+    _, manifest, instance, generated = load(section, command['project'])
+    scopes = [scope for scope in command['args'].get('scopes', []) if scope in ('configuration', 'customer')]
+    if name in ('export', 'import'):
+        prepare_transfer(section, command['project'])
+    extra = {'VLYNTRO_SCOPES': ','.join(scopes), 'VLYNTRO_EXCLUDE': 'synthetic',
+             'VLYNTRO_DRY_RUN': 'true' if command['args'].get('dry_run') else 'false'}
+    result = run_job(section, command['project'], manifest, instance, generated, name, extra=extra)
+    if result is None:
+        raise ControlError(f'The package has no {name} job')
+    if result.get('ok') is not True:
+        raise ControlError(f'The {name} job reported a failure')
+    return {'job': name, 'output': result, 'detail': f'{name} job completed'}
+
+
+def go_live(agent, command, rule):
+    """Enable outbound delivery and singletons for a production instance. Never for demos."""
+    section = agent.policy()['packages']
+    directory, manifest, instance, generated = load(section, command['project'])
+    if instance['profile'] != 'production':
+        raise ControlError('Only production instances can go live')
+    supplied = opened(agent, command['args'].get('supplied'), {'job': command['job'], 'purpose': 'supplied'})
+    missing = [name for name, entry in manifest['env'].items()
+               if entry.get('supply') and entry.get('required') and name not in supplied]
+    if missing:
+        raise ControlError('Missing required production values: ' + ', '.join(missing))
+    instance = package.check_instance(manifest, {**instance, 'outbound': 'live', 'activation': 'active'})
+    render_files(agent, section, command['project'], manifest, instance, generated, supplied)
+    remember(agent, command['project'], manifest, instance, fingerprint(section, command['project'], manifest))
+    start(section, command['project'], manifest)
+    return {'outbound': 'live', 'detail': 'Outbound delivery and background jobs enabled'}
+
+
+def teardown(agent, command, rule):
+    section = agent.policy()['packages']
+    if command['args'].get('confirm') != f'DELETE {command["project"]}':
+        raise ControlError('Teardown requires the typed project confirmation')
+    teardown_files(agent, section, command['project'], volumes=True)
+    return {'detail': 'Containers, volumes, network, route and files removed'}
+
+
+ACTIONS = {'provision': provision, 'route': route, 'suspend': suspend, 'resume': resume, 'job': job,
+           'go-live': go_live, 'teardown': teardown}
+
+
+# Volume transfer -----------------------------------------------------------
+
+HELPER_FLAGS = ('--rm', '--pull', 'never', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+                '--cap-add', 'DAC_OVERRIDE', '--cap-add', 'CHOWN', '--cap-add', 'FOWNER',
+                '--security-opt', 'no-new-privileges', '--memory', '128m', '--cpus', '0.5', '--pids-limit', '32')
+MAX_TRANSFER = 4 * 1024 ** 3
+
+
+def helper_image(section):
+    image = section.get('archive_image', '')
+    if not runtime.PINNED_IMAGE.fullmatch(image):
+        raise ControlError('Volume transfers need a reviewed, digest-pinned archive image on this server')
+    return image
+
+
+def volume_name(project, manifest, volume):
+    if volume != 'vlyntro-transfer' and volume not in manifest['volumes']:
+        raise ControlError('Unknown volume for this package')
+    return f'{project}_{volume}'
+
+
+def file_manifest(section, name, mode='readonly'):
+    output = runtime.docker('run', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data,{mode}',
+                            '--entrypoint', '/bin/sh', helper_image(section), '-c',
+                            'cd /data && find . -type f -exec sha256sum {} + | sort -k2', timeout=300, limit=16 * 1024 * 1024)
+    files = {}
+    for line in output.decode().splitlines():
+        digest, _, path = line.partition('  ')
+        if re.fullmatch(r'[a-f0-9]{64}', digest) and path.startswith('./') and '\n' not in path:
+            files[path[2:]] = digest
+    return files
+
+
+def pack(section, project, manifest, volume, destination):
+    """Write a tar of one volume to ``destination`` and return its file manifest."""
+    name = volume_name(project, manifest, volume)
+    files = file_manifest(section, name)
+    with open(destination, 'xb') as stream:
+        runtime.docker('run', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data,readonly',
+                       '--entrypoint', '/bin/tar', helper_image(section), '-C', '/data', '-cf', '-', '.',
+                       timeout=1800, output=stream, limit=MAX_TRANSFER)
+    return files
+
+
+def unpack(section, project, manifest, volume, source, expected):
+    """Extract into a volume, then prove every file matches the source manifest."""
+    name = volume_name(project, manifest, volume)
+    try:
+        runtime.docker('volume', 'inspect', name)
+    except ControlError:
+        runtime.mutate('volume', 'create', '--label', f'com.docker.compose.project={project}',
+                       '--label', f'com.docker.compose.volume={volume}', name, timeout=30)
+    import tarfile
+    with tarfile.open(source, 'r:') as archive:
+        for member in archive:
+            if member.name.startswith('/') or '..' in member.name.split('/') or not (member.isfile() or member.isdir()):
+                raise ControlError('The transfer archive contains an unsafe entry')
+    with open(source, 'rb') as stream:
+        runtime.docker('run', '-i', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data',
+                       '--entrypoint', '/bin/tar', helper_image(section), '-C', '/data', '-xf', '-',
+                       timeout=1800, input=stream.read())
+    actual = file_manifest(section, name)
+    missing = [path for path, digest in expected.items() if actual.get(path) != digest]
+    if missing:
+        raise ControlError(f'{len(missing)} transferred files failed verification (first: {missing[0][:80]})')
+    return actual
+
+
+def prepare_transfer(section, project):
+    """The transfer volume is private to the project; make it writable for the app's own (non-root) user."""
+    name = f'{project}_vlyntro-transfer'
+    runtime.docker('run', *HELPER_FLAGS, '--mount', f'type=volume,src={name},dst=/data',
+                   '--entrypoint', '/bin/chmod', helper_image(section), '1777', '/data', timeout=60)

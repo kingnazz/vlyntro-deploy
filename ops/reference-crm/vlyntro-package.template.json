@@ -1,0 +1,42 @@
+{
+  "schema": "vlyntro.package/v1",
+  "name": "reference-crm",
+  "title": "Reference CRM",
+  "version": "1.0.0",
+  "description": "Synthetic CRM implementing every hook of the package contract. Tests only.",
+  "images": {"app": "IMAGE_DIGEST"},
+  "database": {"engine": "postgres", "image": "POSTGRES_DIGEST", "name": "crm", "user": "crm"},
+  "public": {"service": "web", "roles": ["app"], "primary": "app"},
+  "services": {
+    "web": {"image": "app", "port": 8000, "health": "/api/health", "read_only": true, "tmpfs": ["/tmp"],
+            "resources": {"demo": {"mem_limit": "160m", "cpus": 0.5, "pids_limit": 128},
+                          "production": {"mem_limit": "256m", "cpus": 1.0, "pids_limit": 256}}},
+    "worker": {"image": "app", "command": ["python3", "/app/crm.py", "worker"], "singleton": true, "demo": "stopped",
+               "read_only": true, "healthcheck": ["NONE"]}
+  },
+  "jobs": {
+    "migrate": {"image": "app", "command": ["python3", "/app/crm.py", "migrate"]},
+    "seed-demo": {"image": "app", "command": ["python3", "/app/crm.py", "seed"], "env": {"ALLOW_DEMO_SEED": "true"}},
+    "create-login": {"image": "app", "command": ["python3", "/app/crm.py", "create-login"],
+                     "env": {"LOGIN_EMAIL": "{login.email}", "LOGIN_PASSWORD": "{login.password}"}},
+    "export": {"image": "app", "command": ["python3", "/app/crm.py", "export"]},
+    "import": {"image": "app", "command": ["python3", "/app/crm.py", "import"]},
+    "verify": {"image": "app", "command": ["python3", "/app/crm.py", "verify"]}
+  },
+  "env": {
+    "DATABASE_URL": {"value": "{db.url}"},
+    "SESSION_SECRET": {"generate": "hex32", "secret": true},
+    "APP_URL": {"value": "{url}"},
+    "VLYNTRO_PROFILE": {"value": "{profile}"},
+    "VLYNTRO_MODULES": {"value": "{modules}"},
+    "VLYNTRO_BRAND_NAME": {"value": "{branding.company}"},
+    "VLYNTRO_BRAND_COLOR": {"value": "{branding.color}"},
+    "WORKER_INTERVAL": {"value": "3"},
+    "OUTBOUND_TEST_URL": {"supply": true, "label": "Outbound test URL", "profiles": ["production"]}
+  },
+  "branding": {"company": {"label": "Company name"}, "color": {"label": "Brand colour", "type": "color"}},
+  "modules": {"pipeline": {"label": "Sales pipeline"}, "invoices": {"label": "Invoices"}},
+  "login": {"mode": "password"},
+  "outbound": {"env": "VLYNTRO_OUTBOUND"},
+  "promotion": {"modes": ["clean", "selective"]}
+}

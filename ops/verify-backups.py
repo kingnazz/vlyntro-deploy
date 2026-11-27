@@ -286,6 +286,7 @@ def scenario(run, base):
         verdict = dict(db.execute('SELECT * FROM restore_tests WHERE job=?', (test['id'],)).fetchone())
     checks = json.loads(verdict['checks'])
     assert verdict['status'] == 'passed' and all(item['ok'] for item in checks), checks
+    assert any(c['check'] == 'volume restored and verified' and c['detail'] == 'documents' for c in checks), checks
     print(f'   restore test passed in {verdict["seconds"]} s: ' + '; '.join(f'{c["check"]} ({c["detail"]})' for c in checks))
 
     step('A compromised customer server cannot reach other backups or delete its own')

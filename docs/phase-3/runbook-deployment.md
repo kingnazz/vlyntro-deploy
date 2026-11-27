@@ -37,7 +37,9 @@ Over the provider console or the order's SSH key, as root:
 
 ```sh
 apt-get update && apt-get install -y docker.io docker-compose-v2 python3 python3-cryptography
-install -d -m 0750 -o root -g docker /run/vlyntro-deploy
+# The controller image runs as UID 10001. Its socket inherits the host agent's docker group.
+printf '%s\n' 'd /run/vlyntro-deploy 2750 10001 docker -' > /etc/tmpfiles.d/vlyntro-deploy.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/vlyntro-deploy.conf
 ```
 
 Create `/etc/vlyntro-deploy/fleet.env` (mode 0600) with `DEPLOY_IMAGE`,

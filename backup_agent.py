@@ -141,7 +141,7 @@ def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
             raise ControlError('restic did not finish in time') from error
         finally:
             # A killed client leaves the container running with the credentials mounted; remove it.
-            subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, 'rm', '--force', name],
+            subprocess.run([runtime.DOCKER, '--host', runtime.DOCKER_SOCKET, 'rm', '--force', '--volumes', name],
                            capture_output=True, timeout=60, env={'PATH': runtime.SAFE_PATH})
         if result.returncode:
             errors.seek(0)
@@ -326,10 +326,12 @@ def restore_test_action(agent, command, rule):
             except ControlError:
                 pass
         checks.append({'check': 'configuration and secrets restored', 'ok': len(present) == 3, 'detail': ', '.join(present)})
-        dry = summary(restic(section, root, ['restore', snapshot, '--target', '/nowhere', '--include', '/backup/volumes',
-                                             '--dry-run', '--json']))
-        checks.append({'check': 'volume files readable from the repository', 'ok': True,
-                       'detail': f'{dry.get("total_files", 0)} files, {dry.get("total_bytes", 0)} bytes'})
+        for volume in volumes(manifest):
+            # Docker allocates an anonymous volume for this job. --verify reads the restored bytes back
+            # and restic checks them against the snapshot. Removing the helper also removes its volume.
+            restic(section, root, ['restore', f'{snapshot}:/backup/volumes/{volume}', '--target', '/verify',
+                                   '--verify', '--quiet'], ['type=volume,dst=/verify'], RESTORE_CAPS)
+            checks.append({'check': 'volume restored and verified', 'ok': True, 'detail': volume})
         tables = rows = 0
         if manifest.get('database'):
             for name in ('counts.json', 'database.dump'):

@@ -72,6 +72,7 @@ jobs:
           fi
       - run: bash ops/verify-preview.sh
       - run: bash ops/verify-access.sh
+      - run: bash ops/verify-fleet.sh
 
   operations:
     name: Isolated Compose operations and backup restore

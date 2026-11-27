@@ -11,7 +11,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py style.css brand.svg manrope.woff2 FONT-LICENSE.txt ./
-RUN rm -f test_*.py testkit.py && mkdir /app/data && chown -R 10001:10001 /app
+RUN rm -f test_*.py testkit.py && install -d -m 0700 -o 10001 -g 10001 /app/data /state /control && chown -R 10001:10001 /app
 USER 10001:10001
 ENV BIND_HOST=0.0.0.0 PORT=8080 DB_PATH=/app/data/deploy.db PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8080

@@ -1,0 +1,93 @@
+# Vlyntro Deploy on vlyntro-core-01: dashboard, controller, gateway and tunnel.
+# The host agent (systemd, Docker group) is installed separately; see docs/phase-3/runbook-deployment.md.
+# Images are built in CI and referenced by digest through DEPLOY_IMAGE; the server never builds.
+name: vlyntro-deploy
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+services:
+  dashboard:
+    <<: *hardening
+    image: "${DEPLOY_IMAGE:?Set the digest-pinned Deploy image}"
+    environment:
+      AUTH_MODE: cloudflare
+      DASHBOARD_MODE: fleet
+      CSRF_SECRET: "${ACCESS_CSRF_SECRET:?Set the form secret}"
+      ACCESS_TEAM: "${ACCESS_TEAM:?Set the Zero Trust team}"
+      ACCESS_AUDIENCE: "${ACCESS_AUDIENCE:?Set the dashboard application AUD}"
+      ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
+      ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
+      PUBLIC_ORIGIN: https://deploy.vlyntro.com
+      CONTROL_SOCKET: /control/worker.sock
+    volumes:
+      - dashboard-data:/app/data
+      - control-socket:/control:ro
+    networks: [front, access]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+  controller:
+    <<: *hardening
+    image: "${DEPLOY_IMAGE:?Set the digest-pinned Deploy image}"
+    command: [python, executor.py, --state, /state, --socket, /control/worker.sock, --agent-socket, /agents/agent.sock]
+    environment:
+      ACCESS_TEAM: "${ACCESS_TEAM:?Set the Zero Trust team}"
+      ACCESS_AUDIENCE: "${ACCESS_AUDIENCE:?Set the dashboard application AUD}"
+      ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
+      ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
+    volumes:
+      - controller-state:/state
+      - control-socket:/control
+      - type: bind
+        source: "${AGENT_SOCKET_DIR:-/run/vlyntro-deploy}"
+        target: /agents
+        bind: {create_host_path: false}
+    tmpfs: [/tmp]
+    # Egress only for Access signing keys and one-time SSH bootstrap of new servers.
+    networks: [access]
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+  gateway:
+    <<: *hardening
+    image: "${DEPLOY_IMAGE:?Set the digest-pinned Deploy image}"
+    command: [python, gateway.py]
+    environment:
+      BIND_HOST: 0.0.0.0
+      PORT: "8081"
+      GATEWAY_CONTROLLER_SOCKET: /agents/agent.sock
+      GATEWAY_ACCESS_TEAM: "${ACCESS_TEAM:?Set the Zero Trust team}"
+      GATEWAY_ACCESS_AUDIENCE: "${AGENTS_ACCESS_AUDIENCE:?Set the agents application AUD}"
+      GATEWAY_SERVICE_TOKENS: "${AGENT_SERVICE_TOKENS:?List allowed service token client IDs}"
+    volumes:
+      - type: bind
+        source: "${AGENT_SOCKET_DIR:-/run/vlyntro-deploy}"
+        target: /agents
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [front, access]
+    mem_limit: 96m
+    cpus: 0.5
+    pids_limit: 64
+  tunnel:
+    <<: *hardening
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [tunnel]
+    command: [tunnel, --no-autoupdate, run, --token-file, /run/secrets/tunnel_token]
+    secrets: [tunnel_token]
+    networks: [front, access]
+    mem_limit: 96m
+    cpus: 0.25
+    pids_limit: 48
+secrets:
+  tunnel_token:
+    file: "${TUNNEL_TOKEN_FILE:?Set the protected token file path}"
+networks:
+  front: {internal: true}
+  access: {}
+volumes:
+  dashboard-data:
+  controller-state:
+  control-socket:

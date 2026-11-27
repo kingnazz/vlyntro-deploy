@@ -34,6 +34,23 @@ jobs:
         run: >-
           "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-operations.py
 
+  demo-to-production:
+    name: Demo-to-Production acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
+      - run: >-
+          "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
+      - name: Demo, sale, VPS bootstrap over SSH and promotion on disposable containers
+        run: >-
+          sudo -E "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-demo-to-production.py
+      - name: Build the Deploy image without publishing it
+        run: docker build --quiet --tag vlyntro-deploy:ci .
+
   mac-studio:
     name: Mac Studio Linux ARM64
     if: >-

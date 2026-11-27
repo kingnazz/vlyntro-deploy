@@ -74,8 +74,15 @@ class Run:
                 print('cleanup:', type(error).__name__, error)
 
 
+def ensure(image):
+    if subprocess.run(['docker', 'image', 'inspect', image], capture_output=True).returncode:
+        sh('docker', 'pull', '-q', image)
+
+
 def prepare_images(run):
     step('Build the reference CRM in CI and publish it by digest')
+    for image in ('postgres:17-alpine', 'busybox:1.37', 'caddy:2.10-alpine', 'ghcr.io/distribution/distribution:3.0.0'):
+        ensure(image)
     base = os.environ.get('REFERENCE_BASE', 'postgres:17-alpine')
     if not sh('docker', 'ps', '-q', '--filter', 'name=^vlyntro-test-registry$'):
         sh('docker', 'rm', '-f', 'vlyntro-test-registry', check=False)
@@ -226,8 +233,8 @@ def scenario(run, base):
     assert request('customer', customer=customer)['customer']['stage'] == 'paid'
 
     step('Register the newly purchased VPS and let Deploy bootstrap it over SSH')
-    vps_root = Path(f'/srv/vlyntro-e2e-{SUFFIX}')
-    vps_root.mkdir(parents=True)
+    vps_root = base / 'vps-root'  # Bind-mounted at the same path so the host daemon and the VPS agree.
+    vps_root.mkdir(mode=0o755)
     run.cleanup.append(lambda: shutil.rmtree(vps_root, ignore_errors=True))
     docker_gid = sh('stat', '-c', '%g', '/var/run/docker.sock')
     vps = f'vlyntro-e2e-vps-{SUFFIX}'

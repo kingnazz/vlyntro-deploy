@@ -1,5 +1,21 @@
 # Vlyntro Deploy
 
+Private control panel for taking custom CRMs from a branded demo to the
+customer's own production server, and managing them afterwards across any
+number of Linux servers.
+
+**Phase 3:** start with the [architecture](docs/phase-3/architecture.md), the
+[package contract](docs/phase-3/package-contract.md), the
+[deployment](docs/phase-3/runbook-deployment.md) and
+[disaster recovery](docs/phase-3/runbook-disaster-recovery.md) runbooks, the
+[security review](docs/phase-3/security-review.md) and the
+[Vlyntro Dev and ArcSales migration checklist](docs/phase-3/migration-checklist.md).
+`python3 ops/preview.py` serves the console with synthetic data;
+`ops/verify-demo-to-production.py` runs the whole journey on disposable
+containers (CI runs it on every pull request).
+
+## Phase 1 and 2: single-host inventory and preview
+
 Private infrastructure dashboard for vlyntro-dev. It displays Linux resources,
 Caddy routes, Git checkouts, containers, database services, storage and listeners.
 Application health combines HTTPS and Docker checks. Deployment history combines

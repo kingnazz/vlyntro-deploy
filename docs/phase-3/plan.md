@@ -134,3 +134,36 @@ Enrolling real servers, installing agents on vlyntro-dev, ArcSales or
 vlyntro-core-01, writing to the shared Caddy, Cloudflare DNS changes, live
 migration, merging, and deploying the new topology. These are approval steps
 in the deployment runbook.
+
+## 7. Direction change: Demo-to-Production first
+
+Mid-phase, the owner set the product's primary purpose: provision, demonstrate,
+sell, deploy and manage custom CRMs for customers, with the acceptance test
+"create a customer demo, close the sale, register a dedicated VPS and promote
+the CRM into production through the dashboard without manually editing server
+configuration or running SSH commands". Generic infrastructure features were
+re-scoped to what that workflow needs.
+
+Reading `kingnazz/vlyntro-crm`, `Vlyntro/DavidsFlooring-CRM-VPS` and
+`kingnazz/summitcrm-alpha` shaped the design: three independent single-tenant
+codebases (Prisma and Drizzle), none with runtime branding, seed tagging, a
+global outbound switch or selective export. Hence a thin
+[package contract](package-contract.md), Deploy-enforced demo safety (no
+egress, no production secrets, access gate) and a clean-start promotion that
+always works.
+
+## 8. Status at the end of this phase
+
+| Area | Status |
+| --- | --- |
+| Signed agents, fleet registry, telemetry, metrics, gateway | Built and tested |
+| Declarative resource limits with preview and rollback | Built; apply and rollback verified on real containers |
+| Package contract, packaged instances, managed proxy routes | Built; verified with a reference CRM |
+| One-click demos, credentials, expiry, CRM events | Built and tested |
+| VPS onboarding over a pinned one-time SSH session | Built; verified against a disposable sshd target |
+| Guided Promote to Production with rollback | Built; the full journey passes `ops/verify-demo-to-production.py` |
+| Multi-page dashboard, desktop and iPhone | Built; five-skill review applied |
+| Architecture, security review, runbooks, migration checklist | Written |
+| Encrypted offsite backups, restore tests, controller self-backup | **Not built** (vault and relay are ready; executor pending) |
+| Alert thresholds and notifications | **Not built** (alerts are derived on page load) |
+| Digest releases with GitHub OIDC, generic full-copy migration | **Not built** (designed; checklist covers the manual steps) |

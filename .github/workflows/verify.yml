@@ -60,6 +60,11 @@ jobs:
         with:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
+      - name: Record the worker's Docker and Compose versions
+        run: |
+          docker version --format 'Docker client {{.Client.Version}}, server {{.Server.Version}}' || true
+          docker compose version || true
+          docker buildx version || echo "No Buildx: images build with the legacy builder"
       - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
       - run: >-
           "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt

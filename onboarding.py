@@ -16,6 +16,7 @@
 Provider APIs plug in through ``Provider``; the manual path works anywhere.
 """
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -77,7 +78,9 @@ def fingerprint(line):
 def bundle():
     """The agent ships from the controller's own code, so both sides always run one version."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w:gz', format=tarfile.PAX_FORMAT) as archive:
+    # mtime=0 in the gzip header too: 'w:gz' stamps the current time, so the checksum changed every second.
+    with gzip.GzipFile(fileobj=buffer, mode='wb', mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode='w', format=tarfile.PAX_FORMAT) as archive:
         for name in AGENT_FILES:
             data = (ROOT / name).read_bytes()
             info = tarfile.TarInfo(name)

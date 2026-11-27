@@ -19,7 +19,8 @@ await page.goto(base + '/');
 const plan = await page.$eval('a[href^="/promotions/"]', (link) => link.getAttribute('href')).catch(() => null);
 const targets = [['overview', '/'], ['customers', '/customers'], ['customer', customers[0]], ['promotion', plan],
   ['new-demo', '/customers/new-demo'], ['new-demo-form', '/customers/new-demo?template=vlyntro-crm'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'],
-  ['onboarding', '/servers/harbor-vps'], ['resources', '/resources'], ['audit', '/audit']].filter(([, path]) => path);
+  ['onboarding', '/servers/harbor-vps'], ['resources', '/resources'], ['audit', '/audit'], ['backups', '/backups'],
+  ['backup', '/backups/vlyntro-core-01/crm-pine-pixel'], ['backup-failing', '/backups/vlyntro-dev/vlyntro-crm']].filter(([, path]) => path);
 for (const [name, path] of targets) {
   await page.goto(base + path);
   await page.screenshot({ path: `${out}/desktop-${name}.png`, fullPage: true });

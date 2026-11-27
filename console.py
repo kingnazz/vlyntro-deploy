@@ -5,7 +5,7 @@ import urllib.parse
 import pages
 from control import ControlError
 
-PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64})?)?')
+PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64}){0,2})?')
 SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'new-demo', '/servers': 'servers',
           '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
           '/alerts': 'alerts', '/audit': 'audit', '/settings': 'settings', '/more': 'more'}
@@ -43,7 +43,20 @@ FORMS = {
     'onboard-settings': ({'root', 'archive_image', 'caddy_image', 'acme_email', 'controller_url', 'registries', 'tls', 'steps'}, set(), 4096),
     'budget': ({'name', 'memory'}, set(), 4096),
     'remote-logs': ({'server', 'project'}, set(), 4096),
+    'backup-settings': ({'servers_url', 'maintenance_url', 'registrar_url', 'restic_image', 'network', 'webhook_url', 'secondary',
+                         'secondary_access_key', 'secondary_secret_key', 'every_hours', 'verify_days', 'keep_last', 'keep_daily',
+                         'keep_weekly', 'keep_monthly'}, set(), 8192),
+    'backup-now': ({'server', 'project'}, set(), 4096),
+    'backup-test': ({'server', 'project', 'snapshot'}, set(), 4096),
+    'backup-restore': ({'server', 'project', 'snapshot', 'confirmation'}, set(), 4096),
+    'backup-protect': ({'server', 'project'}, set(), 4096),
+    'backup-policy': ({'server', 'project', 'every_hours', 'verify_days', 'keep_last', 'keep_daily', 'keep_weekly', 'keep_monthly',
+                       'paused'}, set(), 4096),
+    'backup-recover': ({'instance', 'target', 'snapshot', 'confirmation'}, set(), 4096),
+    'controller-backup-now': (set(), set(), 4096),
+    'controller-backup-reveal': (set(), set(), 4096),
 }
+SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key')
 
 
 def allowed(route, fields):
@@ -71,7 +84,7 @@ def _page(handler, path, query, values):
     parts = path.strip('/').split('/')
     if key == 'overview':
         return 'Overview', '/', pages.overview(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'),
-                                               view(handler, 'overview'))
+                                               view(handler, 'overview'), view(handler, 'backups'))
     if key == 'customers':
         return 'Customers', '/customers', pages.customers(view(handler, 'customers'))
     if key == 'new-demo':
@@ -87,14 +100,23 @@ def _page(handler, path, query, values):
     if key == 'deployments':
         return 'Deployments', '/deployments', pages.deployments(view(handler, 'overview'), view(handler, 'customers'))
     if key == 'backups':
-        return 'Backups', '/backups', pages.backups(view(handler, 'backups'))
+        data = view(handler, 'backups')
+        running = any(job['status'] in ('queued', 'dispatched', 'running') for job in data.get('jobs', []))
+        return 'Backups', '/backups', pages.backups(data, token, operator), running and not values
+    if len(parts) == 3 and parts[0] == 'backups':
+        data = view(handler, 'backup', server=parts[1], project=parts[2])
+        running = any(job['status'] in ('queued', 'dispatched', 'running') for job in data.get('jobs', []))
+        name = (data.get('instance') or {}).get('company') or parts[2]
+        return f'Backups: {name}', '/backups', pages.backup_detail(data, token, operator), running and not values
     if key == 'alerts':
-        items = pages.attention(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'), view(handler, 'overview'))
+        items = pages.attention(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'), view(handler, 'overview'),
+                                view(handler, 'backups'))
         return 'Alerts', '/alerts', pages.alerts(items)
     if key == 'audit':
         return 'Audit log', '/audit', pages.audit(view(handler, 'audit'), view(handler, 'customers'))
     if key == 'settings':
-        return 'Settings', '/settings', pages.settings(view(handler, 'customers'), view(handler, 'onboarding'), token, operator)
+        return 'Settings', '/settings', (pages.settings(view(handler, 'customers'), view(handler, 'onboarding'), token, operator)
+                                         + pages.backup_settings(view(handler, 'backups'), token, operator))
     if key == 'more':
         return 'More', '/more', pages.more()
     if len(parts) == 2 and parts[0] == 'customers':
@@ -162,6 +184,11 @@ def destination(route, fields, result):
         return f'/servers/{fields["server"]}?ok=saved'
     if route == 'template-register':
         return '/settings?ok=template'
+    if route.startswith('backup-') or route.startswith('controller-backup'):
+        target = f'/backups/{fields["server"]}/{fields["project"]}' if fields.get('server') and fields.get('project') else back
+        key = {'backup-now': 'backup-queued', 'backup-test': 'test-queued', 'backup-restore': 'restore-queued',
+               'backup-protect': 'protecting', 'backup-recover': 'recovery-queued', 'controller-backup-now': 'backup-queued'}.get(route, 'saved')
+        return f'{target if route != "backup-settings" else "/settings"}?ok={key}' + ('#backups' if route == 'backup-settings' else '')
     if route == 'demo-extend':
         return f'{fields.get("back") or "/customers"}?ok=extended'
     back = fields.get('back') or '/'
@@ -184,4 +211,6 @@ def post(handler, route, fields):
         return handler.respond(200, pages.layout('Confirm', back, pages.confirm(result, handler.csrf()), '', handler.actor or '', mode))
     if route == 'reveal':
         return handler.respond(200, pages.layout('Login', back, pages.credentials(result, back), '', handler.actor or '', 'Operator'))
+    if route == 'controller-backup-reveal':
+        return handler.respond(200, pages.layout('Recovery credentials', back, pages.credentials(result, back), '', handler.actor or '', 'Operator'))
     handler.respond(303, '', 'text/plain', {'Location': destination(route, {**fields, 'back': back}, result)})

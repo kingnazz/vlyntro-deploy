@@ -24,6 +24,7 @@ import jwt  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 
 import agent as agent_module  # noqa: E402
+import backups  # noqa: E402
 import app  # noqa: E402
 import executor  # noqa: E402
 import fixtures  # noqa: E402
@@ -136,7 +137,69 @@ def seed(service, base, request):
                    (secrets.token_hex(8), ids['Northwind Glass'], json.dumps({'app': 'crm.northwind.example'}), int(time.time()) - 3600, int(time.time())))
         for kind, company in (('proposal.accepted', 'Northwind Glass'), ('invoice.paid', 'Northwind Glass'), ('proposal.sent', 'Cedar Ridge Builders')):
             db.execute("INSERT INTO crm_events VALUES (?,?,?,?,'{}','applied')", ('evt_' + secrets.token_hex(6), int(time.time()) - 7200, kind, ids[company]))
+    seed_backups(service)
     return server
+
+
+def seed_backups(service):
+    """Synthetic backup history: three protected CRMs (one failing), restore tests and the controller's own backups."""
+    at = int(time.time())
+    with service.store.connection(write=True) as db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('backups.settings', ?)", (json.dumps({
+            'servers_url': 'https://nas.tailnet-example.ts.net:8000', 'maintenance_url': 'https://nas.tailnet-example.ts.net:8001',
+            'registrar_url': 'https://nas.tailnet-example.ts.net:8002', 'restic_image': 'restic/restic@sha256:' + '0' * 64,
+            'webhook_url': 'https://hooks.example/vlyntro-backups'}),))
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('backups.usage', ?)", (json.dumps({
+            'total': 4 * 2 ** 40, 'free': int(3.12 * 2 ** 40), 'measured': at - 900,
+            'repositories': {'r-5d1c0e9a2b11': 61 * 2 ** 20, 'r-a83f22c4d901': 9 * 2 ** 20, 'r-c07b6e1f3a44': 148 * 2 ** 20,
+                             'deploy-1f2e3d4c5b6a': 3 * 2 ** 20}}),))
+    backups.save_secret_values(service, {'maintenance_password': 'm' * 43, 'webhook_secret': 'w' * 43})
+    crms = [('vlyntro-core-01', 'crm-pine-pixel', 'r-5d1c0e9a2b11', 14, 0, ''),
+            ('northwind-vps', 'crm-northwind-glass', 'r-a83f22c4d901', 1, 0, ''),
+            ('vlyntro-dev', 'vlyntro-crm', 'r-c07b6e1f3a44', 9, 2, 'restic failed: Fatal: unable to open repository at rest:https://***@nas: '
+                                                                     'server response unexpected: 401 Unauthorized')]
+    with service.store.connection(write=True) as db:
+        for server, project, user, days, failures, detail in crms:
+            db.execute('INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) '
+                       "VALUES (?,?,?,?,?,'active',?)", (server, project, user, backups.seal(service, 'x' * 43, 'rest:' + user),
+                                                          backups.seal(service, 'y' * 43, 'repo:' + user), at - days * 86400))
+            last = at - (1 + failures) * 86400 + 2 * 3600
+            db.execute('INSERT INTO backup_policies (server, project, schedule, retention, verify_every, enabled, updated, last_run, '
+                       "last_verify, every, last_success, failures, detail) VALUES (?,?,'interval',?,?,1,?,?,?,86400,?,?,?)",
+                       (server, project, json.dumps({'last': 3, 'daily': 14, 'weekly': 8, 'monthly': 12}), 7 * 86400, at,
+                        at - 4 * 3600 if failures else last, at - 2 * 86400, last, failures, detail))
+            rows = 1840 if project == 'crm-pine-pixel' else 212 if project == 'crm-northwind-glass' else 5260
+            for day in range(days):
+                created = last - day * 86400
+                snapshot = secrets.token_hex(32)
+                origin = 'pre-deploy' if day == 3 else 'manual' if day == 6 else 'scheduled'
+                db.execute('INSERT INTO backups (id, server, project, created, status, bytes, manifest, location, origin, job, snapshot, '
+                           "seconds, added, files) VALUES (?,?,?,?,'succeeded',?,?,'primary',?,'',?,?,?,?)",
+                           (secrets.token_hex(8), server, project, created, 58 * 2 ** 20 + day * 2 ** 18,
+                            json.dumps({'tables': 14, 'rows': rows - day * 9}), origin, snapshot, 21.4 + day % 5 * 3.1,
+                            (4 * 2 ** 20 if day == days - 1 else 310 * 2 ** 10 + day * 7000), 412 + day))
+                if day in (0, 7) and days > 1:
+                    passed = not (failures and day == 0)
+                    db.execute('INSERT INTO restore_tests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                               (secrets.token_hex(8), snapshot, server, project, 'isolated', created + 1800, 'passed' if passed else 'failed',
+                                34.2, 'Restore test passed: 4 of 4 checks', json.dumps([
+                                    {'check': 'configuration and secrets restored', 'ok': True, 'detail': 'generated.json, instance.json, package.json'},
+                                    {'check': 'volume files readable from the repository', 'ok': True, 'detail': '412 files, 18 MB'},
+                                    {'check': 'database restores into an isolated server', 'ok': True, 'detail': '14 tables'},
+                                    {'check': 'row counts match the recovery point', 'ok': passed, 'detail': f'{rows - day * 9} rows'}]), ''))
+                    db.execute("UPDATE backups SET verified=?, verify_status=? WHERE snapshot=?", (created + 1800, 'passed' if passed else 'failed', snapshot))
+        for day in range(7):
+            db.execute('INSERT INTO backups (id, server, project, created, status, bytes, manifest, location, origin, job, snapshot, seconds, added, files) '
+                       "VALUES (?,'controller',?,?,'succeeded',?,'{}','primary','controller','',?,2.3,?,3)",
+                       (secrets.token_hex(8), backups.CONTROLLER_PROJECT, at - day * 86400 - 5400, 3 * 2 ** 20, secrets.token_hex(32), 90 * 2 ** 10))
+        for offset, (action, project, outcome) in enumerate((('backup-offsite', 'crm-pine-pixel', 'succeeded'),
+                                                              ('backup-offsite', 'vlyntro-crm', 'failed'),
+                                                              ('restore-test', 'crm-pine-pixel', 'succeeded'),
+                                                              ('controller-backup', backups.CONTROLLER_PROJECT, 'succeeded'),
+                                                              ('backup-maintenance', 'backup:vlyntro-core-01:crm-pine-pixel', 'succeeded'))):
+            db.execute("INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server, args) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,'{}')", (secrets.token_hex(16), 'system:backup', project, action, outcome,
+                                                           at - offset * 2400 - 600, at - offset * 2400 - 300, '', 'controller'))
 
 
 def main():

@@ -23,6 +23,8 @@ TONES = {
     'offline': 'critical', 'failed': 'critical', 'revoked': 'critical', 'unhealthy': 'critical', 'bootstrap failed': 'critical',
     'rolled back': 'warning', 'expired': 'warning', 'lost': 'neutral', 'churned': 'neutral', 'prospect': 'neutral',
     'demo': 'progress', 'proposal': 'progress', 'paused': 'neutral',
+    'protected': 'good', 'passed': 'good', 'failing': 'critical', 'overdue': 'warning', 'setting up': 'progress',
+    'not tested': 'neutral', 'not configured': 'warning', 'unprotected': 'warning', 'replaced': 'neutral',
 }
 OK_MESSAGES = {
     'demo': 'Demo requested. It is usually ready within a minute; this page updates on its own.',
@@ -38,6 +40,11 @@ OK_MESSAGES = {
     'retried': 'Retrying the stage.', 'paused': 'Demo paused. The prospect sees a paused notice until you resume it.',
     'resumed': 'Demo resuming. It is usually back within a minute.',
     'password': 'New password requested. Show the login again in a few seconds to share it.',
+    'backup-queued': 'Backup started. This page updates when it finishes.',
+    'test-queued': 'Restore test started. It restores into an isolated database and compares every table.',
+    'restore-queued': 'Restore started. Deploy takes a recovery point of the current state first.',
+    'protecting': 'Creating the backup repository. The first backup follows within a minute.',
+    'recovery-queued': 'Recovery started on the replacement server. Follow it under Customers.',
 }
 IDENT = ' autocapitalize="none" autocorrect="off" spellcheck="false"'
 _ids = itertools.count(1)
@@ -178,7 +185,7 @@ def layout(title, active, body, notice='', identity='', mode='read-only', refres
 
 # Attention -----------------------------------------------------------------
 
-def attention(fleet, customers, promotions, overview):
+def attention(fleet, customers, promotions, overview, backups_data=None):
     """The things that need the operator, most important first."""
     items = []
     names = {row['id']: row['company'] for row in customers.get('customers', [])}
@@ -231,6 +238,17 @@ def attention(fleet, customers, promotions, overview):
         if customer['stage'] in ('won', 'paid') and not customer.get('promotion') and active:
             items.append(('action', f'{customer["company"]} has {"paid" if customer["stage"] == "paid" else "signed"}. Promote their CRM to production.',
                           'Register their VPS, then start the guided promotion.', f'/customers/{customer["id"]}', 'Start promotion'))
+    for row in (backups_data or {}).get('repositories', []):
+        state, name = protection(row), row.get('company') or row['project']
+        link = f'/backups/{row["server"]}/{row["project"]}'
+        if state in ('failing', 'overdue'):
+            items.append(('critical', f'{name}’s backups are {state}', (row.get('policy') or {}).get('detail') or 'No recent successful backup.',
+                          link, 'Open backups'))
+        elif row.get('test') and row['test']['status'] == 'failed':
+            items.append(('critical', f'{name}’s restore test failed', row['test'].get('detail', ''), link, 'Open backups'))
+    for item in (backups_data or {}).get('unprotected', []):
+        items.append(('warning', f'{item.get("company") or item["project"]} has no offsite backups', 'Protect it from the Backups page.',
+                      '/backups', 'Open backups'))
     order = {'critical': 0, 'action': 1, 'warning': 2}
     return sorted(items, key=lambda item: order[item[0]])
 
@@ -247,8 +265,8 @@ def attention_list(items, limit=8, level=3):
 
 # Overview --------------------------------------------------------------------
 
-def overview(fleet, customers, promotions, ops):
-    items = attention(fleet, customers, promotions, ops)
+def overview(fleet, customers, promotions, ops, backups_data=None):
+    items = attention(fleet, customers, promotions, ops, backups_data)
     servers = fleet.get('servers', [])
     online = sum(row['presence'] == 'online' for row in servers)
     people = customers.get('customers', [])
@@ -784,17 +802,275 @@ def deployments(ops, customers_data):
                else empty('No deployments yet', 'Demos, promotions and releases appear here.')))
 
 
-def backups(data):
-    policies = ''.join(f'<tr><th scope="row">{esc(row["project"])}</th><td>{esc(row["server"])}</td><td>{esc(row["schedule"])}</td>'
-                       f'<td>{esc(", ".join(f"{k} {v}" for k, v in json.loads(row["retention"]).items()))}</td><td>{status("active" if row["enabled"] else "paused", "On" if row["enabled"] else "Off")}</td></tr>'
-                       for row in data.get('policies', []))
-    store = data.get('store', 'not configured')
-    return (f'''<section class="hero"><h1>Backups</h1><p class="lede">Production instances get a daily encrypted backup policy when they go live.</p></section>
-      <section class="panel"><h2>Offsite storage</h2><p>{status("warning" if store == "not configured" else "active", "Not configured" if store == "not configured" else "Configured")}
-      Encrypted offsite storage is not connected yet. Until it is, backups run on each server and are not protected from losing that server.
-      The deployment runbook explains how to add an S3-compatible bucket and an offline recovery key.</p></section>'''
-            + (f'<section class="band"><h2>Policies</h2><div class="scroll"><table><thead><tr><th scope="col">Project</th><th scope="col">Server</th><th scope="col">Schedule</th><th scope="col">Keeps</th><th scope="col">State</th></tr></thead><tbody>{policies}</tbody></table></div></section>'
-               if policies else empty('No backup policies yet', 'A policy is created automatically when a customer goes live.')))
+KIND_LABELS = {'scheduled': 'Scheduled', 'manual': 'Manual', 'pre-deploy': 'Before a deployment', 'pre-migration': 'Before a migration',
+               'pre-restore': 'Before a restore', 'pre-delete': 'Before deletion', 'controller': 'Controller'}
+
+
+def upcoming(epoch):
+    seconds = int(epoch) - now()
+    if seconds <= 60:
+        return 'due now'
+    if seconds < 3600:
+        return f'in {seconds // 60} min'
+    if seconds < 2 * 86400:
+        return f'in {seconds // 3600} h'
+    return f'in {seconds // 86400} days'
+
+
+def duration(seconds):
+    seconds = float(seconds or 0)
+    if seconds < 60:
+        return f'{seconds:.1f} s' if seconds < 10 else f'{round(seconds)} s'
+    return f'{int(seconds // 60)} min {round(seconds % 60)} s'
+
+
+def protection(row):
+    """One word for an instance's backup state, judged against its own schedule."""
+    policy, latest = row.get('policy') or {}, row.get('latest')
+    if not policy.get('enabled'):
+        return 'paused'
+    if policy.get('failures'):
+        return 'failing'
+    if not latest:
+        return 'setting up'
+    if now() - latest['created'] > 2 * policy.get('every', 86400) + 3600:
+        return 'overdue'
+    return 'protected'
+
+
+def since(epoch):
+    """Relative time that stays short for older points (when() switches to a full date after a day)."""
+    seconds = now() - int(epoch or 0)
+    if seconds < 3600:
+        return f'{max(1, seconds // 60)} min ago'
+    if seconds < 48 * 3600:
+        return f'{seconds // 3600} h ago'
+    return f'{seconds // 86400} days ago'
+
+
+def restore_word(test):
+    if not test:
+        return status('not tested', 'Not tested')
+    return status(test['status']) + f'<span class="cell-note">{esc(since(test["at"]))}</span>'
+
+
+def backups(data, token, operator):
+    if not data.get('configured'):
+        action = '<a class="button button-primary" href="/settings#backups">Connect the backup server</a>' if operator else ''
+        return ('<section class="hero"><h1>Backups</h1><p class="lede">Every customer CRM is backed up to the Synology over Tailscale, '
+                'into its own encrypted repository that its server can add to but never delete from.</p></section>'
+                + empty('The backup server is not connected', 'Install the Vlyntro backup server on the Synology, then add its '
+                        'addresses in Settings. The Synology runbook walks through it.', action))
+    rows = data.get('repositories', [])
+    states = [protection(row) for row in rows]
+    latest = max((row['latest']['created'] for row in rows if row.get('latest')), default=0)
+    upcoming_runs = [row['next_run'] for row in rows if row.get('next_run')]
+    failing = states.count('failing') + states.count('overdue')
+    untested = sum(1 for row in rows if not row.get('test') or row['test']['status'] != 'passed')
+    if failing:
+        headline = f'{failing} backup{"s need" if failing != 1 else " needs"} attention'
+    elif not rows:
+        headline = 'No CRM is protected yet'
+    else:
+        headline = f'{len(rows)} CRM{"s are" if len(rows) != 1 else " is"} protected'
+    parts = [f'Latest successful backup {when(latest)}.' if latest else 'No backup has completed yet.']
+    if upcoming_runs:
+        parts.append(f'Next scheduled {upcoming(min(upcoming_runs))}.')
+    if rows:
+        parts.append('Every CRM passed its latest restore test.' if not untested
+                     else f'{untested} without a passing restore test yet.')
+    usage = data.get('usage') or {}
+    storage = ''
+    if usage.get('total'):
+        used = usage['total'] - usage['free']
+        sizes = sorted(usage.get('repositories', {}).values(), reverse=True)
+        storage = ('<section class="panel storage"><h2>Synology storage</h2>'
+                   + charts.meter('Backup volume', used, usage['total'],
+                                  f'{size(used, 0)} used of {size(usage["total"], 0)}, {size(usage["free"], 0)} free')
+                   + f'<p class="muted">Measured {esc(when(usage.get("measured")))}. {len(sizes)} repositories, '
+                   + f'{esc(size(sum(sizes)))} in total.</p></section>')
+    items = []
+    for row, state in zip(rows, states):
+        point = row.get('latest')
+        policy = row.get('policy') or {}
+        name = row.get('company') or row['project']
+        facts = [('Latest backup', esc(since(point['created'])) if point else 'None yet'),
+                 ('Duration', esc(duration(point['seconds'])) if point else '—'),
+                 ('Recovery points', str(row['points'])),
+                 ('Repository size', esc(size(row['bytes']))),
+                 ('Next backup', esc(upcoming(row['next_run'])) if row.get('next_run') else 'Paused'),
+                 ('Restore test', restore_word(row.get('test')))]
+        dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
+        problem = (f'<p class="backup-problem">{esc(policy.get("detail", ""))}</p>'
+                   if state == 'failing' and policy.get('detail') else '')
+        items.append(f'<li class="backup-row"><div class="backup-name"><a href="/backups/{esc(row["server"])}/{esc(row["project"])}">'
+                     f'<strong>{esc(name)}</strong></a><span>{esc(row["project"])} on {esc(row["server"])}</span></div>{status(state)}'
+                     f'<dl class="backup-facts">{dl}</dl>{problem}</li>')
+    protected = (f'<section class="band"><h2>Protected CRMs</h2><ul class="backups">{"".join(items)}</ul></section>' if items else '')
+    unprotected = ''
+    if data.get('unprotected'):
+        lines = ''.join(
+            f'<li><div><strong>{esc(item.get("company") or item["project"])}</strong>'
+            f'<span class="muted"> {esc(item["project"])} on {esc(item["server"])}</span></div>'
+            + (form('backup-protect', token, {'server': item['server'], 'project': item['project']}, button('Protect now', 'secondary'), '/backups')
+               if operator else status('unprotected'))
+            + '</li>' for item in data['unprotected'])
+        unprotected = ('<section class="band"><h2>Not protected</h2><p>Production CRMs without offsite backups. New CRMs are protected '
+                       f'automatically; these predate it, or their server has no backup policy yet.</p><ul class="plain-list">{lines}</ul></section>')
+    point = (data.get('controller') or {}).get('latest')
+    when_text = f', most recently {when(point["created"])} ({size(point["bytes"])})' if point else ' once the backup server is reachable'
+    controller_actions = ''
+    if operator:
+        controller_actions = ('<div class="panel-actions">'
+                              + form('controller-backup-now', token, {}, button('Back up Deploy now', 'secondary'), '/backups')
+                              + form('controller-backup-reveal', token, {}, button('Show recovery credentials', 'quiet'), '/backups')
+                              + '</div>')
+    controller_panel = ('<section class="panel"><h2>Vlyntro Deploy itself</h2><p>Its database, identity and secrets are backed up to '
+                        f'their own repository{esc(when_text)}. Keep the recovery credentials in the password manager: they rebuild '
+                        f'Deploy if this server is lost.</p>{controller_actions}</section>')
+    activity = ''.join(f'<li><span class="activity-what">{esc(job["action"].replace("-", " ").capitalize())}: '
+                       f'{esc(job["project"].replace("backup:", "").replace(":", " "))} {status(job["status"])}</span>'
+                       f'<span class="activity-when">{esc(when(job["updated"]))}</span></li>' for job in data.get('jobs', [])[:10])
+    return (f'<section class="hero"><h1>{esc(headline)}</h1><p class="lede">{esc(" ".join(parts))}</p></section>'
+            + protected + unprotected + f'<div class="columns">{storage}{controller_panel}</div>'
+            + f'<section class="band"><h2>Recent backup activity</h2><ul class="activity">{activity or "<li>Nothing yet.</li>"}</ul></section>')
+
+
+def backup_detail(data, token, operator):
+    repository, policy = data['repository'], data.get('policy') or {}
+    instance = data.get('instance') or {}
+    server, project = repository['server'], repository['project']
+    name = instance.get('company') or project
+    back = f'/backups/{server}/{project}'
+    target = {'server': server, 'project': project}
+    points, tests = data.get('points', []), data.get('tests', [])
+    latest = points[0] if points else None
+    retention = json.loads(policy.get('retention') or '{}')
+    keeps = ', '.join(f'{value} {key}' for key, value in retention.items() if value) or 'Defaults'
+    actions = ''
+    if operator:
+        actions = ('<div class="hero-actions">' + form('backup-now', token, target, button('Back up now'), back)
+                   + (form('backup-test', token, target, button('Test the latest recovery point', 'secondary'), back) if points else '')
+                   + '</div>')
+    account = f'<code>{esc(repository["user"])}</code>' + (f', rotated {esc(when(repository["rotated"]))}' if repository.get('rotated') else '')
+    facts = [('Latest backup', esc(when(latest['created'])) + f' ({esc(duration(latest["seconds"]))})' if latest else 'None yet'),
+             ('Next backup', esc(upcoming(policy['last_run'] + policy['every'])) if policy.get('enabled') else 'Paused'),
+             ('Frequency', f'Every {policy.get("every", 86400) // 3600} hours'),
+             ('Keeps', esc(keeps)),
+             ('Restore test', restore_word(tests[0] if tests else None)),
+             ('Recovery points', str(len(points))),
+             ('Repository size', esc(size(sum(p['added'] for p in points)))),
+             ('NAS account', account)]
+    dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
+    tested = {}
+    for item in reversed(tests):
+        tested[item['backup']] = item
+    rows = []
+    for point in points:
+        manifest = json.loads(point.get('manifest') or '{}')
+        verdict = tested.get(point['snapshot'])
+        test_cell = status(verdict['status']) if verdict else '<span class="muted">Not tested</span>'
+        rows.append(f'<tr><th scope="row">{esc(when(point["created"]))}<span class="cell-note">{esc(KIND_LABELS.get(point["origin"], point["origin"]))}</span></th>'
+                    f'<td>{esc(size(point["added"]))}<span class="cell-note">of {esc(size(point["bytes"]))}</span></td>'
+                    f'<td>{esc(duration(point["seconds"]))}</td>'
+                    f'<td>{manifest.get("rows", 0):,} rows<span class="cell-note">{manifest.get("tables", 0)} tables, {point["files"]} files</span></td>'
+                    f'<td>{test_cell}</td><td><code>{esc(point["snapshot"][:8])}</code></td></tr>')
+    if rows:
+        table = ('<div class="scroll"><table class="points"><thead><tr><th scope="col">Recovery point</th><th scope="col">Added</th>'
+                 '<th scope="col">Duration</th><th scope="col">Contents</th><th scope="col">Restore test</th><th scope="col">ID</th></tr></thead>'
+                 f'<tbody>{"".join(rows)}</tbody></table></div>')
+    else:
+        table = empty('No recovery points yet', 'The first backup runs within a minute of protection.', level=3)
+    test_items = []
+    for item in tests[:5]:
+        checks = ''.join((f'<li class="check-ok"><span class="glyph" aria-hidden="true"></span><span class="sr-only">Passed: </span>'
+                          if c['ok'] else f'<li class="check-failed">{status("failed")} ')
+                         + f'{esc(c["check"].capitalize())}: {esc(c["detail"])}</li>' for c in item['checks'])
+        test_items.append(f'<li><p>{status(item["status"])} {esc(when(item["at"]))}, in {esc(duration(item["seconds"]))}, recovery point '
+                          f'<code>{esc(item["backup"][:8])}</code></p><ul class="checks-list">{checks}</ul></li>')
+    manage, chooser = '', ''
+    if operator:
+        options = [(p['snapshot'], f'{when(p["created"])}, {KIND_LABELS.get(p["origin"], p["origin"]).lower()} ({p["snapshot"][:8]})')
+                   for p in points]
+        if options:
+            chooser = form('backup-test', token, target, select('Recovery point to test', 'snapshot', options)
+                           + button('Test this recovery point', 'secondary'), back, 'inline-form test-chooser')
+        keep_fields = ''.join(field(label, f'keep_{key}', str(retention.get(key, 0)), 'number', attrs='min="0" max="400" inputmode="numeric"')
+                              for key, label in (('last', 'Latest'), ('daily', 'Daily'), ('weekly', 'Weekly'), ('monthly', 'Monthly')))
+        policy_form = form('backup-policy', token, target,
+                           '<div class="grid-2">'
+                           + field('Back up every (hours)', 'every_hours', str(policy.get('every', 86400) // 3600), 'number',
+                                   attrs='min="1" max="168" inputmode="numeric"')
+                           + field('Restore test every (days)', 'verify_days', str(policy.get('verify_every', 604800) // 86400), 'number',
+                                   attrs='min="1" max="90" inputmode="numeric"')
+                           + f'</div><fieldset class="choices"><legend>Keep</legend><div class="grid-4">{keep_fields}</div></fieldset>'
+                           + check('Pause scheduled backups', 'paused', not policy.get('enabled', 1),
+                                   'Recovery points before deployments and restores still run')
+                           + button('Save backup policy', 'secondary'), back, 'stack')
+        restore = ''
+        if options:
+            restore = form('backup-restore', token, target,
+                           select('Recovery point', 'snapshot', [('', 'Choose a recovery point')] + options, required=True)
+                           + phrase_field(f'RESTORE {project}@{server}', 'restore')
+                           + button('Restore this recovery point', 'danger'), back, 'stack')
+        targets = [(item['host'], item['label']) for item in data.get('targets', [])]
+        if targets and instance.get('id'):
+            recover = form('backup-recover', token, {'instance': instance['id']},
+                           select('Replacement server', 'target', [('', 'Choose an onboarded server')] + targets, required=True,
+                                  hint='The CRM comes up staged, with email and background jobs off until go-live.')
+                           + select('Recovery point', 'snapshot', [('latest', 'Latest')] + options)
+                           + field('Type RECOVER, the project and the replacement server, for example '
+                                   f'RECOVER {project}@new-server', 'confirmation', required=True, ident=True, attrs='autocomplete="off"')
+                           + button('Recover onto the replacement', 'danger'), back, 'stack')
+        else:
+            recover = '<p class="muted">Register and onboard a replacement server with backups enabled to recover onto it.</p>'
+        manage = (f'<section class="band"><h2>Backup policy</h2>{policy_form}</section>'
+                  '<details class="danger-zone" id="restore"><summary>Restore or recover</summary>'
+                  '<h3>Restore in place</h3><p>Replaces the CRM’s database and files with the chosen recovery point. Deploy takes a '
+                  f'recovery point of the current state first, so a restore can be undone. The CRM restarts.</p>{restore}'
+                  '<h3>Recover onto a replacement server</h3><p>For a lost or compromised server. The CRM is rebuilt from its backup with '
+                  'its original secrets, the repository moves to the replacement and the old server’s backup password stops working.</p>'
+                  f'{recover}</details>')
+    return (f'<section class="hero"><p class="crumb"><a href="/backups">Backups</a></p><h1>{esc(name)}</h1>'
+            f'<p class="lede">{esc(project)} on {esc(server)}. Encrypted in its own repository on the Synology; its server can add '
+            f'recovery points but never delete them.</p>{status(protection({"policy": policy, "latest": latest}))}{actions}</section>'
+            f'<section class="panel"><dl class="facts">{dl}</dl></section>'
+            f'<section class="band"><h2>Recovery points</h2>{table}</section>'
+            '<section class="band"><h2>Restore tests</h2><p>Each test restores into a throwaway database with no network, then compares every '
+            f'table’s row count with the counts recorded when the backup was taken.</p><ul class="tests">{"".join(test_items) or "<li>No restore test yet.</li>"}</ul>{chooser}</section>'
+            + manage)
+
+
+def backup_settings(data, token, operator):
+    values = data.get('settings', {})
+    connected = status('active' if data.get('configured') else 'not configured', 'Connected' if data.get('configured') else 'Not connected')
+    if not operator:
+        return f'<section class="band" id="backups"><h2>Backup server</h2><p>{connected}</p></section>'
+    retention = values.get('retention', {})
+    keep_fields = ''.join(field(label, f'keep_{key}', str(retention.get(key, 0)), 'number', attrs='min="0" max="400" inputmode="numeric"')
+                          for key, label in (('last', 'Latest'), ('daily', 'Daily'), ('weekly', 'Weekly'), ('monthly', 'Monthly')))
+    controls = ('<div class="grid-2">'
+                + field('Backup server address', 'servers_url', values.get('servers_url', ''), hint='Append-only listener, for example https://nas.tailnet.ts.net:8000',
+                        ident=True, attrs='inputmode="url"')
+                + field('Maintenance address', 'maintenance_url', values.get('maintenance_url', ''), hint='Port 8001, reachable from Deploy only',
+                        ident=True, attrs='inputmode="url"') + '</div><div class="grid-2">'
+                + field('Registrar address', 'registrar_url', values.get('registrar_url', ''), hint='Port 8002', ident=True, attrs='inputmode="url"')
+                + field('Restic image', 'restic_image', values.get('restic_image', ''), hint='Pinned by digest', ident=True) + '</div><div class="grid-2">'
+                + field('Back up every (hours)', 'every_hours', str(values.get('every', 86400) // 3600), 'number', attrs='min="1" max="168" inputmode="numeric"')
+                + field('Restore test every (days)', 'verify_days', str(values.get('verify_every', 604800) // 86400), 'number',
+                        attrs='min="1" max="90" inputmode="numeric"')
+                + f'</div><fieldset class="choices"><legend>Default retention</legend><div class="grid-4">{keep_fields}</div></fieldset>'
+                + field('Failure notifications', 'webhook_url', values.get('webhook_url', ''), hint='A Slack or Teams incoming webhook, or an email relay (https)',
+                        ident=True, attrs='inputmode="url"')
+                + '<div class="grid-2">'
+                + field('Secondary copy (optional)', 'secondary', values.get('secondary', ''), hint='s3:https://host/bucket, ideally with object lock', ident=True)
+                + field('Secondary access key', 'secondary_access_key', '', hint='Leave empty to keep the saved key', ident=True, attrs='autocomplete="off"')
+                + '</div>'
+                + field('Secondary secret key', 'secondary_secret_key', '', 'password', 'Sealed; Deploy cannot show it again', attrs='autocomplete="off"')
+                + button('Save backup settings', 'secondary'))
+    return (f'<section class="band" id="backups"><h2>Backup server</h2><p>{connected} Before connecting, copy Deploy’s key into the backup '
+            f'server’s <code>config/controller.pub</code>:</p><pre class="public-key">{esc(data.get("controller_key", ""))}</pre>'
+            + form('backup-settings', token, {}, controls, '/settings', 'stack') + '</section>')
 
 
 def alerts(items):

@@ -45,11 +45,12 @@ jobs:
       - run: python3 -m venv "$RUNNER_TEMP/deploy-venv"
       - run: >-
           "$RUNNER_TEMP/deploy-venv/bin/pip" install -r requirements.txt
-      - name: Demo, sale, VPS bootstrap over SSH and promotion on disposable containers
-        run: >-
-          sudo -E "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-demo-to-production.py
       - name: Build the Deploy image without publishing it
         run: docker build --quiet --tag vlyntro-deploy:ci .
+      # Root is needed to own the agent policy; HOME=/root keeps root's Docker state out of the runner's home.
+      - name: Demo, sale, VPS bootstrap over SSH and promotion on disposable containers
+        run: >-
+          sudo -E env HOME=/root "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-demo-to-production.py
 
   mac-studio:
     name: Mac Studio Linux ARM64

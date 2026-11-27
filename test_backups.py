@@ -81,6 +81,45 @@ class RegistrarTests(unittest.TestCase):
                 self.call('ensure-user', user=user, password=password)
 
 
+    def test_an_idle_connection_does_not_block_the_tls_registrar(self):
+        """Review finding 7: the TLS handshake used to run in the accept loop with no timeout."""
+        import datetime as clock
+        import socket
+        import ssl
+        import threading
+        import urllib.request
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'localhost')])
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(clock.datetime.now(clock.timezone.utc))
+                .not_valid_after(clock.datetime.now(clock.timezone.utc) + clock.timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost')]), critical=False).sign(key, hashes.SHA256()))
+        cert_file, key_file = self.root / 'server.crt', self.root / 'server.key'
+        cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        server = backup_registrar.QuietServer(('127.0.0.1', 0), backup_registrar.handler_for(self.registrar))
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.load_cert_chain(cert_file, key_file)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        idle = socket.create_connection(('127.0.0.1', server.server_address[1]))
+        self.addCleanup(idle.close)
+        body = json.dumps(backup_registrar.sign_request(self.controller, 'health', {})).encode()
+        client = ssl.create_default_context(cafile=str(cert_file))
+        request = urllib.request.Request(f'https://localhost:{server.server_address[1]}/v1/registrar', data=body,
+                                         headers={'Content-Type': 'application/json'})
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=client), urllib.request.ProxyHandler({}))
+        started = time.monotonic()
+        with opener.open(request, timeout=5) as reply:
+            self.assertEqual(json.load(reply)['result']['ok'], True)
+        self.assertLess(time.monotonic() - started, 5)
+
+
 class RetentionTests(unittest.TestCase):
     def test_keeps_by_rule_using_controller_time_and_always_keeps_the_last_verified_point(self):
         at = int(dt.datetime(2026, 11, 27, 12, tzinfo=dt.timezone.utc).timestamp())
@@ -116,6 +155,12 @@ class AgentTests(unittest.TestCase):
             counter.write(stream[index:index + 7])
         self.assertEqual(counter.counts, {'public.customers': 2, 'public.Order Items': 1, 'public.empty': 0})
 
+    def test_restores_need_an_explicit_recovery_point(self):
+        for value in ('latest', '', 'abc', 'f' * 63):
+            with self.subTest(value), self.assertRaisesRegex(ControlError, 'full ID'):
+                backup_agent.snapshot_of({'args': {'snapshot': value}})
+        self.assertEqual(backup_agent.snapshot_of({'args': {'snapshot': 'f' * 64}}), 'f' * 64)
+
     def test_policy_section_and_endpoint_pinning(self):
         image = 'restic/restic@sha256:' + 'a' * 64
         for section, message in (({'restic_image': 'restic/restic:latest', 'endpoints': ['https://nas.example.ts.net:8000']}, 'pinned'),
@@ -133,7 +178,12 @@ class AgentTests(unittest.TestCase):
         good = f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/r-a/repo'
         self.assertEqual(backup_agent.credentials(agent, command(good), section)[0], good)
         for repository in (f'rest:https://r-a:{PASSWORD}@attacker.example:8000/r-a/repo', 's3:https://bucket/x',
-                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/../r-b/repo'):
+                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/../r-b/repo',
+                           # Review finding 1: a fragment or query hides the real host from a naive check.
+                           f'rest:https://attacker.example#:{PASSWORD}@nas.example.ts.net:8000/r-a/repo',
+                           f'rest:https://attacker.example?:{PASSWORD}@nas.example.ts.net:8000/r-a/repo',
+                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/r-b/repo',
+                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net%2eattacker.example:8000/r-a/repo'):
             with self.subTest(repository), self.assertRaises(ControlError):
                 backup_agent.credentials(agent, command(repository), section)
 
@@ -149,6 +199,12 @@ class NotifyTests(unittest.TestCase):
             notify.clear(h.executor.store, 'backup-failed:a/b')
             self.assertEqual(notify.notify(h.executor.store, settings, 'backup-failed:a/b', 'critical', 'Again'), 'sent')
         self.assertEqual(notify.notify(h.executor.store, {}, 'other', 'warning', 'No URL'), 'not configured')
+        with patch('notify.deliver', return_value=False):
+            self.assertEqual(notify.notify(h.executor.store, settings, 'flaky', 'critical', 'x', now=1000), 'failed')
+            self.assertEqual(notify.notify(h.executor.store, settings, 'flaky', 'critical', 'x', now=1300), 'throttled')
+            self.assertEqual(notify.notify(h.executor.store, settings, 'flaky', 'critical', 'x', now=1700), 'failed',
+                             'a failed delivery is retried after ten minutes, not silenced for six hours')
+        self.assertEqual(notify.slack_text('<!channel> <https://evil|ok> & co'), '&lt;!channel&gt; &lt;https://evil|ok&gt; &amp; co')
         self.assertEqual(sent[0][1]['severity'], 'critical')
         body, stamp = b'{"event":"x"}', 1_800_000_000
         header = notify.signature('secret', stamp, body)
@@ -191,9 +247,11 @@ class ControllerTests(unittest.TestCase):
         build = self.h.executor.job_actions['go-live']['build']
         row = {'id': 'j' * 32, 'server': 'alpha-vps', 'project': 'crm-alpha', 'action': 'go-live'}
         with self.h.executor.store.connection() as db:
-            self.assertNotIn('recovery_point', build(self.h.executor, db, row, {}))
+            unprotected = build(self.h.executor, db, {**row, 'project': 'crm-other'}, {})
+        self.assertNotIn('recovery_point', unprotected)
         with self.h.executor.store.connection(write=True) as db:
             backups.ensure_policy(db, 'alpha-vps', 'crm-alpha', backups.settings(self.h.executor))
+            db.execute("UPDATE backup_policies SET enabled=0")  # Review finding 8: pausing must not drop safety points.
         with self.h.executor.store.connection() as db:
             built = build(self.h.executor, db, row, {})
             preview = self.h.executor.job_actions['job']['build'](self.h.executor, db, {**row, 'action': 'job'},
@@ -203,6 +261,18 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(opened['repository'], f'rest:https://r-alpha:{PASSWORD}@nas.example.ts.net:8000/r-alpha/repo')
         with self.assertRaises(Exception):
             __import__('instances').opened(self.agent, built['recovery_point'], {'job': 'k' * 32, 'purpose': 'repository'})
+
+    def test_server_reported_values_are_validated(self):
+        with self.h.executor.store.connection(write=True) as db:
+            backups.record_point(db, 'alpha-vps', 'crm-alpha', 'j', 'bogus', {'snapshot': 'a' * 64, 'tables': '<form>', 'rows': 'x',
+                                                                           'bytes': -5, 'seconds': 'NaN?', 'files': 10 ** 30})
+            backups.record_point(db, 'alpha-vps', 'crm-alpha', 'j', 'manual', {'snapshot': 'latest'})
+            row = dict(db.execute('SELECT * FROM backups').fetchone())
+            self.assertEqual(db.execute('SELECT count(*) FROM backups').fetchone()[0], 1)
+        self.assertEqual((row['origin'], row['bytes'], row['seconds']), ('manual', 0, 0.0))
+        self.assertEqual(json.loads(row['manifest']), {'tables': 0, 'rows': 0})
+        self.assertEqual(backups.maintenance_due({'last_prune': 0, 'last_check': 0}, 10 ** 9), (True, True))
+        self.assertEqual(backups.maintenance_due({'last_prune': 10 ** 9 - 86400, 'last_check': 10 ** 9 - 8 * 86400}, 10 ** 9), (False, True))
 
     def test_restore_and_recovery_need_the_exact_phrase(self):
         self.configure()
@@ -227,7 +297,7 @@ class SchemaTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 schema.migrate(db)
                 schema.migrate(db)
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 4)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 5)
                 columns = {row[1] for row in db.execute('PRAGMA table_info(backups)')}
                 self.assertTrue({'snapshot', 'seconds', 'forgotten', 'copied'} <= columns)
                 self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_repositories'").fetchone())

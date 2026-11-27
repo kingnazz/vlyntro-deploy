@@ -13,6 +13,8 @@ services:
     volumes:
       - ${BACKUP_SHARE:-/volume1/vlyntro-backups}/repositories:/data
       - ${BACKUP_SHARE:-/volume1/vlyntro-backups}/config:/config
+      # The pinned controller key is read-only, outside the folder the server itself writes to.
+      - ${BACKUP_SHARE:-/volume1/vlyntro-backups}/trust:/trust:ro
       - ${CERT_DIR:-/volume1/vlyntro-backups/tls}:/tls:ro
     command: ["--config", "/config", "--data", "/data", "--tls-cert", "/tls/server.crt", "--tls-key", "/tls/server.key"]
     read_only: true
@@ -21,6 +23,6 @@ services:
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     security_opt: [no-new-privileges:true]
     mem_limit: 512m
-    pids_limit: 64
+    pids_limit: 256
     logging:
       options: {max-size: "10m", max-file: "3"}

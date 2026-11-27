@@ -185,7 +185,7 @@ def destination(route, fields, result):
     if route == 'template-register':
         return '/settings?ok=template'
     if route.startswith('backup-') or route.startswith('controller-backup'):
-        target = f'/backups/{fields["server"]}/{fields["project"]}' if fields.get('server') and fields.get('project') else back
+        target = f'/backups/{fields["server"]}/{fields["project"]}' if fields.get('server') and fields.get('project') else (fields.get('back') or '/backups')
         key = {'backup-now': 'backup-queued', 'backup-test': 'test-queued', 'backup-restore': 'restore-queued',
                'backup-protect': 'protecting', 'backup-recover': 'recovery-queued', 'controller-backup-now': 'backup-queued'}.get(route, 'saved')
         return f'{target if route != "backup-settings" else "/settings"}?ok={key}' + ('#backups' if route == 'backup-settings' else '')

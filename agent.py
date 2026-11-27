@@ -391,10 +391,10 @@ class Agent:
                     return self.report(command, seen['status'], seen['detail'], json.loads(seen['result']))
                 return self.finish(command, 'needs review', 'The agent restarted during this command. Check the workload.')
             self.report(command, 'started')
+            point = None
             try:
                 policy = self.policy()
                 rule = permitted(policy, command['project'], command['action'])
-                point = None
                 if command['args'].get('recovery_point'):
                     import backup_agent
                     # A recovery point first; if it cannot be taken, the change does not happen.
@@ -412,6 +412,9 @@ class Agent:
                 status, detail, result = 'failed', 'Command rejected: ' + str(error)[:200], {}
             except Exception:
                 status, detail, result = 'needs review', 'The agent could not verify the outcome. Check the workload.', {}
+            if point and 'recovery_point' not in result:
+                # The action failed after its safety point was taken: report the point so it can be restored.
+                result = {'recovery_point': {key: value for key, value in point.items() if key != 'detail'}}
             self.finish(command, status, detail, result)
             if command['action'] in ('provision', 'teardown', 'route', 'go-live'):
                 self.refresh = True  # Report the changed project set now rather than at the next interval.
@@ -423,6 +426,11 @@ class Agent:
         self.report(command, status, detail, result)
 
     def run(self, stop, telemetry_every=60, poll_every=5):
+        try:
+            import backup_agent
+            backup_agent.sweep(self)
+        except OSError as error:
+            print(f'agent: could not clear old backup workspaces: {error}', flush=True)
         last = 0
         while not stop.is_set():
             try:

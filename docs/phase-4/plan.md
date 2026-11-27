@@ -58,12 +58,13 @@ socket.
 | Manual backup and restore | Built | Console and `backup-now`, `backup-restore` routes |
 | Automated isolated restore testing | Built | Scheduled; database restored with no network, every table count compared |
 | Pre-deployment and pre-migration recovery points | Built | go-live, resources, route, export, import, transfer-in, teardown, restore |
-| Full recovery onto a new server | Built | `backup-recover`; credentials rotated afterwards |
+| Full recovery onto a new server | Built | `backup-recover`; the old server is cut off before the replacement starts |
 | Controller self-backup and disaster recovery | Built | Daily self-backup; `python backups.py restore-controller` |
 | Separate privileged maintenance credentials | Built | Maintenance listener with its own account, controller only |
 | Optional secondary S3-compatible destination | Built | `restic copy` by the controller; tested against moto's S3 API |
 | Backup management interface | Built | Backups overview and instance pages, desktop and iPhone |
 | Synology runbook | Written | Steps marked **[verify]** depend on the NAS model and DSM version |
+| Independent security review | 12 findings fixed | [Phase 4 security review](security-review.md) |
 
 Not covered: the live audit of the existing ArcSales backups (needs the SSH connection), real Tailscale and
 Synology hardware, and adopting ArcSales (not yet a package; see the

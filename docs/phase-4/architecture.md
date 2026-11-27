@@ -85,4 +85,7 @@ customer server (agent, tag:vlyntro-server)        Synology (tag:vlyntro-backup)
    - it runs migrations;
    - it starts with activation `staged`, so outbound email and background jobs stay off until go-live is
      approved.
-3. The repository and policy move to the new server, and the account password is rotated.
+3. Before the replacement is dispatched, the account's NAS password is rotated, so the old server is cut off
+   whatever it does next. Only a recovery point Deploy recorded can be chosen; the default is the newest
+   one that passed a restore test. Afterwards, a persisted hand-over job moves the repository, policy,
+   recovery points and restore tests to the new server.

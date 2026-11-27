@@ -194,6 +194,12 @@ PHASE_4 = [
 ]
 
 
+PHASE_5 = [
+    "ALTER TABLE backup_policies ADD COLUMN last_prune INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE backup_policies ADD COLUMN last_check INTEGER NOT NULL DEFAULT 0",
+]
+
+
 def _apply(db, statements):
     for statement in statements:
         if 'ADD COLUMN' in statement:
@@ -229,6 +235,9 @@ def migrate(db):
     if db.execute('PRAGMA user_version').fetchone()[0] < 4:
         _apply(db, PHASE_4)
         db.execute('PRAGMA user_version=4')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 5:
+        _apply(db, PHASE_5)
+        db.execute('PRAGMA user_version=5')
 
 
 def verify_chain(db):

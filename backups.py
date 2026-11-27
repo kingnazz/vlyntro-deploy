@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,7 +46,7 @@ SECRET_NAMES = ('maintenance_password', 'webhook_secret', 'secondary_access_key'
 URL = re.compile(r'https?://[a-z0-9.-]+(?::\d{1,5})?')
 SECONDARY = re.compile(r's3:https?://[a-z0-9.-]+(?::\d{1,5})?/[a-z0-9.-]{3,63}(?:/[a-z0-9-]+)*')
 REMOTE = {'backup-offsite': 3600, 'restore-test': 3600, 'restore-offsite': 3600}
-CONTROLLER_JOBS = ('backup-setup', 'backup-maintenance', 'controller-backup', 'backup-replicate', 'backup-rotate')
+CONTROLLER_JOBS = ('backup-setup', 'backup-maintenance', 'controller-backup', 'backup-replicate', 'backup-rotate', 'backup-adopt')
 PROTECTED = ('go-live', 'resources', 'route', 'job', 'transfer-in', 'teardown')
 CONTROLLER_PROJECT = 'vlyntro-deploy-controller'
 
@@ -137,19 +138,24 @@ def with_credentials(base, user, password, path):
 
 # NAS registrar ----------------------------------------------------------------------------------
 
+REGISTRAR_LOCK = threading.Lock()
+
+
 def registrar(executor, operation, **args):
+    """One request at a time: the registrar requires strictly increasing sequence numbers."""
     url = settings(executor)['registrar_url'].rstrip('/') + '/v1/registrar'
-    body = json.dumps(backup_registrar.sign_request(executor.fleet.identity, operation, args)).encode()
-    request = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            reply = json.load(response)
-    except urllib.error.HTTPError as error:
-        with error:
-            reply = json.load(error) if error.headers.get('Content-Type', '').startswith('application/json') else {}
-        raise ControlError('The backup server refused the request: ' + str(reply.get('error', error.code)))
-    except (urllib.error.URLError, OSError, ValueError) as error:
-        raise ControlError('The backup server is unreachable') from error
+    with REGISTRAR_LOCK:
+        body = json.dumps(backup_registrar.sign_request(executor.fleet.identity, operation, args)).encode()
+        request = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                reply = json.load(response)
+        except urllib.error.HTTPError as error:
+            with error:
+                reply = json.load(error) if error.headers.get('Content-Type', '').startswith('application/json') else {}
+            raise ControlError('The backup server refused the request: ' + str(reply.get('error', error.code)))
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise ControlError('The backup server is unreachable') from error
     return reply['result']
 
 
@@ -262,15 +268,29 @@ def recovery_points(executor, server, project, include_forgotten=False):
     return [dict(row) for row in rows]
 
 
+def count(value, high=1 << 50):
+    try:
+        return max(0, min(int(value), high))
+    except (TypeError, ValueError):
+        return 0
+
+
 def record_point(db, server, project, job, origin, result, location='primary'):
+    """Everything here was reported by a server, so every value is checked and coerced before storing."""
     point = result.get('recovery_point', result)
-    if not point.get('snapshot'):
+    if not isinstance(point, dict) or not re.fullmatch(r'[a-f0-9]{64}', str(point.get('snapshot', ''))):
         return
+    origin = origin if origin in ('scheduled', 'manual', 'pre-deploy', 'pre-migration', 'pre-restore', 'pre-delete', 'controller') \
+        else 'manual'
+    try:
+        seconds = max(0.0, min(float(point.get('seconds', 0)), 86400.0 * 7))
+    except (TypeError, ValueError):
+        seconds = 0.0
     db.execute('INSERT OR IGNORE INTO backups (id, server, project, created, status, bytes, manifest, location, origin, job, '
                'snapshot, seconds, added, files) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-               (secrets.token_hex(8), server, project, now(), 'succeeded', int(point.get('bytes', 0)),
-                json.dumps({'tables': point.get('tables', 0), 'rows': point.get('rows', 0)}), location, origin, job,
-                point['snapshot'], float(point.get('seconds', 0)), int(point.get('added', 0)), int(point.get('files', 0))))
+               (secrets.token_hex(8), server, project, now(), 'succeeded', count(point.get('bytes')),
+                json.dumps({'tables': count(point.get('tables'), 100000), 'rows': count(point.get('rows'))}), location, origin, job,
+                point['snapshot'], seconds, count(point.get('added')), count(point.get('files'))))
 
 
 # Work that must not run inside a job hook's write transaction (network calls, new jobs) ---------
@@ -293,6 +313,19 @@ def drain(executor):
 
 def enqueue(executor, server, project, action, args, detail, actor='system:backup'):
     return executor.store.enqueue(actor, server, project, action, args, detail)
+
+
+def enqueue_in(db, server, project, action, args, detail, actor='system:backup'):
+    """Queue a job inside the caller's transaction (job hooks hold a write transaction already)."""
+    import executor as executor_module
+    job = secrets.token_hex(16)
+    try:
+        db.execute('INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server, args) '
+                   "VALUES (?,?,?,?,'queued',?,?,?,?,?)", (job, actor, project, action, now(), now(), detail, server, json.dumps(args)))
+    except sqlite3.IntegrityError:
+        return None
+    executor_module.Store.record(db, {'id': job, 'actor': actor, 'server': server, 'project': project, 'action': action}, 'queued', detail)
+    return job
 
 
 # Job hooks --------------------------------------------------------------------------------------
@@ -322,10 +355,9 @@ def protect(previous):
             args = previous(executor, db, row, args)
         if row['action'] == 'job' and (args.get('name') not in ('export', 'import') or args.get('dry_run')):
             return args
-        policy = db.execute('SELECT enabled FROM backup_policies WHERE server=? AND project=?',
-                            (row['server'], row['project'])).fetchone()
+        # Pausing a policy stops scheduled backups only; changes are still protected.
         repository = _repository(db, row['server'], row['project'])
-        if policy and policy['enabled'] and repository:
+        if repository:
             args = {**args, 'recovery_point': agent_credentials(executor, repository, row['server'], row['id'])}
         return args
     return build
@@ -351,12 +383,14 @@ def backup_finished(db, job, status, payload):
 def restore_test_finished(db, job, status, payload):
     server, project = job['server'], job['project']
     args = json.loads(job['args'] or '{}')
-    snapshot = payload.get('snapshot') or args.get('snapshot', '')
-    detail = payload.get('detail') or (db.execute('SELECT detail FROM jobs WHERE id=?', (job['id'],)).fetchone() or [''])[0]
-    passed = status == 'succeeded' and payload.get('passed') is True
+    snapshot = args.get('snapshot', '')  # What the controller asked to test, not what the server says it tested.
+    detail = str(payload.get('detail') or (db.execute('SELECT detail FROM jobs WHERE id=?', (job['id'],)).fetchone() or [''])[0])[:300]
+    checks = [{'check': str(item.get('check', ''))[:120], 'ok': item.get('ok') is True, 'detail': str(item.get('detail', ''))[:200]}
+              for item in (payload.get('checks') if isinstance(payload.get('checks'), list) else [])[:20] if isinstance(item, dict)]
+    passed = status == 'succeeded' and payload.get('passed') is True and bool(checks) and all(item['ok'] for item in checks)
     db.execute('INSERT INTO restore_tests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                (secrets.token_hex(8), snapshot, server, project, 'isolated', now(), 'passed' if passed else 'failed',
-                float(payload.get('seconds', 0)), detail, json.dumps(payload.get('checks', [])), job['id']))
+                float(count(payload.get('seconds'), 86400)), detail, json.dumps(checks), job['id']))
     db.execute('UPDATE backups SET verified=?, verify_status=? WHERE server=? AND project=? AND snapshot=?',
                (now(), 'passed' if passed else 'failed', server, project, snapshot))
     db.execute('UPDATE backup_policies SET last_verify=? WHERE server=? AND project=?', (now(), server, project))
@@ -378,17 +412,23 @@ def observe(db, job, status, payload):
         later(lambda executor: alert(executor, f'{job["action"]}:{job["project"]}', 'critical',
                                      f'{job["action"].replace("-", " ").capitalize()} failed', detail))
         return
-    if status == 'succeeded' and isinstance(payload, dict) and payload.get('recovery_point'):
+    if isinstance(payload, dict) and isinstance(payload.get('recovery_point'), dict):
+        # Recorded whatever the action's outcome: a failed restore's safety point is what gets you back.
         point = payload['recovery_point']
         record_point(db, job['server'], job['project'], job['id'], point.get('kind', 'pre-deploy'), point)
     if job['action'] == 'provision' and status == 'succeeded':
         args = json.loads(job['args'] or '{}')
         server, project = job['server'], job['project']
         if args.get('restore'):
-            later(lambda executor: recovered(executor, server, project, args.get('recovered_from', '')))
+            # Persisted in the same transaction, so a restart cannot lose the hand-over.
+            enqueue_in(db, 'controller', f'backup:{server}:{project}', 'backup-adopt',
+                       {'server': server, 'project': project, 'previous': args.get('recovered_from', '')},
+                       f'Moving {project}’s backups to {server}')
             return
         profile = (args.get('instance') or {}).get('profile')
         later(lambda executor: auto_protect(executor, server, project, profile))
+        # Recorded now as well, so a restart before the deferred step still leaves the CRM visibly unprotected
+        # (the Backups page lists it with a Protect button) rather than silently forgotten.
 
 
 def auto_protect(executor, server, project, profile):
@@ -444,15 +484,19 @@ def maintenance_job(executor, row):
     targets = sorted(forget & present)
     if targets:
         restic(url, password, ['forget', *targets])
-    weekly = now() - int(policy.get('last_maintenance') or 0) > 6 * 86400
-    if targets and weekly:
+    prune_due, check_due = maintenance_due(policy)
+    if prune_due:
         restic(url, password, ['prune', '--max-unused', '10%'], timeout=6 * 3600)
-    if weekly:
+    if check_due:
         restic(url, password, ['check', '--read-data-subset=5%'], timeout=6 * 3600)
     with executor.store.connection(write=True) as db:
         for snapshot in targets + missing:
             db.execute('UPDATE backups SET forgotten=? WHERE server=? AND project=? AND snapshot=?', (now(), server, project, snapshot))
         db.execute('UPDATE backup_policies SET last_maintenance=? WHERE server=? AND project=?', (now(), server, project))
+        if prune_due:
+            db.execute('UPDATE backup_policies SET last_prune=? WHERE server=? AND project=?', (now(), server, project))
+        if check_due:
+            db.execute('UPDATE backup_policies SET last_check=? WHERE server=? AND project=?', (now(), server, project))
     # After recording removals, so copies of removed points leave the secondary in the same run.
     copied = replicate(executor, repository, password) if values['secondary'] else None
     if unexpected:
@@ -464,6 +508,12 @@ def maintenance_job(executor, row):
     return {'kept': len(known) - len(targets), 'forgotten': len(targets), 'unexpected': len(unexpected), 'missing': len(missing),
             'copied': copied, 'detail': f'Kept {len(known) - len(targets)}, removed {len(targets)}, {len(unexpected)} unexpected'
                                        + (f', {copied} copied offsite' if copied is not None else '')}
+
+
+def maintenance_due(policy, at=None):
+    """Prune and check run weekly on their own clocks; retention runs at every maintenance."""
+    at = at if at is not None else now()
+    return at - int(policy.get('last_prune') or 0) >= 7 * 86400, at - int(policy.get('last_check') or 0) >= 7 * 86400
 
 
 def secondary_env(executor):
@@ -497,15 +547,19 @@ def replicate(executor, repository, password):
     return len(copies) - len(stale)
 
 
-def rotate_job(executor, row):
-    """New NAS password for a repository: the previous server's copy stops working at once."""
-    args = json.loads(row['args'])
-    repository = repository_row(executor, args['server'], args['project'])
+def rotate(executor, repository):
+    """New NAS password for a repository: every copy of the previous one stops working at once."""
     password = token()
     registrar(executor, 'ensure-user', user=repository['user'], password=password)
     with executor.store.connection(write=True) as db:
         db.execute('UPDATE backup_repositories SET rest_secret=?, rotated=? WHERE user=?',
                    (seal(executor, password, 'rest:' + repository['user']), now(), repository['user']))
+
+
+def rotate_job(executor, row):
+    args = json.loads(row['args'])
+    repository = repository_row(executor, args['server'], args['project'])
+    rotate(executor, repository)
     return {'detail': f'NAS credentials rotated for {repository["user"]}'}
 
 
@@ -608,9 +662,17 @@ def recover(executor, actor, request):
     capabilities = executor.fleet.capabilities(target)
     if not capabilities.get('packages') or not capabilities.get('backup'):
         raise ControlError('The target server must be onboarded with packaged instances and backups enabled')
-    snapshot = lifecycle.text(request, 'snapshot', 64) or 'latest'
-    if snapshot != 'latest' and snapshot not in {p['snapshot'] for p in recovery_points(executor, instance['server'], instance['project'])}:
-        raise ControlError('Unknown recovery point')
+    points = recovery_points(executor, instance['server'], instance['project'])
+    verified = next((p['snapshot'] for p in points if p.get('verify_status') == 'passed'), None)
+    snapshot = lifecycle.text(request, 'snapshot', 64) or verified or (points[0]['snapshot'] if points else '')
+    if snapshot not in {p['snapshot'] for p in points}:
+        raise ControlError('Choose a recovery point Deploy recorded; it never restores an unrecorded snapshot')
+    with executor.store.connection() as db:
+        if db.execute('SELECT 1 FROM instances WHERE server=? AND project=?', (target, instance['project'])).fetchone():
+            raise ControlError(f'{target} already has {instance["project"]}; a recovery may already be running')
+    # Cut the old server off first: from here on its NAS password no longer works, whatever it does next.
+    rotate(executor, repository)
+    repository = repository_row(executor, instance['server'], instance['project'])
     manifest = lifecycle.template(executor, instance['template'], instance['version'])
     spec = package.check_instance(manifest, {'profile': 'production', 'project': instance['project'], 'activation': 'staged',
                                              'branding': instance['spec'].get('branding', {}),
@@ -634,15 +696,17 @@ def recover(executor, actor, request):
     return {'instance': new_id, 'job': job}
 
 
-def recovered(executor, server, project, previous):
-    """After a recovery: the repository follows the instance, and the old server's NAS password is rotated."""
+def adopt_job(executor, row):
+    """After a recovery: the repository, policy and history follow the instance to its new server."""
+    args = json.loads(row['args'])
+    server, project, previous = args['server'], args['project'], args['previous']
     with executor.store.connection(write=True) as db:
-        db.execute('UPDATE backup_repositories SET server=? WHERE server=? AND project=?', (server, previous, project))
-        db.execute('UPDATE backup_policies SET server=? WHERE server=? AND project=?', (server, previous, project))
+        for table in ('backup_repositories', 'backup_policies', 'backups', 'restore_tests'):
+            db.execute(f'UPDATE {table} SET server=? WHERE server=? AND project=?', (server, previous, project))
         db.execute("UPDATE instances SET status='replaced', updated=? WHERE server=? AND project=? AND status IN ('active','staged','suspended')",
                    (now(), previous, project))
-    enqueue(executor, 'controller', f'backup:{server}:{project}', 'backup-rotate', {'server': server, 'project': project},
-            f'Rotating NAS credentials after recovering {project}')
+        lifecycle.audit(executor, db, row['actor'], server, project, 'recovery', 'completed', f'Backups moved from {previous}')
+    return {'detail': f'Backups, policy and recovery points moved from {previous} to {server}'}
 
 
 # Scheduler --------------------------------------------------------------------------------------
@@ -686,6 +750,11 @@ def refresh_usage(executor, force=False):
     notify.clear(executor.store, 'backup-server-unreachable')
     with executor.store.connection(write=True) as db:
         db.execute("INSERT OR REPLACE INTO settings VALUES ('backups.usage', ?)", (json.dumps(usage),))
+    sizes = usage.get('repositories') or {}
+    for user, size in sizes.items():
+        if usage.get('total') and size > 0.25 * usage['total']:
+            alert(executor, f'repository-size:{user}', 'warning', f'Repository {user} uses {round(100 * size / usage["total"])}% '
+                  'of the backup volume', 'A single server is filling the shared volume. Check it for runaway data or abuse.')
     used = 1 - usage['free'] / usage['total'] if usage.get('total') else 0
     if used >= settings(executor)['storage_warn']:
         alert(executor, 'backup-storage', 'warning', f'Backup storage is {round(used * 100)}% full',
@@ -915,7 +984,8 @@ def install(executor, state_dir):
         spec = executor.job_actions.setdefault(action, {})
         spec['build'] = protect(spec.get('build'))
     controller = {'backup-setup': setup_job, 'backup-maintenance': maintenance_job, 'controller-backup': controller_backup_job,
-                  'backup-replicate': lambda executor, row: {'detail': 'Copied during maintenance'}, 'backup-rotate': rotate_job}
+                  'backup-replicate': lambda executor, row: {'detail': 'Copied during maintenance'}, 'backup-rotate': rotate_job,
+                  'backup-adopt': adopt_job}
     for action, function in controller.items():
         executor.job_actions[action] = {'controller': function}
     original = executor.remote_actions

@@ -48,7 +48,7 @@ coexists with the backups ArcSales already sends to this NAS. Leave that existin
    and size it to what the NAS can spare for Vlyntro, for example 2 TB. Deploy warns at 80% use.
 5. **Permissions:** no user or group gets read or write over the network. The container reaches the folder
    through Container Manager, not through file services.
-6. In **File Station**, create three sub-folders: `repositories`, `config` and `tls`.
+6. In **File Station**, create four sub-folders: `repositories`, `config`, `trust` and `tls`.
 
 Check: from a laptop on the LAN, the folder is not visible over SMB, and **Control Panel → Shared Folder**
 shows the quota and data checksum.
@@ -143,7 +143,7 @@ Check: `/volume1/vlyntro-backups/tls/` holds both files, and the key is readable
 ## 5. Install the backup server (approval)
 
 1. In Deploy, **Settings → Backup server**, copy the controller key and save it as
-   `/volume1/vlyntro-backups/config/controller.pub` (File Station → upload, or SSH). The registrar only
+   `/volume1/vlyntro-backups/trust/controller.pub` (File Station → upload, or SSH). It is mounted read-only. The registrar only
    accepts requests signed by this key.
 2. Copy `ops/synology/compose.yaml` into `/volume1/docker/vlyntro-backup/` and create a `.env` next to it:
 

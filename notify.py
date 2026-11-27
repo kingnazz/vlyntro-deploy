@@ -34,20 +34,32 @@ def deliver(url, secret, event, timeout=10):
         return False
 
 
+def slack_text(value):
+    """Text a server wrote (job details, errors) can carry Slack markup such as links or @channel; escape it."""
+    return str(value).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
 def notify(store, settings, key, severity, summary, detail='', throttle=THROTTLE, now=None):
-    """Record and (when configured) send one notification. Returns 'sent', 'not configured', 'failed' or 'throttled'."""
+    """Record and (when configured) send one notification. Returns 'sent', 'not configured', 'failed' or 'throttled'.
+
+    The throttle starts only once a notification was actually delivered (or there is nowhere to send it);
+    a failed delivery is retried after ten minutes instead of being silenced for hours."""
     now = int(now if now is not None else time.time())
     severity = severity if severity in SEVERITIES else 'warning'
-    with store.connection(write=True) as db:
+    with store.connection() as db:
         row = db.execute('SELECT value FROM settings WHERE key=?', ('notify.last.' + key,)).fetchone()
-        if row and now - json.loads(row[0]) < throttle:
+    if row:
+        last = json.loads(row[0])
+        last = last if isinstance(last, dict) else {'at': last, 'outcome': 'sent'}
+        wait = throttle if last.get('outcome') != 'failed' else 600
+        if now - last['at'] < wait:
             return 'throttled'
-        db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('notify.last.' + key, json.dumps(now)))
     event = {'event': key.split(':', 1)[0], 'key': key, 'severity': severity, 'summary': summary, 'detail': detail,
-             'at': now, 'text': f'[{severity}] {summary}' + (f'\n{detail}' if detail else '')}
+             'at': now, 'text': f'[{severity}] {slack_text(summary)}' + (f'\n{slack_text(detail)}' if detail else '')}
     url, secret = settings.get('webhook_url', ''), settings.get('webhook_secret', '')
     outcome = 'not configured' if not url else ('sent' if deliver(url, secret, event) else 'failed')
     with store.connection(write=True) as db:
+        db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('notify.last.' + key, json.dumps({'at': now, 'outcome': outcome})))
         store.record(db, {'id': key[:64], 'actor': 'system:notify', 'server': 'controller', 'project': 'notifications',
                           'action': 'notify'}, outcome, f'{severity}: {summary}'[:300])
     return outcome

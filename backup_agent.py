@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -27,8 +28,10 @@ from control import ControlError
 KINDS = ('scheduled', 'manual', 'pre-deploy', 'pre-migration', 'pre-restore', 'pre-delete')
 META_FILES = ('package.json', 'instance.json', 'generated.json', 'supplied.json', 'gate.json', 'app.env', 'db.env',
               'compose.yaml', 'compose.resources.yaml')
-SNAPSHOT = re.compile(r'[a-f0-9]{8,64}|latest')
-REPOSITORY = re.compile(r'rest:(https?)://[^\s/@:]+:[A-Za-z0-9_-]{32,128}@([a-z0-9.-]+(?::\d{1,5})?)/[a-z0-9-]+/[a-z0-9-]+/?')
+# Restores and recoveries name an explicit recovery point the controller recorded: "latest" would be
+# whatever a compromised server appended last.
+SNAPSHOT = re.compile(r'[a-f0-9]{64}')
+ACCOUNT = re.compile(r'[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])')
 # DAC_READ_SEARCH: restic runs as root in the container and must read the agent's 0600 files and volumes.
 RESTIC_FLAGS = ('--rm', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL', '--cap-add', 'DAC_READ_SEARCH',
                 '--security-opt', 'no-new-privileges', '--memory', '1g', '--pids-limit', '256', '--pull', 'never')
@@ -38,6 +41,7 @@ COUNT_TABLES = ("SELECT coalesce(json_object_agg(table_schema || '.' || table_na
                 "::text::bigint), '{}') FROM information_schema.tables WHERE table_type = 'BASE TABLE' "
                 "AND table_schema NOT IN ('pg_catalog', 'information_schema')")
 UNLIMITED = 1 << 42
+SECRETS_ROOT = '/dev/shm'
 
 
 def check_section(policy):
@@ -65,31 +69,51 @@ def settings(agent):
 
 
 def credentials(agent, command, section, field='repository'):
+    """Open and check repository credentials. The URL is parsed the way restic parses it (Go net/url), so
+    no fragment, query or escape can make the checked host differ from the host restic connects to."""
     value = instances.opened(agent, command['args'].get(field), {'job': command['job'], 'purpose': 'repository'})
     repository, password = value.get('repository', ''), value.get('password', '')
-    match = REPOSITORY.fullmatch(repository)
-    if not match or not isinstance(password, str) or not 16 <= len(password) <= 256:
+    if not isinstance(repository, str) or not repository.startswith('rest:') or any(c in repository for c in '?#%\\ \t\r\n'):
         raise ControlError('The repository credentials are not valid')
-    if f'{match.group(1)}://{match.group(2)}' not in section['endpoints']:
+    parts = urllib.parse.urlsplit(repository[len('rest:'):])
+    try:
+        port = parts.port
+    except ValueError as error:
+        raise ControlError('The repository credentials are not valid') from error
+    user = parts.username or ''
+    if (parts.scheme not in ('http', 'https') or not parts.hostname or not ACCOUNT.fullmatch(user)
+            or not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', parts.password or '') or parts.path.rstrip('/') != f'/{user}/repo'
+            or not isinstance(password, str) or not 16 <= len(password) <= 256):
+        raise ControlError('The repository credentials are not valid')
+    origin = f'{parts.scheme}://{parts.hostname}' + (f':{port}' if port else '')
+    if origin not in section['endpoints']:
         raise ControlError('This repository endpoint is not allowed by the server’s local policy')
     return repository, password
 
 
+def sweep(agent):
+    """Remove workspaces a crash, kill or power loss left behind: they hold credentials and plaintext dumps."""
+    for folder in list(Path(agent.work_dir).glob('backup-*')) + list(Path(SECRETS_ROOT).glob('vlyntro-backup-*')):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 @contextmanager
 def workspace(agent, repository, password):
+    """A 0700 folder for one job. Credentials go to memory-backed storage when the host has it."""
     root = Path(tempfile.mkdtemp(prefix='backup-', dir=agent.work_dir))
+    secrets_dir = Path(tempfile.mkdtemp(prefix='vlyntro-backup-', dir=SECRETS_ROOT)) if Path(SECRETS_ROOT).is_dir() else root / 'secrets'
     try:
         root.chmod(0o700)
-        for name in ('payload/meta', 'payload/database', 'secrets', 'restore'):
+        for name in ('payload/meta', 'payload/database', 'restore'):
             (root / name).mkdir(parents=True, mode=0o700)
+        secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        secrets_dir.chmod(0o700)
+        (root / 'secrets').exists() or (root / 'secrets').symlink_to(secrets_dir)
         for name, value in (('repository', repository), ('password', password)):
-            instances.write(root / 'secrets' / name, value + '\n', 0o600)
+            instances.write(secrets_dir / name, value + '\n', 0o600)
         yield root
     finally:
-        for name in ('repository', 'password'):
-            target = root / 'secrets' / name
-            if target.exists():
-                target.write_bytes(b'\0' * 256)
+        shutil.rmtree(secrets_dir, ignore_errors=True)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -102,8 +126,9 @@ def ensure_image(image):
 
 def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
     """Run restic in its container. Its own error line is reported (restic masks passwords in URLs)."""
-    command = [runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'run', *RESTIC_FLAGS, *caps, '--network', section['network'],
-               '--mount', f'type=bind,src={root / "secrets"},dst=/run/vlyntro,readonly']
+    name = f'vlyntro-restic-{secrets.token_hex(6)}'
+    command = [runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'run', '--name', name, *RESTIC_FLAGS, *caps,
+               '--network', section['network'], '--mount', f'type=bind,src={(root / "secrets").resolve()},dst=/run/vlyntro,readonly']
     for mount in mounts:
         command += ['--mount', mount]
     command += [section['restic_image'], '--repository-file', '/run/vlyntro/repository', '--password-file',
@@ -114,6 +139,10 @@ def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
                                     timeout=timeout, env={'PATH': runtime.SAFE_PATH, 'LC_ALL': 'C'})
         except subprocess.TimeoutExpired as error:
             raise ControlError('restic did not finish in time') from error
+        finally:
+            # A killed client leaves the container running with the credentials mounted; remove it.
+            subprocess.run([runtime.DOCKER, '--host', 'unix:///var/run/docker.sock', 'rm', '--force', name],
+                           capture_output=True, timeout=60, env={'PATH': runtime.SAFE_PATH})
         if result.returncode:
             errors.seek(0)
             lines = [line for line in errors.read()[-4096:].decode('utf-8', 'replace').splitlines() if line.strip()]
@@ -210,10 +239,10 @@ def take(agent, command, kind, field='repository'):
             'detail': f'Recovery point {result["snapshot_id"][:8]} ({kind})'}
 
 
-def snapshot_of(command):
-    value = str(command['args'].get('snapshot', 'latest'))
+def snapshot_of(command, field='snapshot'):
+    value = str(command['args'].get(field, ''))
     if not SNAPSHOT.fullmatch(value):
-        raise ControlError('Invalid recovery point')
+        raise ControlError('Name the recovery point to use by its full ID')
     return value
 
 
@@ -347,9 +376,7 @@ def fetch_meta(agent, command, field='restore'):
     """Configuration files from a recovery point, for provisioning a replacement server."""
     section = settings(agent)
     repository, password = credentials(agent, command, section, field)
-    snapshot = str(command['args'][field + '_snapshot'] if command['args'].get(field + '_snapshot') else 'latest')
-    if not SNAPSHOT.fullmatch(snapshot):
-        raise ControlError('Invalid recovery point')
+    snapshot = snapshot_of(command, field + '_snapshot')
     ensure_image(section['restic_image'])
     files = {}
     with workspace(agent, repository, password) as root:
@@ -366,7 +393,7 @@ def restore_into_new(agent, command, packages, project, manifest, field='restore
     """After provisioning from a recovery point: load the database and volumes before the application starts."""
     section = settings(agent)
     repository, password = credentials(agent, command, section, field)
-    snapshot = str(command['args'].get(field + '_snapshot') or 'latest')
+    snapshot = snapshot_of(command, field + '_snapshot')
     with workspace(agent, repository, password) as root:
         if manifest.get('database'):
             restore_database(section, packages, project, manifest, root, snapshot)

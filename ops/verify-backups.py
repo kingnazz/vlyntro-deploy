@@ -156,11 +156,12 @@ def scenario(run, base):
     state.mkdir()
     service = executor.build(state, access, None, state / 'backups', operations=False, local=False)
     nas = base / 'nas'
-    (nas / 'config').mkdir(parents=True)
-    (nas / 'data').mkdir()
-    (nas / 'config' / 'controller.pub').write_text(service.fleet.identity.sign_public)
+    for folder in ('config', 'data', 'trust'):
+        (nas / folder).mkdir(parents=True)
+    (nas / 'trust' / 'controller.pub').write_text(service.fleet.identity.sign_public)
     nas_name = f'vlyntro-nas-{SUFFIX}'
     sh('docker', 'run', '-d', '--name', nas_name, '--network', NETWORK, '-v', f'{nas / "config"}:/config', '-v', f'{nas / "data"}:/data',
+       '-v', f'{nas / "trust"}:/trust:ro',
        '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--cap-add', 'DAC_OVERRIDE', '--cap-add', 'FOWNER',
        '--security-opt', 'no-new-privileges', f'vlyntro-backup-server:{SUFFIX}')
     run.cleanup.append(lambda: sh('docker', 'rm', '-f', nas_name, check=False))

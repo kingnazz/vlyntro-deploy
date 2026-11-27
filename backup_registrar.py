@@ -135,15 +135,20 @@ class Registrar:
             temporary.write_text(json.dumps({'seq': request['seq']}))
             os.replace(temporary, self.state_file)
             operation, args = request['operation'], request['args']
-            if operation == 'ensure-user':
-                return self.ensure_user(args)
-            if operation == 'disable-user':
-                return self.disable_user(args)
-            if operation == 'ensure-maintenance':
-                return self.ensure_maintenance(args)
-            if operation == 'usage':
-                return self.usage(fresh=bool(args.get('fresh')))
-            return {'ok': True, 'users': len(read_users(self.servers_file))}
+            if operation != 'usage':
+                return self.mutate(operation, args)
+        # Measuring walks every repository; it runs outside the lock so account changes never wait for it.
+        return self.usage(fresh=bool(args.get('fresh')))
+
+    def mutate(self, operation, args):
+        """Account changes (called with the lock held)."""
+        if operation == 'ensure-user':
+            return self.ensure_user(args)
+        if operation == 'disable-user':
+            return self.disable_user(args)
+        if operation == 'ensure-maintenance':
+            return self.ensure_maintenance(args)
+        return {'ok': True, 'users': len(read_users(self.servers_file))}
 
     @staticmethod
     def _user(args):
@@ -188,7 +193,8 @@ class Registrar:
 
     def usage(self, fresh=False):
         at, cached = self._usage
-        if cached is not None and not fresh and time.time() - at < USAGE_CACHE:
+        # A fresh measurement at most once a minute, however often it is asked for.
+        if cached is not None and time.time() - at < (60 if fresh else USAGE_CACHE):
             return cached
         disk = os.statvfs(self.data)
         repositories = {}
@@ -243,10 +249,24 @@ class Listeners:
             child.terminate()
 
 
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # Failed handshakes and dropped peers are expected on a network-facing port.
+
+
 def handler_for(registrar):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'VlyntroRegistrar'
         sys_version = ''
+        timeout = 30  # An idle or slow peer is dropped instead of holding a thread.
+
+        def setup(self):
+            self.request.settimeout(self.timeout)
+            if isinstance(self.request, ssl.SSLSocket):
+                self.request.do_handshake()  # In this connection's thread, never in the accept loop.
+            super().setup()
 
         def log_message(self, *args):
             pass
@@ -282,7 +302,7 @@ def serve(argv=None):
     parser = argparse.ArgumentParser(description='Vlyntro backup registrar')
     parser.add_argument('--config', default='/config')
     parser.add_argument('--data', default='/data')
-    parser.add_argument('--controller-key-file', default='/config/controller.pub')
+    parser.add_argument('--controller-key-file', default='/trust/controller.pub')
     parser.add_argument('--tls-cert')
     parser.add_argument('--tls-key')
     parser.add_argument('--listen', default='0.0.0.0:8002')
@@ -294,11 +314,11 @@ def serve(argv=None):
     registrar = Registrar(args.config, args.data, key, reload=listeners.reload)
     listeners.start()
     host, port = args.listen.rsplit(':', 1)
-    server = ThreadingHTTPServer((host, int(port)), handler_for(registrar))
+    server = QuietServer((host, int(port)), handler_for(registrar))
     if tls:
         context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         context.load_cert_chain(*tls)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     signal.signal(signal.SIGTERM, lambda *_: (listeners.stop(), sys.exit(0)))
     print(f'registrar: controller {protocol.fingerprint(key)}; listeners on 8000 (servers) and 8001 (maintenance)', flush=True)
     server.serve_forever()

@@ -824,6 +824,14 @@ def duration(seconds):
     return f'{int(seconds // 60)} min {round(seconds % 60)} s'
 
 
+def whole(value):
+    """Numbers a server reported, rendered only as integers."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 def protection(row):
     """One word for an instance's backup state, judged against its own schedule."""
     policy, latest = row.get('policy') or {}, row.get('latest')
@@ -973,7 +981,8 @@ def backup_detail(data, token, operator):
         rows.append(f'<tr><th scope="row">{esc(when(point["created"]))}<span class="cell-note">{esc(KIND_LABELS.get(point["origin"], point["origin"]))}</span></th>'
                     f'<td>{esc(size(point["added"]))}<span class="cell-note">of {esc(size(point["bytes"]))}</span></td>'
                     f'<td>{esc(duration(point["seconds"]))}</td>'
-                    f'<td>{manifest.get("rows", 0):,} rows<span class="cell-note">{manifest.get("tables", 0)} tables, {point["files"]} files</span></td>'
+                    f'<td>{whole(manifest.get("rows")):,} rows<span class="cell-note">{whole(manifest.get("tables")):,} tables, '
+                    f'{whole(point["files"]):,} files</span></td>'
                     f'<td>{test_cell}</td><td><code>{esc(point["snapshot"][:8])}</code></td></tr>')
     if rows:
         table = ('<div class="scroll"><table class="points"><thead><tr><th scope="col">Recovery point</th><th scope="col">Added</th>'
@@ -1018,7 +1027,9 @@ def backup_detail(data, token, operator):
             recover = form('backup-recover', token, {'instance': instance['id']},
                            select('Replacement server', 'target', [('', 'Choose an onboarded server')] + targets, required=True,
                                   hint='The CRM comes up staged, with email and background jobs off until go-live.')
-                           + select('Recovery point', 'snapshot', [('latest', 'Latest')] + options)
+                           + select('Recovery point', 'snapshot', options, next((p['snapshot'] for p in points if p.get('verify_status') == 'passed'),
+                                                                                points[0]['snapshot'] if points else ''),
+                                    hint='Only points Deploy recorded. The newest one that passed a restore test is chosen.')
                            + field('Type RECOVER, the project and the replacement server, for example '
                                    f'RECOVER {project}@new-server', 'confirmation', required=True, ident=True, attrs='autocomplete="off"')
                            + button('Recover onto the replacement', 'danger'), back, 'stack')
@@ -1072,7 +1083,7 @@ def backup_settings(data, token, operator):
                 + field('Secondary secret key', 'secondary_secret_key', '', 'password', 'Sealed; Deploy cannot show it again', attrs='autocomplete="off"')
                 + button('Save backup settings', 'secondary'))
     return (f'<section class="band" id="backups"><h2>Backup server</h2><p>{connected} Before connecting, copy Deploy’s key into the backup '
-            f'server’s <code>config/controller.pub</code>:</p><pre class="public-key">{esc(data.get("controller_key", ""))}</pre>'
+            f'server’s <code>trust/controller.pub</code>:</p><pre class="public-key">{esc(data.get("controller_key", ""))}</pre>'
             + form('backup-settings', token, {}, controls, '/settings', 'stack') + '</section>')
 
 

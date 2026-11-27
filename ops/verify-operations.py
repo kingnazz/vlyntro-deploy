@@ -27,6 +27,11 @@ def docker(*args, **options):
                           timeout=180, **options).stdout
 
 
+def ensure_image(image):
+    if subprocess.run([*DOCKER, 'image', 'inspect', image], capture_output=True).returncode:
+        docker('pull', image)
+
+
 def database_ready(target):
     for _ in range(45):
         if subprocess.run([*DOCKER, 'exec', target, 'pg_isready', '-U', 'fixture', '-d', 'fixture'],
@@ -44,8 +49,8 @@ def run(path):
     scratch_volume = target + '-uploads'
     composefile = path / 'compose.yaml'
     compose = lambda *args: docker(*runtime.command_prefix(project, [str(composefile)]), *args)
-    docker('pull', PG)
-    docker('pull', UTILS)
+    for image in (PG, UTILS):
+        ensure_image(image)
     _, image = docker('image', 'inspect', '--format', '{{index .RepoDigests 0}}', UTILS).decode().strip().split('@')
     digest = f'busybox@{image}'
     composefile.write_text(f'''

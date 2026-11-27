@@ -82,15 +82,41 @@ def configuration(project, paths):
     return docker(*command_prefix(project, paths), 'config', '--format', 'json')
 
 
-def compose_profile(project, policy):
-    if project in PROTECTED or policy.get('environment') != 'development':
+# Keys Deploy writes into its managed override files. They are excluded from the
+# v2 fingerprint so approved resource or release changes do not void approval.
+MANAGED_KEYS = ('cpus', 'cpu_shares', 'mem_limit', 'mem_reservation', 'pids_limit')
+
+
+def managed_fingerprint(raw, policy):
+    document = json.loads(raw)
+    release_services = set(policy.get('release_services', []))
+    for name, service in (document.get('services') or {}).items():
+        for key in MANAGED_KEYS:
+            service.pop(key, None)
+        resources = (service.get('deploy') or {}).pop('resources', None)
+        if resources is not None and not service['deploy']:
+            service.pop('deploy')
+        if name in release_services:
+            service.pop('image', None)
+    encoded = json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def fingerprint_matches(raw, policy):
+    if policy.get('compose_fingerprint'):
+        return managed_fingerprint(raw, policy) == policy['compose_fingerprint']
+    return hashlib.sha256(raw).hexdigest() == policy.get('compose_sha256')
+
+
+def compose_profile(project, policy, environments=('development',), protected=PROTECTED):
+    if project in protected or policy.get('environment') not in environments:
         raise ControlError('This project is protected')
     paths = projects().get(project)
-    if (not paths or paths != policy.get('files') or len(paths) > 4
+    if (not paths or paths != policy.get('files') or len(paths) > 6
             or any(not Path(path).is_absolute() or str(Path(path).resolve()) != path for path in paths)):
         raise ControlError('Discovered Compose files do not match the approved project')
     raw = configuration(project, paths)
-    if hashlib.sha256(raw).hexdigest() != policy.get('compose_sha256'):
+    if not fingerprint_matches(raw, policy):
         raise ControlError('Compose configuration changed. Review and reapprove it.')
     service = policy['service']
     profile = json.loads(raw)['services'].get(service, {})
@@ -251,8 +277,8 @@ def snapshot(project, rule, mounts, root, job):
             shutil.rmtree(temporary)
 
 
-def execute(project, rule, action, job, root, archive=None):
-    paths, profile = compose_profile(project, rule)
+def execute(project, rule, action, job, root, archive=None, environments=('development',), protected=PROTECTED):
+    paths, profile = compose_profile(project, rule, environments, protected)
     service = rule['service']
     container = container_id(project, service)
     state, _, image_id, mounts = inspect_container(container)

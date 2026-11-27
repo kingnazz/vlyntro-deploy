@@ -15,17 +15,9 @@ import urllib.request
 from pathlib import Path
 
 MAX_SNAPSHOT = 2 * 1024 * 1024
-DOCKER_FORMAT = (
-    '{{json .Name}}\t{{json .Config.Image}}\t{{json .Image}}\t{{json .Created}}\t'
-    '{{json .State.Status}}\t{{if .State.Health}}{{json .State.Health.Status}}{{else}}"not configured"{{end}}\t'
-    '{{json (index .Config.Labels "com.docker.compose.project")}}\t'
-    '{{json (index .Config.Labels "com.docker.compose.service")}}\t'
-    '{{json (index .Config.Labels "org.opencontainers.image.revision")}}\t'
-    '{{json .NetworkSettings.Ports}}\t'
-    '[{{range $i, $mount := .Mounts}}{{if $i}},{{end}}'
-    '{"type":{{json $mount.Type}},"name":{{json $mount.Name}},"destination":{{json $mount.Destination}},'
-    '"writable":{{json $mount.RW}}}{{end}}]'
-)
+UNITS = {'B': 1, 'kB': 1000, 'KB': 1000, 'MB': 1000 ** 2, 'GB': 1000 ** 3, 'TB': 1000 ** 4,
+         'KiB': 1024, 'MiB': 1024 ** 2, 'GiB': 1024 ** 3, 'TiB': 1024 ** 4}
+VIRTUAL_INTERFACES = re.compile(r'^(?:lo|docker\d*|br-[0-9a-f]+|veth[0-9a-f]+|virbr\d+|cni\d+|flannel\..*|cali.*|tun\d+)$')
 REPOSITORY = re.compile(
     r'(?:https://(?:[^/@]+@)?github\.com/|ssh://git@github\.com/|git@github(?:\.com)?(?:-[\w-]+)?:)'
     r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)'
@@ -40,29 +32,85 @@ def command(*args, timeout=8, allow_partial=False):
     return result.stdout
 
 
+def number(value, kind=int):
+    return value if type(value) is kind else None
+
+
+def path(document, *keys):
+    for key in keys:
+        if not isinstance(document, dict):
+            return None
+        document = document.get(key)
+    return document
+
+
+def project_container(raw):
+    """Copy an allowlisted subset of `docker inspect` output.
+
+    Environment values, command lines, arbitrary labels and bind-mount source
+    paths are read only to be discarded; none of them reach the snapshot.
+    """
+    labels = path(raw, 'Config', 'Labels') or {}
+    host = raw.get('HostConfig') or {}
+    image, service = path(raw, 'Config', 'Image') or '', labels.get('com.docker.compose.service') or ''
+    image_name = image.rsplit('/', 1)[-1].split('@', 1)[0]
+    engine = DATABASE.match(image_name) or DATABASE.match(service)
+    if service and re.search(r'(?:^|[-_])(?:backup|migrate|migrator)(?:[-_]|$)', service):
+        engine = None
+    nano, quota, period = (number(host.get(key)) or 0 for key in ('NanoCpus', 'CpuQuota', 'CpuPeriod'))
+    revision = labels.get('org.opencontainers.image.revision') or ''
+    user = str(path(raw, 'Config', 'User') or '')
+    return {
+        'name': str(raw.get('Name', '')).lstrip('/'), 'image': image, 'image_id': raw.get('Image', ''),
+        'created': raw.get('Created', ''), 'state': path(raw, 'State', 'Status') or 'unknown',
+        'health': path(raw, 'State', 'Health', 'Status') or 'not configured',
+        'project': labels.get('com.docker.compose.project') or '', 'service': service,
+        'oneoff': labels.get('com.docker.compose.oneoff') == 'True',
+        'revision': revision if re.fullmatch('[a-fA-F0-9]{7,64}', revision) else '',
+        'ports': path(raw, 'NetworkSettings', 'Ports') or {},
+        'mounts': [{'type': mount.get('Type', ''), 'name': mount.get('Name', ''),
+                    'destination': mount.get('Destination', ''), 'writable': mount.get('RW') is True,
+                    'docker_socket': mount.get('Source') in ('/var/run/docker.sock', '/run/docker.sock')}
+                   for mount in raw.get('Mounts') or [] if isinstance(mount, dict)],
+        'networks': sorted(name for name in (path(raw, 'NetworkSettings', 'Networks') or {}) if isinstance(name, str)),
+        'database': engine[1].lower() if engine else '',
+        'restart_count': number(raw.get('RestartCount')) or 0,
+        'oom_killed': path(raw, 'State', 'OOMKilled') is True,
+        'exit_code': number(path(raw, 'State', 'ExitCode')),
+        'started_at': path(raw, 'State', 'StartedAt') or '',
+        'restart_policy': path(host, 'RestartPolicy', 'Name') or 'no',
+        'memory_limit': number(host.get('Memory')) or None,
+        'memory_reservation': number(host.get('MemoryReservation')) or None,
+        'cpu_limit': round(nano / 1e9, 3) if nano else (round(quota / period, 3) if quota > 0 and period else None),
+        'cpu_shares': number(host.get('CpuShares')) or None,
+        'pids_limit': number(host.get('PidsLimit')) if (number(host.get('PidsLimit')) or 0) > 0 else None,
+        'isolation': {
+            'network_mode': str(host.get('NetworkMode') or ''), 'privileged': host.get('Privileged') is True,
+            'cap_add': sorted(str(item) for item in host.get('CapAdd') or []),
+            'pid_mode': str(host.get('PidMode') or ''), 'ipc_mode': str(host.get('IpcMode') or ''),
+            'readonly_rootfs': host.get('ReadonlyRootfs') is True,
+            'no_new_privileges': any(str(item).startswith('no-new-privileges') and not str(item).endswith('false')
+                                     for item in host.get('SecurityOpt') or []),
+            'root_user': user.split(':', 1)[0] in ('', '0', 'root'),
+        },
+    }
+
+
+def number(value, kind=int):
+    return value if type(value) is kind else None
+
+
 def container_inventory():
     ids = command('docker', 'container', 'ls', '--all', '--quiet', '--no-trunc').splitlines()
     if not all(re.fullmatch('[a-f0-9]{64}', value) for value in ids):
         raise ValueError('Unexpected container ID')
     containers = []
     for offset in range(0, len(ids), 50):
-        output = command('docker', 'container', 'inspect', '--format', DOCKER_FORMAT,
-                         *ids[offset:offset + 50], allow_partial=True)
-        for line in output.splitlines():
-            name, image, image_id, created, state, health, project, service, revision, ports, mounts = (
-                json.loads(field) for field in line.split('\t')
-            )
-            image_name = image.rsplit('/', 1)[-1].split('@', 1)[0]
-            engine = DATABASE.match(image_name) or DATABASE.match(service or '')
-            if service and re.search(r'(?:^|[-_])(?:backup|migrate|migrator)(?:[-_]|$)', service):
-                engine = None
-            containers.append({
-                'name': name.lstrip('/'), 'image': image, 'image_id': image_id,
-                'created': created, 'state': state, 'health': health,
-                'project': project or '', 'service': service or '',
-                'revision': revision if re.fullmatch('[a-fA-F0-9]{7,64}', revision or '') else '',
-                'ports': ports or {}, 'mounts': mounts, 'database': engine[1].lower() if engine else '',
-            })
+        output = command('docker', 'container', 'inspect', *ids[offset:offset + 50], allow_partial=True, timeout=15)
+        document = json.loads(output) if output.strip() else []
+        if not isinstance(document, list):
+            raise ValueError('Unexpected inspect response')
+        containers.extend(project_container(raw) for raw in document if isinstance(raw, dict))
     if len(containers) != len(ids):
         raise RuntimeError('Container inventory changed during collection')
     return sorted(containers, key=lambda row: row['name'])
@@ -70,20 +118,75 @@ def container_inventory():
 
 def compose_projects():
     output = command('docker', 'compose', 'ls', '--all', '--format', 'json')
-    return [{'name': row['Name'], 'status': row['Status']} for row in json.loads(output)
+    return [{'name': row['Name'], 'status': row['Status'],
+             'files': [item for item in str(row.get('ConfigFiles', '')).split(',') if item.startswith('/')][:8]}
+            for row in json.loads(output)
             if re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', row['Name'])]
 
 
+def quantity(text):
+    """Parse Docker's human sizes such as '12.5MiB' or '1.2kB'."""
+    match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([A-Za-z]+)\s*', text or '')
+    if not match or match[2] not in UNITS:
+        return None
+    return int(float(match[1]) * UNITS[match[2]])
+
+
 def container_stats():
-    output = command('docker', 'stats', '--no-stream', '--format', '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}')
+    output = command('docker', 'stats', '--no-stream', '--format', '{{json .}}', timeout=20)
     usage = {}
-    units = {'B': 1, 'KiB': 1024, 'MiB': 1024**2, 'GiB': 1024**3, 'TiB': 1024**4}
     for line in output.splitlines():
-        name, cpu, mem = line.split('\t')
-        measured = re.fullmatch(r'(\d+(?:\.\d+)?)([A-Za-z]+)', mem.split(' / ', 1)[0])
-        if measured and measured[2] in units and re.fullmatch(r'\d+(?:\.\d+)?%', cpu):
-            usage[name] = {'cpu_percent': float(cpu[:-1]), 'memory_bytes': int(float(measured[1]) * units[measured[2]])}
+        row = json.loads(line)
+        cpu, memory = row.get('CPUPerc', ''), str(row.get('MemUsage', '')).split(' / ', 1)[0]
+        if not re.fullmatch(r'\d+(?:\.\d+)?%', cpu) or quantity(memory) is None:
+            continue
+        entry = {'cpu_percent': float(cpu[:-1]), 'memory_bytes': quantity(memory)}
+        if str(row.get('PIDs', '')).isdigit():
+            entry['pids'] = int(row['PIDs'])
+        received, _, sent = str(row.get('NetIO', '')).partition(' / ')
+        if quantity(received) is not None and quantity(sent) is not None:
+            entry.update(net_rx_bytes=quantity(received), net_tx_bytes=quantity(sent))
+        usage[row.get('Name', '')] = entry
     return usage
+
+
+def host_network():
+    rx = tx = 0
+    for line in Path('/proc/net/dev').read_text().splitlines()[2:]:
+        name, _, values = line.partition(':')
+        if VIRTUAL_INTERFACES.match(name.strip()):
+            continue
+        fields = values.split()
+        rx, tx = rx + int(fields[0]), tx + int(fields[8])
+    return {'rx_bytes': rx, 'tx_bytes': tx}
+
+
+def system_info(runtime=True):
+    info = {'kernel': os.uname().release, 'architecture': os.uname().machine}
+    try:
+        for line in Path('/etc/os-release').read_text().splitlines():
+            if line.startswith('PRETTY_NAME='):
+                info['os'] = line.split('=', 1)[1].strip('"')[:80]
+    except OSError:
+        pass
+    if runtime:
+        for key, args in (('docker', ('docker', 'version', '--format', '{{.Server.Version}}')),
+                          ('compose', ('docker', 'compose', 'version', '--short'))):
+            try:
+                value = command(*args).strip()
+                if re.fullmatch(r'v?[0-9][0-9A-Za-z.+-]{0,40}', value):
+                    info[key] = value
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+    return info
+
+
+def volume_sizes():
+    """Volume disk usage. Docker computes this by walking volumes, so callers cache it."""
+    output = command('docker', 'system', 'df', '--verbose', '--format', '{{json .}}', timeout=60)
+    document = json.loads(output)
+    return {row['Name']: quantity(row.get('Size', '')) for row in document.get('Volumes') or []
+            if isinstance(row, dict) and isinstance(row.get('Name'), str)}
 
 
 def repository_inventory(roots):
@@ -285,7 +388,7 @@ def read_config(path):
     return config
 
 
-def collect(config, runtime=True):
+def collect(config, runtime=True, sizes=None):
     snapshot = {
         'schema': 1, 'host': os.uname().nodename,
         'collected_at': dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -293,6 +396,7 @@ def collect(config, runtime=True):
     }
     sources = {
         'resources': resources, 'disks': filesystems, 'listeners': listeners, 'services': system_services,
+        'network': host_network, 'system': lambda: system_info(runtime),
         'repositories': lambda: repository_inventory(config.get('repository_roots', ['/opt', '/srv', '/var/www'])),
         'deployments': lambda: recorded_deployments(config.get('deployment_logs', [])),
     }
@@ -300,15 +404,19 @@ def collect(config, runtime=True):
         if 'caddy' in config:
             sources['domains'] = lambda: caddy_routes(config['caddy']['container'], config['caddy']['config'])
         sources.update(containers=container_inventory, projects=compose_projects, volumes=lambda: [
-            {'name': name, 'driver': driver, 'scope': scope}
-            for line in command('docker', 'volume', 'ls', '--format', '{{.Name}}\t{{.Driver}}\t{{.Scope}}').splitlines()
-            for name, driver, scope in (line.split('\t'),)
+            {'name': name, 'driver': driver, 'scope': scope, 'project': project}
+            for line in command('docker', 'volume', 'ls', '--format',
+                                '{{.Name}}\t{{.Driver}}\t{{.Scope}}\t{{.Label "com.docker.compose.project"}}').splitlines()
+            for name, driver, scope, project in (line.split('\t'),)
         ])
     for key, get in sources.items():
         try:
             snapshot[key] = get()
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
             snapshot['errors'].append(key)
+    for row in snapshot.get('volumes', []):
+        if sizes and isinstance(sizes.get(row['name']), int):
+            row['size'] = sizes[row['name']]
     usage = {}
     if any(row['state'] == 'running' for row in snapshot.get('containers', [])):
         try:

@@ -101,7 +101,7 @@ class Store:
     def confirm(self, actor, job, confirmation, permitted):
         with self.connection(write=True) as db:
             row = db.execute('SELECT * FROM jobs WHERE id=? AND actor=?', (job, actor)).fetchone()
-            if row is None or confirmation != phrase(row['server'], row['project'], row['action']):
+            if row is None or str(confirmation).strip() != phrase(row['server'], row['project'], row['action']):
                 raise ControlError('The typed confirmation did not match')
             permitted(row['project'], row['action'], row['server'])
             if row['status'] != 'draft':

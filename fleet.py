@@ -26,10 +26,15 @@ def now():
     return int(time.time())
 
 
-def text(value, limit, pattern=None, required=True):
+def text(value, limit, pattern=None, required=True, label='This field'):
     value = value.strip() if isinstance(value, str) else ''
-    if (required and not value) or len(value) > limit or (value and pattern and not pattern.fullmatch(value)):
-        raise ControlError('Check the server details and try again')
+    if required and not value:
+        raise ControlError(f'{label} is required')
+    if len(value) > limit:
+        raise ControlError(f'{label} must be at most {limit} characters')
+    if value and pattern and not pattern.fullmatch(value):
+        raise ControlError(f'{label} may only use lowercase letters, digits and hyphens' if pattern is SERVER_ID
+                           else f'{label} is not a valid name')
     return value
 
 
@@ -132,12 +137,12 @@ class Fleet:
     # Registry -------------------------------------------------------------
 
     def register(self, actor, fields):
-        host = text(fields.get('host'), 63, SERVER_ID)
-        label = text(fields.get('label'), 60)
+        host = text(fields.get('host'), 63, SERVER_ID, label='Server ID')
+        label = text(fields.get('label'), 60, label='Display name')
         environment = fields.get('environment')
         if environment not in ENVIRONMENTS:
             raise ControlError('Choose a server environment')
-        hostname = text(fields.get('hostname', ''), 253, HOSTNAME, required=False)
+        hostname = text(fields.get('hostname', ''), 253, HOSTNAME, required=False, label='Hostname')
         address = text(fields.get('address', ''), 45, required=False)
         if address:
             try:

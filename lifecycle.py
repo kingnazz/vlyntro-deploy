@@ -196,9 +196,13 @@ def stash(db, instance_id, purpose, value, actor, controller_box):
 
 def create_demo(executor, actor, request):
     customer_id = text(request, 'customer', 16)
-    if not customer_id:
-        customer_id = create_customer(executor, actor, request)
-    record = customer(executor, customer_id)
+    if customer_id:
+        record = customer(executor, customer_id)
+    else:
+        # A new customer is only created once everything else has been validated, so a retry never duplicates it.
+        record = {'company': text(request, 'company', 80, required=True), 'email': text(request, 'email', 120)}
+        if record['email'] and not EMAIL.fullmatch(record['email']):
+            raise ControlError('Enter a valid contact email')
     name, version = text(request, 'template', 40, required=True), text(request, 'version', 40)
     manifest = template(executor, name, version)
     slug = package.slugify(text(request, 'slug', 30) or record['company'])
@@ -222,6 +226,11 @@ def create_demo(executor, actor, request):
     login = {'email': login_email, 'password': secrets.token_urlsafe(18), 'gate_user': slug[:24]}
     gate = request.get('gate', 'on') in ('on', 'true', True)
     sample = request.get('sample_data', 'on') in ('on', 'true', True)
+    with executor.store.connection() as db:
+        if db.execute('SELECT 1 FROM instances WHERE server=? AND project=?', (server, project)).fetchone():
+            raise ControlError(f'{project} already exists on {server}. Choose another short name.')
+    if not customer_id:
+        customer_id = create_customer(executor, actor, request)
     instance_id = secrets.token_hex(8)
     job = secrets.token_hex(16)
     sealed = seal_for(box_key(executor, server), login, job, 'login')

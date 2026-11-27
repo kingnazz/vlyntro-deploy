@@ -134,6 +134,47 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn(password, body)
         self.assertNotIn(password, headers.get('Location', ''))
 
+    def test_a_failed_form_keeps_what_was_typed_and_announces_the_error(self):
+        status, body, _ = self.fetch('/control/register', data={'csrf': self.csrf(), 'back': '/servers', 'host': 'Northwind Prod',
+                                                                'label': 'Northwind production', 'location': 'Seattle'})
+        self.assertEqual(status, 409)
+        self.assertIn('<title>Error: Servers', body)
+        self.assertIn('role="alert"', body)
+        self.assertIn('Server ID may only use lowercase letters, digits and hyphens', body)
+        self.assertIn('value="Northwind production"', body)
+        self.assertIn('value="Seattle"', body)
+        self.assertIn('autocapitalize="none"', body)
+        status, body, _ = self.fetch('/control/demo-create', data={'csrf': self.csrf(), 'back': '/customers/new-demo', 'company': 'Harbor Point',
+                                                                   'email': 'not-an-email', 'template': 'reference-crm', 'slug': 'harbor'})
+        self.assertEqual(status, 409)
+        self.assertIn('value="Harbor Point"', body)
+        self.assertIn('value="harbor"', body)
+        self.assertEqual(self.h.request('customers')['customers'], [], 'a failed demo must not leave a customer behind')
+
+    def test_template_choice_is_its_own_step_and_promotion_needs_a_ready_server(self):
+        other = reference()
+        other.update(name='harbor-crm', title='Harbor CRM')
+        self.h.request('template-register', manifest=json.dumps(other))
+        body = self.fetch('/customers/new-demo')[1]
+        self.assertIn('Which CRM?', body)
+        self.assertIn('href="/customers/new-demo?template=harbor-crm"', body)
+        body = self.fetch('/customers/new-demo?template=harbor-crm')[1]
+        self.assertIn('name="template" value="harbor-crm"', body)
+        self.assertIn('Choose another CRM', body)
+        status, _, headers = self.fetch('/control/demo-create', data={
+            'csrf': self.csrf(), 'back': '/customers/new-demo', 'company': 'Northwind Glass', 'template': 'reference-crm'})
+        self.assertEqual(status, 303)
+        customer = headers['Location'].split('/')[2].split('?')[0]
+        with self.h.executor.store.connection() as db:
+            db.execute("UPDATE instances SET status='active' WHERE customer=?", (customer,))
+        body = self.fetch(f'/customers/{customer}')[1]
+        self.assertIn('Pause or reset the login', body)
+        self.assertNotIn('http-equiv="refresh"', body)
+        self.h.executor.fleet.servers = lambda: []
+        body = self.fetch(f'/customers/{customer}')[1]
+        self.assertIn('No production server is ready', body)
+        self.assertNotIn('action="/control/promotion-start"', body)
+
 
 if __name__ == '__main__':
     unittest.main()

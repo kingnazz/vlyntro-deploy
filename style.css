@@ -172,7 +172,9 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app {
   --paper: #faf6f0; --sand: #f2ece2; --card: #fffdf9; --line: #e5dcd0; --line-strong: #cdbfae;
   --ink: #2a2a2a; --muted: #655b51; --coral: #e07856; --coral-tint: #f7e1d7; --coral-ink: #9a3f22;
-  --here: #f2c94c; --good: #4f7a3f; --good-tint: #e7eedf; --warn: #8a5d0b; --warn-tint: #fbf0cc;
+  --here: #f2c94c; --good: #4f7a3f; --good-tint: #e7eedf; --warn: #8a5d0b; --warn-tint: #f6e2cc;
+  /* Control borders need 3:1 against paper, sand and card (WCAG 1.4.11). */
+  --field-line: #8f8072;
   --bad: #a8432f; --bad-tint: #f6dfd8; --progress: #6a5a8c; --radius: 12px;
   display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 100vh; margin: 0;
   background: var(--paper); color: var(--ink);
@@ -217,12 +219,13 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .lede { font-size: 17px; margin-top: 12px; }
 .app .hero-row { display: flex; justify-content: space-between; align-items: end; gap: 18px; flex-wrap: wrap; }
 .app .crumb { margin: 0 0 6px; font-size: 13.5px; font-weight: 650; }
-.app .crumb a { color: var(--coral-ink); text-decoration: none; }
+/* Block padding with a matching negative margin: a 44px target without moving the text. */
+.app .crumb a { color: var(--coral-ink); text-decoration: none; display: inline-block; padding: 12px 0; margin: -12px 0; }
 .app .band { margin: 34px 0; }
 .app .band > h2, .app .band-head h2 { font-size: 20px; letter-spacing: -.025em; font-weight: 740; }
 .app .band-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .app .band > h2 { margin-bottom: 12px; }
-.app .text-link { color: var(--coral-ink); font-weight: 650; text-underline-offset: .18em; }
+.app .text-link { color: var(--coral-ink); font-weight: 650; text-underline-offset: .18em; display: inline-block; max-width: 100%; overflow-wrap: anywhere; padding: 10px 0; margin: -10px 0; }
 
 /* Notices */
 .app .notice { border: 0; border-radius: 10px; padding: 11px 15px; margin: 0 0 22px; font-weight: 600; }
@@ -242,14 +245,16 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .status-critical { background: var(--bad-tint); border-color: transparent; }
 
 /* Buttons and forms */
-.app .button, .app button { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 8px 16px; border-radius: 10px; font: 700 14px/1.2 inherit; font-family: inherit; text-decoration: none; cursor: pointer; border: 1px solid transparent; white-space: nowrap; }
+.app .button, .app button { -webkit-tap-highlight-color: transparent; transition: transform .12s ease-out, background-color .15s ease-out; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 8px 16px; border-radius: 10px; font: 700 14px/1.2 inherit; font-family: inherit; text-decoration: none; cursor: pointer; border: 1px solid transparent; white-space: nowrap; }
 .app .button-primary { background: var(--ink); color: var(--paper); }
 .app .button-primary:hover { background: #3b3835; }
 .app .button-secondary { background: var(--coral-tint); color: var(--ink); border-color: #c46f52; }
 .app .button-secondary:hover { background: #f3cbbd; }
-.app .button-quiet { background: transparent; color: var(--coral-ink); border-color: var(--line-strong); }
+.app .button-quiet { background: transparent; color: var(--coral-ink); border-color: var(--field-line); }
 .app .button-quiet:hover { background: var(--card); }
 .app .button-danger { background: var(--bad); color: #fff; }
+.app .button-danger:hover { background: #8f3726; }
+.app .button:active, .app button:active { transform: scale(.97); }
 .app .inline-form { display: inline-flex; gap: 8px; align-items: end; flex-wrap: wrap; margin: 0; }
 .app .stack { display: grid; gap: 14px; max-width: 640px; }
 .app .stack > button, .app .stack > .actions { justify-self: start; }
@@ -264,13 +269,25 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .field { display: grid; gap: 5px; min-width: 0; }
 .app .field-label { font-size: 13px; font-weight: 700; }
 .app .hint { font-size: 12.5px; color: var(--muted); font-weight: 450; }
-.app input, .app select, .app textarea { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--line-strong); border-radius: 10px; padding: 9px 11px; min-height: 42px; width: 100%; min-width: 0; }
+.app input, .app select, .app textarea { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--field-line); border-radius: 10px; padding: 9px 11px; min-height: 42px; width: 100%; min-width: 0; }
 .app textarea { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 160px; }
 .app input[type=color] { padding: 4px; }
 .app input:focus, .app select:focus, .app textarea:focus { outline: 2px solid var(--coral-ink); outline-offset: 0; border-color: transparent; }
-.app .check { display: flex; gap: 10px; align-items: flex-start; font-weight: 650; }
-.app .check input { width: 20px; min-height: 20px; height: 20px; margin-top: 2px; accent-color: var(--ink); flex: none; }
-.app .check .hint { display: block; }
+.app .check { display: flex; gap: 10px; align-items: flex-start; font-weight: 650; min-height: 44px; }
+.app .check input { width: 20px; min-height: 20px; height: 20px; margin-top: 12px; accent-color: var(--ink); flex: none; }
+/* The label carries the 44px tap target; the hint sits outside it so it is not part of the control's name. */
+.app .check label { display: block; padding: 10px 0 2px; cursor: pointer; }
+.app .check .hint { display: block; margin-bottom: 4px; }
+.app .choices { border: 0; background: none; padding: 0; margin: 0; display: grid; gap: 2px; }
+.app .choices legend { font-size: 13px; font-weight: 700; padding: 0; margin-bottom: 2px; letter-spacing: 0; }
+.app .phrase { white-space: nowrap; font-size: 12.5px; user-select: all; -webkit-user-select: all; }
+.app .chosen-template { margin: 0; color: var(--ink); font-weight: 650; }
+.app .template-options { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.app .template-option { display: grid; gap: 4px; padding: 16px 18px; background: var(--card); border: 1px solid var(--field-line); border-radius: var(--radius); text-decoration: none; }
+.app .template-option strong { font-size: 16px; letter-spacing: -.012em; }
+.app .template-option span { font-size: 13.5px; color: var(--muted); }
+.app .template-option:hover { border-color: var(--ink); }
+.app .refreshing { font-size: 13px; color: var(--muted); margin: -10px 0 18px; }
 .app .checks { display: grid; gap: 10px; }
 .app .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .app .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
@@ -304,6 +321,7 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .station .name { font-size: 12.5px; font-weight: 650; color: var(--muted); }
 .app .station.current .name { color: var(--ink); font-weight: 780; }
 .app .journey-off { margin-top: 12px; }
+.app .journey-text { display: none; }
 
 /* Servers */
 .app .servers { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
@@ -312,7 +330,7 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .server-name strong { font-size: 16px; letter-spacing: -.012em; }
 .app .server-name span { font-size: 13px; color: var(--muted); }
 .app .server-meters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.app .server-meters p { margin: 0; }
+.app .server-meters > p { margin: 0; grid-column: 1 / -1; }
 .app .server-trend { display: grid; justify-items: end; font-size: 11.5px; }
 .app .meter { display: grid; grid-template-columns: 1fr auto; row-gap: 3px; font-size: 12.5px; }
 .app .meter-label { font-weight: 650; color: var(--muted); }
@@ -360,7 +378,12 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .steps > li { padding-left: 4px; }
 .app .warnings li { padding: 2px 0; }
 .app .steps h3 { font-size: 15.5px; margin-bottom: 4px; }
-.app .public-key { user-select: all; font-size: 12px; }
+.app .public-key { user-select: all; -webkit-user-select: all; font-size: 12px; }
+.app .panel-accent pre { background: var(--card); }
+.app .secret { -webkit-user-select: all; }
+.app .panel .danger-zone { margin-top: 14px; }
+.app .danger-zone form { margin: 0 0 14px; }
+.app .instance-host { color: var(--ink); overflow-wrap: anywhere; }
 .app .facts .wide { grid-column: span 2; }
 .app tbody tr:last-child td, .app tbody tr:last-child th { border-bottom: 1px solid var(--line); }
 .app .manual { margin-top: 18px; }
@@ -390,6 +413,10 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .stop-current .stop-body form { margin-top: 14px; }
 .app .counts { list-style: none; display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 0; margin: 8px 0 0; font-size: 13.5px; color: var(--muted); }
 .app .counts strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.app .done-stages { margin: 0 0 6px; }
+.app .done-stages summary { cursor: pointer; font-weight: 700; color: var(--ink); padding: 10px 0 14px 46px; position: relative; }
+.app .done-stages summary::before { content: ""; position: absolute; left: 4px; top: 13px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink); }
+.app .done-stages[open] summary { padding-bottom: 8px; }
 
 /* Activity and tables */
 .app .activity { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--line); }
@@ -397,8 +424,9 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .activity-when { color: var(--muted); white-space: nowrap; font-size: 13px; }
 .app .scroll { overflow-x: auto; }
 .app table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
-.app th, .app td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
-.app thead th { font-size: 12px; color: var(--muted); font-weight: 700; background: var(--sand); }
+.app th, .app td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: normal; }
+.app td code { overflow-wrap: anywhere; }
+.app thead th { font-size: 12px; color: var(--muted); font-weight: 700; background: var(--sand); white-space: nowrap; }
 .app tbody th { font-weight: 700; background: none; color: var(--ink); font-size: 13.5px; min-width: 0; }
 .app td { font-variant-numeric: tabular-nums; }
 .app .empty { border: 1px dashed var(--line-strong); border-radius: 14px; padding: 26px; text-align: left; }
@@ -407,8 +435,9 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .more-list a { display: block; padding: 14px 4px; border-bottom: 1px solid var(--line); text-decoration: none; font-weight: 650; font-size: 16px; }
 
 /* Charts */
-.app .range { display: flex; gap: 4px; margin: 26px 0 14px; flex-wrap: wrap; }
-.app .range a { padding: 6px 12px; border-radius: 999px; text-decoration: none; font-size: 13px; font-weight: 650; color: var(--muted); border: 1px solid var(--line); }
+.app .range { display: flex; gap: 4px; margin: 0; flex-wrap: wrap; }
+.app .band-head:has(.range) { align-items: center; flex-wrap: wrap; }
+.app .range a { display: inline-flex; align-items: center; min-height: 34px; padding: 6px 12px; border-radius: 999px; text-decoration: none; font-size: 13px; font-weight: 650; color: var(--muted); border: 1px solid var(--field-line); }
 .app .range a[aria-current] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 .app .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .app .chart { margin: 0; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px 12px; min-width: 0; }
@@ -456,8 +485,10 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
   .app .server-trend { display: none; }
 }
 @media (max-width: 760px) {
+  html:has(> body.app) { scroll-padding: 16px 0 calc(84px + env(safe-area-inset-bottom)); }
   .app { display: block; font-size: 15.5px; background: var(--paper); }
-  .app .rail { position: sticky; top: 0; z-index: 3; min-height: 0; flex-direction: row; align-items: center; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; border-right: 0; border-bottom: 1px solid var(--line); background: rgba(242, 236, 226, .96); }
+  /* Static on phones: the bar only holds the logo, and a sticky one hides anchored headings and focused fields. */
+  .app .rail { position: static; z-index: 3; min-height: 0; flex-direction: row; align-items: center; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; border-right: 0; border-bottom: 1px solid var(--line); background: rgba(242, 236, 226, .96); }
   .app .rail-nav, .app .identity { display: none; }
   .app .page { padding: 22px 16px calc(96px + env(safe-area-inset-bottom)); }
   .app .tabs { display: grid; grid-template-columns: repeat(4, 1fr); position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; background: rgba(255, 253, 249, .97); border-top: 1px solid var(--line); padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); }
@@ -478,8 +509,12 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
   .app .pipeline { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 14px; }
   .app .pipeline::before, .app .journey::before { display: none; }
   .app .journey { grid-template-columns: repeat(7, minmax(0, 1fr)); }
-  .app .station .name { font-size: 10.5px; }
-  .app .station:not(.current) .name { color: transparent; height: 0; overflow: hidden; }
+  /* Seven labels do not fit a phone; the journey-text line names the stage and the list keeps names for screen readers. */
+  .app .station .name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .app .journey-text { display: block; margin: 12px 0 0; color: var(--ink); font-weight: 650; font-size: 14px; }
+  .app .station .mark { border-color: var(--field-line); }
+  .app .scroll > table { min-width: 640px; }
+  .app .range a { min-height: 44px; }
   .app .server-meters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
   .app .meter-detail { display: none; }
   .app .board { grid-template-columns: 1fr; }

@@ -1,5 +1,6 @@
 """Server-rendered pages for the multi-server dashboard. No JavaScript; every action is a form."""
 import datetime as dt
+import itertools
 import json
 import time
 
@@ -15,7 +16,7 @@ JOURNEY = [('prospect', 'Prospect'), ('demo', 'Demo'), ('proposal', 'Proposal'),
 TONES = {
     'online': 'good', 'active': 'good', 'live': 'good', 'succeeded': 'good', 'done': 'good', 'enrolled': 'good',
     'healthy': 'good', 'running': 'good', 'completed': 'good', 'bootstrapped': 'good', 'paid': 'good', 'won': 'good',
-    'stale': 'warning', 'waiting': 'warning', 'needs review': 'warning', 'pending enrollment': 'warning', 'staged': 'warning',
+    'stale': 'warning', 'waiting': 'warning', 'needs review': 'warning', 'pending enrollment': 'progress', 'staged': 'warning',
     'provisioning': 'progress', 'queued': 'progress', 'dispatched': 'progress', 'in progress': 'progress', 'onboarding': 'progress',
     'awaiting first report': 'progress', 'awaiting server': 'progress', 'confirm host key': 'warning', 'ready to bootstrap': 'progress',
     'pending': 'neutral', 'skipped': 'neutral', 'suspended': 'neutral', 'retired': 'neutral', 'interrupted': 'neutral',
@@ -24,12 +25,22 @@ TONES = {
     'demo': 'progress', 'proposal': 'progress', 'paused': 'neutral',
 }
 OK_MESSAGES = {
-    'demo': 'Demo requested. It is usually ready within a minute; refresh to see it.',
+    'demo': 'Demo requested. It is usually ready within a minute; this page updates on its own.',
     'customer': 'Customer added.', 'queued': 'Queued. The server picks it up within a few seconds.',
     'registered': 'Server registered. Start onboarding below.', 'template': 'Template registered.',
     'saved': 'Saved.', 'promotion': 'Promotion started. Readiness checks passed.', 'extended': 'Demo extended.',
     'rolled back': 'Rollback queued: production pauses and the demo resumes.',
+    'counted': 'Counted. Review what would move, then approve the selection.',
+    'selected': 'Selection approved. Deploy carries on with the next stages.',
+    'domain': 'DNS checked. HTTPS is enabled once every hostname points to the server.',
+    'live': 'Go-live approved. Email, background jobs and webhooks are being enabled.',
+    'retired': 'Demo retirement approved. It shows a paused notice from now on.',
+    'retried': 'Retrying the stage.', 'paused': 'Demo paused. The prospect sees a paused notice until you resume it.',
+    'resumed': 'Demo resuming. It is usually back within a minute.',
+    'password': 'New password requested. Show the login again in a few seconds to share it.',
 }
+IDENT = ' autocapitalize="none" autocorrect="off" spellcheck="false"'
+_ids = itertools.count(1)
 
 
 def now():
@@ -72,27 +83,54 @@ def button(label, kind='primary'):
     return f'<button class="button button-{kind}">{esc(label)}</button>'
 
 
-def field(label, name, value='', kind='text', hint='', required=False, attrs=''):
-    hint_html = f'<span class="hint">{esc(hint)}</span>' if hint else ''
-    return (f'<label class="field"><span class="field-label">{esc(label)}</span>'
-            f'<input name="{esc(name)}" type="{kind}" value="{esc(value)}"{" required" if required else ""} {attrs}>{hint_html}</label>')
+def _hint(hint):
+    """A hint rendered outside the label and linked by aria-describedby, so it is not part of the control's name."""
+    if not hint:
+        return '', '', ''
+    hint_id = f'h{next(_ids)}'
+    return f' aria-describedby="{hint_id}"', f'<span class="hint" id="{hint_id}">{esc(hint)}</span>', hint_id
 
 
-def select(label, name, options, chosen='', hint=''):
+def field(label, name, value='', kind='text', hint='', required=False, attrs='', ident=False):
+    """A labelled input. ident=True turns off iOS capitalisation and autocorrect for names, hostnames and phrases."""
+    control_id = f'f{next(_ids)}'
+    described, hint_html, _ = _hint(hint)
+    return (f'<div class="field"><label class="field-label" for="{control_id}">{esc(label)}</label>'
+            f'<input id="{control_id}" name="{esc(name)}" type="{kind}" value="{esc(value)}"{" required" if required else ""}'
+            f'{IDENT if ident else ""}{described} {attrs}>{hint_html}</div>')
+
+
+def phrase_field(phrase, action='confirm'):
+    """Typed confirmation. The phrase is shown as code that never wraps, and the input never autocorrects."""
+    control_id = f'f{next(_ids)}'
+    return (f'<div class="field"><label class="field-label" for="{control_id}">Type <code class="phrase">{esc(phrase)}</code> to {esc(action)}</label>'
+            f'<input id="{control_id}" name="confirmation" type="text" required autocomplete="off"{IDENT}></div>')
+
+
+def select(label, name, options, chosen='', hint='', required=False):
+    control_id = f'f{next(_ids)}'
+    described, hint_html, _ = _hint(hint)
     items = ''.join(f'<option value="{esc(value)}"{" selected" if value == chosen else ""}>{esc(text)}</option>'
                     for value, text in options)
-    hint_html = f'<span class="hint">{esc(hint)}</span>' if hint else ''
-    return f'<label class="field"><span class="field-label">{esc(label)}</span><select name="{esc(name)}">{items}</select>{hint_html}</label>'
+    return (f'<div class="field"><label class="field-label" for="{control_id}">{esc(label)}</label>'
+            f'<select id="{control_id}" name="{esc(name)}"{" required" if required else ""}{described}>{items}</select>{hint_html}</div>')
 
 
-def check(label, name, checked=True, hint=''):
-    hint_html = f'<span class="hint">{esc(hint)}</span>' if hint else ''
-    return (f'<label class="check"><input type="checkbox" name="{esc(name)}"{" checked" if checked else ""}>'
-            f'<span>{esc(label)}{hint_html}</span></label>')
+def check(label, name, checked=True, hint='', kind='checkbox', value='on'):
+    control_id = f'f{next(_ids)}'
+    described, hint_html, _ = _hint(hint)
+    return (f'<div class="check"><input id="{control_id}" type="{kind}" name="{esc(name)}" value="{esc(value)}"{" checked" if checked else ""}{described}>'
+            f'<div><label for="{control_id}">{esc(label)}</label>{hint_html}</div></div>')
 
 
-def empty(title, text, action=''):
-    return f'<div class="empty"><h3>{esc(title)}</h3><p>{esc(text)}</p>{action}</div>'
+def radios(legend, name, options, chosen):
+    """options: (value, label, hint). A fieldset so the group has a name."""
+    items = ''.join(check(label, name, value == chosen, hint, 'radio', value) for value, label, hint in options)
+    return f'<fieldset class="choices"><legend>{esc(legend)}</legend>{items}</fieldset>'
+
+
+def empty(title, text, action='', level=2):
+    return f'<div class="empty"><h{level}>{esc(title)}</h{level}><p>{esc(text)}</p>{action}</div>'
 
 
 def journey(stage, compact=False):
@@ -102,20 +140,32 @@ def journey(stage, compact=False):
     for index, (key, label) in enumerate(JOURNEY):
         state = 'done' if index < position else 'current' if index == position else 'todo'
         current = ' aria-current="step"' if state == 'current' else ''
-        items.append(f'<li class="station {state}"{current}><span class="mark" aria-hidden="true"></span><span class="name">{esc(label)}</span></li>')
+        done = '<span class="sr-only"> (done)</span>' if state == 'done' else ''
+        items.append(f'<li class="station {state}"{current}><span class="mark" aria-hidden="true"></span><span class="name">{esc(label)}{done}</span></li>')
     off = '' if position >= 0 else f'<p class="journey-off">{status(stage)}</p>'
-    return f'<ol class="journey{" journey-compact" if compact else ""}" aria-label="Customer journey">{"".join(items)}</ol>{off}'
+    line = ''
+    if position >= 0:
+        following = f' Next: {JOURNEY[position + 1][1]}.' if position + 1 < len(JOURNEY) else ''
+        line = f'<p class="journey-text" aria-hidden="true">Stage {position + 1} of {len(JOURNEY)}: {esc(JOURNEY[position][1])}.{esc(following)}</p>'
+    return f'<ol class="journey{" journey-compact" if compact else ""}" aria-label="Customer journey">{"".join(items)}</ol>{line}{off}'
 
 
-def layout(title, active, body, notice='', identity='', mode='read-only'):
+def layout(title, active, body, notice='', identity='', mode='read-only', refresh=False):
     nav = ''.join(f'<a href="{href}"{" aria-current=page" if href == active else ""}>{esc(label)}</a>' for label, href in NAV)
     tabs = ''.join(f'<a href="{href}"{" aria-current=page" if href == active or (href == "/more" and active not in [h for _, h in TABS]) else ""}>'
                    f'<span class="tab-icon tab-{esc(label.lower())}" aria-hidden="true"></span>{esc(label)}</a>' for label, href in TABS)
-    banner = f'<div class="notice {"notice-error" if notice.startswith("!") else "notice-ok"}" role="status">{esc(notice.lstrip("!"))}</div>' if notice else ''
+    failed = notice.startswith('!')
+    banner = (f'<div class="notice {"notice-error" if failed else "notice-ok"}" role="{"alert" if failed else "status"}">{esc(notice.lstrip("!"))}</div>'
+              if notice else '')
+    if refresh:
+        banner += '<p class="refreshing">Work is running. This page updates every 15 seconds.</p>'
+    # A refresh only while work runs and no form is open, so nothing typed is lost.
+    meta = '<meta http-equiv="refresh" content="15">' if refresh else ''
+    title = f'Error: {title}' if failed else title
     who = f'<p class="identity">{esc(identity)}<span>{esc(mode)}</span></p>' if identity else ''
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="light"><meta name="theme-color" content="#f2ece2">
+<meta name="color-scheme" content="light"><meta name="theme-color" content="#f2ece2">{meta}
 <title>{esc(title)} – Vlyntro Deploy</title><link rel="icon" type="image/svg+xml" href="/brand.svg">
 <link rel="stylesheet" href="/style.css"></head>
 <body class="app"><a href="#main" class="skip">Skip to content</a>
@@ -139,7 +189,7 @@ def attention(fleet, customers, promotions, overview):
         stage = next((item for item in plan['stages'] if item['status'] not in ('done', 'skipped')), None)
         if stage is None:
             continue
-        link = f'/promotions/{plan["id"]}'
+        link = f'/promotions/{plan["id"]}#stage-{stage["key"]}'
         if stage['status'] == 'failed':
             items.append(('critical', f'{company}’s promotion stopped at “{stage["label"]}”', stage.get('detail', ''), link, 'Review'))
         elif stage['key'] == 'go-live' and stage['status'] == 'pending':
@@ -153,11 +203,19 @@ def attention(fleet, customers, promotions, overview):
     for job in overview.get('jobs', []):
         if job['status'] == 'needs review':
             items.append(('critical', f'A job on {job.get("server", "local")} needs review', job.get('detail', ''), '/audit', 'Open audit log'))
+    silent = [server for server in fleet.get('servers', []) if server['presence'] in ('offline', 'stale')]
+    if len(silent) == 1:
+        server = silent[0]
+        items.append(('critical' if server['presence'] == 'offline' else 'warning', f'{server["label"]} stopped reporting',
+                      f'Last report {when(server.get("last_seen"))}.', f'/servers/{server["host"]}', 'Open server'))
+    elif silent:
+        # One item for a fleet-wide outage (usually the controller or the agents hostname), not one per server.
+        names = ', '.join(server['label'] for server in silent[:3]) + (f' and {len(silent) - 3} more' if len(silent) > 3 else '')
+        items.append(('critical' if any(server['presence'] == 'offline' for server in silent) else 'warning',
+                      f'{len(silent)} servers stopped reporting', f'{names}. If every server stopped at once, check the agents hostname first.',
+                      '/servers', 'Open servers'))
     for server in fleet.get('servers', []):
-        if server['presence'] in ('offline', 'stale'):
-            items.append(('critical' if server['presence'] == 'offline' else 'warning', f'{server["label"]} stopped reporting',
-                          f'Last report {when(server.get("last_seen"))}.', f'/servers/{server["host"]}', 'Open server'))
-        elif server['presence'] in ('pending enrollment', 'awaiting first report'):
+        if server['presence'] in ('pending enrollment', 'awaiting first report'):
             items.append(('action', f'Finish onboarding {server["label"]}', 'The server is registered but not reporting yet.',
                           f'/servers/{server["host"]}', 'Continue onboarding'))
         summary = server.get('summary') or {}
@@ -177,11 +235,12 @@ def attention(fleet, customers, promotions, overview):
     return sorted(items, key=lambda item: order[item[0]])
 
 
-def attention_list(items, limit=8):
+def attention_list(items, limit=8, level=3):
     if not items:
         return ''
-    rows = ''.join(f'''<li class="attention-{kind}"><div><h3>{esc(title)}</h3><p>{esc(detail)}</p></div>
-        <a class="button button-{"primary" if kind == "action" else "quiet"}" href="{esc(link)}">{esc(cta)}</a></li>'''
+    # Secondary buttons: the hero owns the single primary action on the page.
+    rows = ''.join(f'''<li class="attention-{kind}"><div><h{level}>{esc(title)}</h{level}><p>{esc(detail)}</p></div>
+        <a class="button button-{"secondary" if kind in ("action", "critical") else "quiet"}" href="{esc(link)}">{esc(cta)}</a></li>'''
                    for kind, title, detail, link, cta in items[:limit])
     return f'<ul class="attention" aria-label="Needs your attention">{rows}</ul>'
 
@@ -210,7 +269,7 @@ def overview(fleet, customers, promotions, ops):
     stages = {key: [row for row in people if row['stage'] == key] for key, _ in JOURNEY}
     pipeline = ''.join(f'<li><a href="/customers#stage-{key}"><span class="count">{len(stages[key])}</span><span>{esc(label)}</span></a></li>'
                        for key, label in JOURNEY)
-    fleet_rows = server_rows(servers)
+    fleet_rows = server_rows(servers, level=3)
     names = {row['id']: row['company'] for row in people}
     activity = ''.join(f'<li><span class="activity-what">{esc(row["event"].capitalize())}: {esc(row["action"])} '
                        f'<strong>{esc(names.get(row["project"], row["project"]))}</strong></span><span class="activity-when">{esc(when(row["at"]))}</span></li>'
@@ -218,17 +277,17 @@ def overview(fleet, customers, promotions, ops):
     later = f'<h2 class="attention-head">Also waiting on you</h2>{attention_list(items)}' if items else ''
     return f'''<section class="hero"><h1>{esc(headline)}</h1><p class="lede">{esc(lede)}</p>{lead}</section>
       {later}
-      <section class="band"><div class="band-head"><h2>Customer pipeline</h2><a href="/customers/new-demo" class="button button-primary">Create a demo</a></div>
+      <section class="band"><div class="band-head"><h2>Customer pipeline</h2><a href="/customers/new-demo" class="button button-{"secondary" if lead else "primary"}">Create a demo</a></div>
       <ol class="pipeline">{pipeline}</ol></section>
       <section class="band"><div class="band-head"><h2>Servers</h2><a href="/servers" class="text-link">All servers</a></div>{fleet_rows}</section>
       <section class="band"><div class="band-head"><h2>Recent activity</h2><a href="/audit" class="text-link">Audit log</a></div>
       <ul class="activity">{activity or "<li>No activity yet.</li>"}</ul></section>'''
 
 
-def server_rows(servers):
+def server_rows(servers, level=2):
     if not servers:
         return empty('No servers yet', 'Register the VPS you bought and Deploy will set it up over SSH.',
-                     '<a class="button button-primary" href="/servers#add">Register a server</a>')
+                     '<a class="button button-primary" href="/servers#add">Register a server</a>', level)
     rows = []
     for row in servers:
         summary = row.get('summary') or {}
@@ -249,9 +308,15 @@ def server_rows(servers):
 
 # Customers -------------------------------------------------------------------
 
-def instance_line(row):
+def instance_line(row, linked=True):
     host = next(iter(row['hostnames'].values()), '') if row['hostnames'] else ''
-    link = f'<a href="https://{esc(host)}" class="text-link" rel="noopener">{esc(host)}</a>' if host else '<span class="muted">No domain yet</span>'
+    if not host:
+        link = '<span class="muted">No domain yet</span>'
+    elif linked:
+        link = f'<a href="https://{esc(host)}" class="text-link" rel="noopener">{esc(host)}</a>'
+    else:
+        # Plain text on the board: a link under the card link is too easy to mis-tap and opens the prospect's live demo.
+        link = f'<span class="instance-host">{esc(host)}</span>'
     extra = f', {until(row["expires_at"])}' if row['kind'] == 'demo' and row['status'] == 'active' else ''
     kind = 'Demo' if row['kind'] == 'demo' else 'Production'
     return f'<li class="instance"><span class="instance-kind">{kind}</span>{status(row["status"])}{link}<span class="muted">{esc(row["server"])}{esc(extra)}</span></li>'
@@ -270,7 +335,7 @@ def customers(data):
             continue
         cards = ''.join(f'''<li class="customer-card"><a href="/customers/{esc(row["id"])}"><strong>{esc(row["company"])}</strong>
             <span>{esc(row["contact"] or row["email"] or "No contact yet")}</span></a>
-            <ul class="instances">{"".join(instance_line(item) for item in row["instances"][:2])}</ul></li>''' for row in members)
+            <ul class="instances">{"".join(instance_line(item, False) for item in row["instances"][:2])}</ul></li>''' for row in members)
         columns.append(f'''<section class="stage-column" id="stage-{key}" aria-labelledby="stage-{key}-h">
           <h2 id="stage-{key}-h">{esc(label)} <span class="count">{len(members)}</span></h2>
           <ul>{cards or '<li class="stage-empty">None</li>'}</ul></section>''')
@@ -279,7 +344,10 @@ def customers(data):
       <div class="board">{"".join(columns)}</div>'''
 
 
-def new_demo(data, token, chosen=''):
+def new_demo(data, token, chosen='', template_name='', values=None):
+    """Two steps when there is more than one CRM: choose the template (a GET), then fill in its branding and modules."""
+    values = values or {}
+    submitted = bool(values)
     templates = [row for row in data.get('templates', []) if row['status'] == 'active']
     if not templates:
         return ('<section class="hero"><h1>Create a demo</h1></section>'
@@ -288,44 +356,62 @@ def new_demo(data, token, chosen=''):
     latest = {}
     for row in templates:
         latest.setdefault(row['name'], row)
-    template = latest[next(iter(latest))]
+    customer_query = f'&customer={esc(chosen)}' if chosen else ''
+    if template_name not in latest:
+        if len(latest) > 1:
+            options = ''.join(f'''<li><a class="template-option" href="/customers/new-demo?template={esc(name)}{customer_query}">
+                <strong>{esc(row["title"])}</strong><span>Version {esc(row["version"])}. {len(row["modules"])} optional module{"s" if len(row["modules"]) != 1 else ""}:
+                {esc(", ".join(spec["label"] for spec in row["modules"].values()) or "none")}.</span></a></li>''' for name, row in latest.items())
+            return ('<section class="hero"><h1>Create a demo</h1><p class="lede">Choose the CRM to show. Its branding options and modules come next.</p></section>'
+                    f'<section class="band"><h2>Which CRM?</h2><ul class="template-options">{options}</ul></section>')
+        template_name = next(iter(latest))
+    template = latest[template_name]
     hosts = [(row['host'], f'{row["label"]} ({row["presence"]})') for row in data.get('hosts', [])
              if row['capabilities'].get('packages')]
     people = [('', 'New customer')] + [(row['id'], row['company']) for row in data.get('customers', [])
                                        if row['stage'] in ('prospect', 'demo', 'proposal')]
-    branding = ''.join(field(spec['label'], f'branding.{key}', '#2A6F4E' if spec.get('type') == 'color' else '',
-                             'color' if spec.get('type') == 'color' else 'url' if spec.get('type') == 'url' else 'text',
-                             'Leave empty to use the company name' if key == 'company' else '')
-                       for key, spec in template['branding'].items())
-    modules = ''.join(check(spec['label'], f'module.{key}', True) for key, spec in template['modules'].items())
+    value = lambda name, default='': values.get(name, default)
+    picked = lambda name, default=True: (name in values) if submitted else default
+
+    def brand(key, spec):
+        kind = {'color': 'color', 'url': 'url'}.get(spec.get('type'), 'text')
+        label = 'Name shown in the CRM' if key == 'company' else spec['label']
+        return field(label, f'branding.{key}', value(f'branding.{key}', '#2A6F4E' if kind == 'color' else ''), kind,
+                     'Leave empty to use the company name' if key == 'company' else '', ident=kind == 'url')
+    branding = ''.join(brand(key, spec) for key, spec in template['branding'].items())
+    modules = ''.join(check(spec['label'], f'module.{key}', picked(f'module.{key}')) for key, spec in template['modules'].items())
+    modules_html = f'<fieldset class="choices"><legend>Modules</legend>{modules}</fieldset>' if modules else ''
     domain = data.get('settings', {}).get('demo_domain', 'demo.vlyntro.com')
+    another = (f' <a class="text-link" href="/customers/new-demo{"?customer=" + esc(chosen) if chosen else ""}">Choose another CRM</a>'
+               if len(latest) > 1 else '')
+    change = f'<p class="chosen-template">{esc(template["title"])}, version {esc(template["version"])}{another}</p>'
     body = f'''
       <fieldset><legend>Customer</legend>
-        {select('Customer', 'customer', people, chosen, hint='Pick an existing prospect or create a new one below.')}
-        <div class="grid-2">{field('Company name', 'company', hint='Used for a new customer and the demo’s branding')}
-        {field('Contact name', 'contact')}</div>
-        <div class="grid-2">{field('Contact email', 'email', kind='email')}{field('Vlyntro CRM company ID', 'crm_ref', hint='Optional. Links sales events from Vlyntro CRM.')}</div>
+        {select('Customer', 'customer', people, value('customer', chosen), hint='Pick an existing prospect, or leave “New customer” and fill in the details below.')}
+        <div class="grid-2">{field('Company name', 'company', value('company'), hint='Only for a new customer')}
+        {field('Contact name', 'contact', value('contact'))}</div>
+        <div class="grid-2">{field('Contact email', 'email', value('email'), kind='email')}{field('Vlyntro CRM company ID', 'crm_ref', value('crm_ref'), hint='Optional. Links sales events from Vlyntro CRM.', ident=True)}</div>
       </fieldset>
-      <fieldset><legend>CRM</legend>
-        {select('Template', 'template', [(name, f'{row["title"]} {row["version"]}') for name, row in latest.items()])}
+      <fieldset><legend>CRM</legend>{change}
         <div class="grid-2">{branding}</div>
-        <div class="checks">{modules}</div>
+        {modules_html}
       </fieldset>
       <fieldset><legend>Demo</legend>
-        <div class="grid-2">{field('Short name', 'slug', hint=f'Becomes name.{domain}. Leave empty to use the company name.')}
-        {field('Length in days', 'days', '14', 'number', attrs='min="1" max="90"')}</div>
-        <div class="grid-2">{select('Server', 'server', [('', 'Choose automatically')] + hosts)}
-        {field('Demo login email', 'login_email', kind='email', hint='Defaults to demo@name.example')}</div>
-        <div class="checks">{check('Sample data', 'sample_data', True, 'Synthetic records, tagged so they never reach production')}
-        {check('Access gate', 'gate', True, 'A second password in front of the demo, so it is never public')}</div>
+        <div class="grid-2">{field('Short name', 'slug', value('slug'), hint=f'Becomes name.{domain}. Leave empty to use the company name.', ident=True)}
+        {field('Length in days', 'days', value('days', '14'), 'number', attrs='min="1" max="90" inputmode="numeric"')}</div>
+        <div class="grid-2">{select('Server', 'server', [('', 'Choose automatically')] + hosts, value('server'))}
+        {field('Demo login email', 'login_email', value('login_email'), kind='email', hint='Defaults to demo@name.example')}</div>
+        <div class="checks">{check('Sample data', 'sample_data', picked('sample_data'), 'Synthetic records, tagged so they never reach production')}
+        {check('Access gate', 'gate', picked('gate'), 'A second password in front of the demo, so it is never public')}</div>
         <p class="assurance">Email, automations and webhooks cannot leave a demo: it runs on a network with no internet access and never receives production keys.</p>
       </fieldset>
       <div class="actions">{button('Create demo')}<a class="button button-quiet" href="/customers">Cancel</a></div>'''
     return (f'<section class="hero"><h1>Create a demo</h1><p class="lede">A branded, isolated CRM with sample data and a private login, ready in about a minute.</p></section>'
-            + form('demo-create', token, {}, body, '/customers/new-demo', 'wizard'))
+            + form('demo-create', token, {'template': template_name, 'version': template['version']}, body, '/customers/new-demo', 'wizard'))
 
 
-def customer(data, token, operator):
+def customer(data, token, operator, values=None):
+    values = values or {}
     row = data['customer']
     demos = [item for item in row['instances'] if item['kind'] == 'demo']
     production = [item for item in row['instances'] if item['kind'] == 'production']
@@ -335,17 +421,21 @@ def customer(data, token, operator):
         actions = ''
         if operator:
             back = f'/customers/{row["id"]}'
-            buttons = []
+            buttons, risky = [], ''
             if item['status'] == 'active':
                 buttons.append(form('reveal', token, {'instance': item['id']}, button('Show login', 'secondary'), back))
-                if item['kind'] == 'demo':
-                    buttons.append(form('login-rotate', token, {'instance': item['id']}, button('New password', 'quiet'), back))
-                    buttons.append(form('demo-suspend', token, {'instance': item['id']}, button('Pause', 'quiet'), back))
             if item['kind'] == 'demo' and item['status'] in ('active', 'suspended'):
                 buttons.append(form('demo-extend', token, {'instance': item['id'], 'days': '7'}, button('Add 7 days', 'quiet'), back))
             if item['status'] == 'suspended' and item['kind'] == 'demo':
-                buttons.append(form('demo-resume', token, {'instance': item['id']}, button('Resume', 'quiet'), back))
-            actions = f'<div class="panel-actions">{"".join(buttons)}</div>'
+                buttons.append(form('demo-resume', token, {'instance': item['id']}, button('Resume demo', 'quiet'), back))
+            if item['status'] == 'active' and item['kind'] == 'demo':
+                # Both cut off a prospect who may be using the demo right now, so they sit behind a disclosure.
+                risky = f'''<details class="danger-zone"><summary>Pause or reset the login</summary>
+                  <p>Pausing shows the prospect a paused notice until you resume it. Their data is kept.</p>
+                  {form('demo-suspend', token, {'instance': item['id']}, button('Pause demo', 'danger'), back)}
+                  <p>A new password signs out everyone using the current login. Share the new one afterwards.</p>
+                  {form('login-rotate', token, {'instance': item['id']}, button('Create a new password', 'quiet'), back)}</details>'''
+            actions = f'<div class="panel-actions">{"".join(buttons)}</div>{risky}'
         facts = [('Status', status(item['status'])), ('Address', f'<a class="text-link" href="https://{esc(host)}" rel="noopener">{esc(host)}</a>' if host else 'Not assigned'),
                  ('Server', f'<a class="text-link" href="/servers/{esc(item["server"])}">{esc(item["server"])}</a>'),
                  ('Template', esc(f'{item["template"]} {item["version"]}'))]
@@ -361,27 +451,46 @@ def customer(data, token, operator):
         promote = f'''<section class="panel panel-accent"><h2>Promotion to production</h2><p>{status(plan["status"])} Updated {esc(when(plan["updated"]))}.</p>
           <a class="button button-primary" href="/promotions/{esc(plan["id"])}">Open promotion</a></section>'''
     elif active_demo and operator:
-        hosts = [(item['host'], item['label']) for item in data.get('hosts', [])
+        hosted = {}
+        for person in data.get('customers', []):
+            for item in person['instances']:
+                if item['status'] not in ('retired', 'deleted'):
+                    hosted.setdefault(item['server'], []).append(person['company'])
+        def describe(item):
+            names = sorted(set(hosted.get(item['host'], [])))
+            return f'{item["label"]} (empty)' if not names else f'{item["label"]} (hosts {", ".join(names[:2])}{" and more" if len(names) > 2 else ""})'
+        hosts = [(item['host'], describe(item)) for item in data.get('hosts', [])
                  if item['capabilities'].get('packages') and item['presence'] == 'online']
         closed = row['stage'] in ('won', 'paid', 'onboarding', 'live')
-        controls = (select('Production server', 'server', hosts or [('', 'No ready server: register one first')],
-                           hint='A dedicated VPS is recommended for each customer')
-                    + select('What moves', 'mode', [('clean', 'Clean start: branding and modules only'),
-                                                    ('selective', 'Selective: approved records the customer entered')])
-                    + field('Customer administrator email', 'owner_email', row['email'], 'email', 'Receives the production owner login'))
-        if not closed:
-            controls += field('Reason to promote before the sale closes', 'override', hint='Required while the deal is not won or paid')
-        controls += f'<div class="actions">{button("Start promotion")}<a class="button button-quiet" href="/servers#add">Register a server</a></div>'
-        promote = (f'<section class="panel panel-accent"><h2>Promote to production</h2>'
-                   f'<p>Moves this CRM to its own server with fresh secrets. Synthetic demo records never move.</p>'
-                   + form('promotion-start', token, {'instance': active_demo['id']}, controls, f'/customers/{row["id"]}', 'stack') + '</section>')
+        package = next((item for item in data.get('templates', []) if item['name'] == active_demo['template']
+                        and item['version'] == active_demo['version']), {})
+        modes = package.get('promotion') or ['clean']
+        if not hosts:
+            promote = ('<section class="panel panel-accent"><h2>Promote to production</h2>'
+                       + empty('No production server is ready', 'Register the customer’s VPS and onboard it. It appears here once its agent reports.',
+                               '<a class="button button-primary" href="/servers#add">Register a server</a>') + '</section>')
+        else:
+            controls = (select('Production server', 'server', [('', 'Choose a server')] + hosts, values.get('server', ''),
+                               hint='Use the customer’s dedicated VPS. Servers already hosting other customers are labelled.', required=True)
+                        + radios('What moves', 'mode', [choice for choice in (
+                            ('clean', 'Clean start', 'Branding and modules only. Production starts empty.'),
+                            ('selective', 'Selective', 'Also the real records the customer entered during the demo. Synthetic records never move.'))
+                            if choice[0] in modes], values.get('mode', 'clean'))
+                        + field('Customer administrator email', 'owner_email', values.get('owner_email', row['email']), 'email', 'Receives the production owner login'))
+            if not closed:
+                controls += field('Reason to promote before the sale closes', 'override', values.get('override', ''),
+                                  hint='Required while the deal is not won or paid. Recorded in the audit log.', required=True)
+            controls += f'<div class="actions">{button("Start promotion")}</div>'
+            promote = (f'<section class="panel panel-accent"><h2>Promote to production</h2>'
+                       f'<p>Moves this CRM to its own server with fresh secrets. Nothing changes for the customer until you approve go-live.</p>'
+                       + form('promotion-start', token, {'instance': active_demo['id']}, controls, f'/customers/{row["id"]}', 'stack') + '</section>')
     stage_form = ''
     if operator:
         stage_form = ('<details class="manual"><summary>Change stage manually</summary><p>Stages usually follow Vlyntro CRM events. '
                       'A manual change needs a reason for the audit log.</p>'
                       + form('customer-stage', token, {'customer': row['id']},
-                             '<div class="grid-2">' + select('Stage', 'stage', [(key, label) for key, label in JOURNEY] + [('lost', 'Lost'), ('paused', 'Paused')], row['stage'])
-                             + field('Reason', 'reason', required=True) + '</div>' + button('Update stage', 'secondary'),
+                             '<div class="grid-2">' + select('Stage', 'stage', [(key, label) for key, label in JOURNEY] + [('lost', 'Lost'), ('paused', 'Paused')], values.get('stage', row['stage']))
+                             + field('Reason', 'reason', values.get('reason', ''), required=True) + '</div>' + button('Update stage', 'secondary'),
                              f'/customers/{row["id"]}', 'stack') + '</details>')
     history = ''.join(f'<li><span class="activity-what">{esc(item["event"].capitalize())}: {esc(item["action"])}'
                       f'{" — " + esc(item["detail"]) if item.get("detail") else ""}</span><span class="activity-when">{esc(when(item["at"]))}</span></li>'
@@ -422,22 +531,36 @@ def promotion(plan, token, operator):
         if is_current and operator:
             body += stage_form(plan, item, token)
         gate = item['kind'] == 'approval'
-        stations.append(f'''<li class="stop stop-{esc(item["status"])}{" stop-gate" if gate else ""}{" stop-current" if is_current else ""}"
+        stations.append((item['status'], f'''<li id="stage-{esc(item["key"])}" class="stop stop-{esc(item["status"])}{" stop-gate" if gate else ""}{" stop-current" if is_current else ""}"
             {' aria-current="step"' if is_current else ''}><span class="stop-mark" aria-hidden="true"></span>
-            <div class="stop-body"><h3><span class="stop-number">{index}.</span> {esc(item["label"])} {stage_status(item, is_current)}</h3>{body}</div></li>''')
+            <div class="stop-body"><h3><span class="stop-number">{index}.</span> {esc(item["label"])} {stage_status(item, is_current)}</h3>{body}</div></li>'''))
+    # Completed stages fold away while the promotion runs, so the open gate is near the top on a phone.
+    finished = 0
+    while finished < len(stations) and stations[finished][0] in ('done', 'skipped'):
+        finished += 1
+    route = ''.join(html for _, html in stations)
+    if plan['status'] == 'in progress' and finished >= 2:
+        route = (f'<details class="done-stages"><summary>{finished} of {len(stations)} stages done</summary>'
+                 f'<ol class="route">{"".join(html for _, html in stations[:finished])}</ol></details>'
+                 f'<ol class="route" start="{finished + 1}" aria-label="Remaining stages">{"".join(html for _, html in stations[finished:])}</ol>')
+    else:
+        route = f'<ol class="route" aria-label="Promotion stages">{route}</ol>'
     customer_record = plan.get('customer_record', {})
     destination = plan.get('destination', {})
     rollback = ''
     if operator and plan['status'] in ('in progress', 'completed'):
-        phrase = f'ROLLBACK {plan["destination_project"]}'
         rollback = f'''<details class="danger-zone" id="rollback"><summary>Roll back this promotion</summary>
           <p>Pauses production and resumes the demo. Production data is kept, not deleted. Revert any DNS records you changed.</p>
-          {form('promotion-rollback', token, {'plan': plan['id']}, field(f'Type {phrase}', 'confirmation', required=True, attrs='autocomplete="off"') + button('Roll back', 'danger'), f'/promotions/{plan["id"]}', 'stack')}</details>'''
+          {form('promotion-rollback', token, {'plan': plan['id']}, phrase_field(f'ROLLBACK {plan["destination_project"]}', 'roll back') + button('Roll back', 'danger'), f'/promotions/{plan["id"]}', 'stack')}</details>'''
     mode = 'Selective: configuration and approved customer records' if plan['mode'] == 'selective' else 'Clean start'
     return f'''<section class="hero"><p class="crumb"><a href="/customers/{esc(plan["customer"])}">{esc(customer_record.get("company", "Customer"))}</a></p>
       <h1>Promote to production</h1><p class="lede">{esc(plan["data"]["source_project"])} to {esc(plan["destination_project"])} on
       {esc(destination.get("label") or plan["destination_server"])}. {esc(mode)}.</p>{status(plan["status"])}</section>
-      <ol class="route" aria-label="Promotion stages">{"".join(stations)}</ol>{rollback}'''
+      <section id="stages"><h2 class="sr-only">Stages</h2>{route}</section>{rollback}'''
+
+
+def promotion_running(plan):
+    return plan['status'] == 'in progress' and any(item['status'] == 'running' for item in plan['stages'])
 
 
 def stage_status(item, is_current):
@@ -457,8 +580,10 @@ def stage_form(plan, item, token):
                         '<p>Nothing from the demo database moves. Production starts with the package defaults, the demo’s branding and modules, and a new owner login.</p>'
                         + button('Confirm clean start'), back, 'stack')
         counts = item.get('evidence', {}).get('counts')
-        controls = check('Configuration (settings, pipelines, templates)', 'scope.configuration', True) + \
-            check('Customer records entered during the demo', 'scope.customer', True, 'Synthetic sample records are always excluded')
+        controls = ('<fieldset class="choices"><legend>Move to production</legend>'
+                    + check('Configuration', 'scope.configuration', True, 'Settings, pipelines and templates')
+                    + check('Customer records entered during the demo', 'scope.customer', True, 'Synthetic sample records are always excluded')
+                    + '</fieldset>')
         if counts and item['status'] == 'waiting':
             controls += '<input type="hidden" name="confirm" value="on">' + button('Approve this selection')
         else:
@@ -467,8 +592,10 @@ def stage_form(plan, item, token):
     if key == 'domain':
         roles = plan.get('manifest', {}).get('roles', ['app'])
         address = plan.get('destination', {}).get('address') or 'the server address'
+        primary = plan['manifest'].get('primary')
         hosts = ''.join(field(f'{role.capitalize()} hostname', f'host.{role}', plan['data'].get('hostnames', {}).get(role, ''),
-                              hint='Required' if role == plan['manifest'].get('primary') else 'Optional') for role in roles)
+                              hint='Required, for example crm.customer.com' if role == primary else 'Optional',
+                              required=role == primary, ident=True, attrs='inputmode="url"') for role in roles)
         records = (f'<p>Ask the customer (or their DNS host) to create an A record for each hostname pointing to <code>{esc(address)}</code>. '
                    'Lower the TTL to 300 seconds a day ahead if the domain already serves another site.</p>')
         dns = item.get('evidence', {}).get('dns', {})
@@ -481,33 +608,35 @@ def stage_form(plan, item, token):
     if key == 'go-live':
         phrase = f'GO LIVE {plan["destination_project"]}@{plan["destination_server"]}'
         supplied = ''.join(field(entry['label'], f'supply.{entry["name"]}', kind='password' if entry['secret'] else 'text',
-                                 hint='Sealed for the server; Deploy cannot read it back', attrs='autocomplete="off"')
+                                 hint='Sealed for the server; Deploy cannot read it back', attrs='autocomplete="off"', ident=True)
                            for entry in plan.get('manifest', {}).get('supplied', []))
         return ('<p>Go-live turns on email, background jobs and webhooks for the customer. Production keys go straight to the server, encrypted.</p>'
                 + form('promotion-approve', token, {'plan': plan['id']}, supplied
-                       + field(f'Type {phrase}', 'confirmation', required=True, attrs='autocomplete="off"') + button('Go live'), back, 'stack'))
+                       + phrase_field(phrase, 'go live') + button('Go live'), back, 'stack'))
     if key == 'retire-demo':
         phrase = f'RETIRE {plan["data"]["source_project"]}'
         return form('promotion-approve', token, {'plan': plan['id']},
                     '<p>The demo address shows a paused notice. It stays on its server for 14 days in case you need to roll back.</p>'
-                    + field(f'Type {phrase}', 'confirmation', required=True, attrs='autocomplete="off"') + button('Retire demo'), back, 'stack')
+                    + phrase_field(phrase, 'retire the demo') + button('Retire demo'), back, 'stack')
     if item['status'] == 'running':
-        return '<p class="muted">Working. This page shows progress when you refresh.</p>'
+        return '<p class="muted">Working. Progress appears here automatically.</p>'
     return ''
 
 
 # Servers -----------------------------------------------------------------------
 
-def servers(fleet, onboarding_data, token, operator):
+def servers(fleet, onboarding_data, token, operator, values=None):
+    values = values or {}
+    value = values.get
     register = ''
     if operator:
-        controls = f'''<div class="grid-2">{field('Server ID', 'host', hint='Lowercase, for example northwind-prod', required=True)}
-          {field('Display name', 'label', required=True)}</div>
-          <div class="grid-2">{select('Provider', 'provider', [('SSD Nodes', 'SSD Nodes'), ('Hetzner', 'Hetzner'), ('DigitalOcean', 'DigitalOcean'), ('Other', 'Other')])}
-          {field('Location', 'location', hint='For example Seattle')}</div>
-          <div class="grid-2">{select('Environment', 'environment', [('production', 'Production'), ('staging', 'Staging'), ('development', 'Development'), ('isolated', 'Isolated test')])}
-          {field('Public IP address', 'address', hint='Add it later if the provider has not sent it yet')}</div>
-          {field('Purpose', 'purpose', hint='For example: dedicated CRM for Northwind Glass')}
+        controls = f'''<div class="grid-2">{field('Server ID', 'host', value('host', ''), hint='Lowercase letters, digits and hyphens, for example northwind-prod', required=True, ident=True, attrs='maxlength="63"')}
+          {field('Display name', 'label', value('label', ''), required=True)}</div>
+          <div class="grid-2">{select('Provider', 'provider', [('SSD Nodes', 'SSD Nodes'), ('Hetzner', 'Hetzner'), ('DigitalOcean', 'DigitalOcean'), ('Other', 'Other')], value('provider', ''))}
+          {field('Location', 'location', value('location', ''), hint='For example Seattle')}</div>
+          <div class="grid-2">{select('Environment', 'environment', [('production', 'Production'), ('staging', 'Staging'), ('development', 'Development'), ('isolated', 'Isolated test')], value('environment', ''))}
+          {field('Public IP address', 'address', value('address', ''), hint='Add it later if the provider has not sent it yet', ident=True, attrs='inputmode="decimal"')}</div>
+          {field('Purpose', 'purpose', value('purpose', ''), hint='For example: dedicated CRM for Northwind Glass')}
           <div class="actions">{button('Register server')}</div>'''
         register = f'<section class="panel" id="add"><h2>Register a server</h2><p>Registration grants nothing by itself. Onboarding sets the server up over SSH after you confirm its host key.</p>{form("register", token, {}, controls, "/servers", "stack")}</section>'
     return f'''<section class="hero"><h1>Servers</h1><p class="lede">Every server reports through its own agent. Nothing connects to them from outside.</p></section>
@@ -528,10 +657,10 @@ def onboarding_panel(server, record, settings, fingerprint, token, operator):
                  if record.get('public_key') else '')
     if not server.get('address'):
         steps.append('<li><h3>Address</h3>' + form('server-update', token, {'host': server['host']},
-                                                   field('Public IP address', 'address', required=True) + button('Save address'), back) + '</li>')
+                                                   field('Public IP address', 'address', required=True, ident=True, attrs='inputmode="decimal"') + button('Save address'), back) + '</li>')
     elif record['status'] in ('awaiting server', 'bootstrap failed') or not record.get('candidates'):
         steps.append(f'<li><h3>Host key</h3><p>Once the VPS has booted, fetch its host key from <code>{esc(server["address"])}</code>.</p>'
-                     + form('onboard-scan', token, {'server': server['host']}, field('SSH port', 'port', '22', 'number') + button('Fetch host key'), back) + '</li>')
+                     + form('onboard-scan', token, {'server': server['host']}, field('SSH port', 'port', '22', 'number', attrs='min="1" max="65535" inputmode="numeric"') + button('Fetch host key'), back) + '</li>')
     if record['status'] == 'confirm host key' and record.get('candidates'):
         options = [(value, value) for value in record['candidates']]
         steps.append('<li><h3>Confirm the fingerprint</h3><p>Compare with the fingerprint in the provider’s console or welcome email. Choose the one that matches exactly.</p>'
@@ -557,11 +686,11 @@ def server(detail, onboarding_data, token, operator):
     charts_html = ''
     if summary:
         mem_rows = series.get('mem_used', [])
-        charts_html = f'''<div class="range" role="group" aria-label="Time range">{ranges}</div><div class="chart-grid">
+        charts_html = f'''<section class="band"><div class="band-head"><h2>Resource use</h2><div class="range" role="group" aria-label="Time range">{ranges}</div></div><div class="chart-grid">
           {charts.area_chart('cpu', 'CPU', series.get('cpu', []), seconds)}
           {charts.area_chart('mem', 'Memory', mem_rows, seconds, 'bytes', capacity=summary.get('memory_total'))}
           {charts.area_chart('disk', 'Root disk', series.get('disk_used', []), seconds, 'bytes', capacity=summary.get('disk_total'))}
-          {charts.area_chart('net', 'Network in', series.get('net_rx', []), seconds, 'rate')}</div>'''
+          {charts.area_chart('net', 'Network in', series.get('net_rx', []), seconds, 'rate')}</div></section>'''
     forecast = detail.get('forecasts', {}).get('disk', {})
     outlook = ''
     if summary and forecast.get('days') is not None:
@@ -671,15 +800,16 @@ def backups(data):
 def alerts(items):
     return ('<section class="hero"><h1>Alerts</h1><p class="lede">Derived from the latest server reports, jobs and the customer pipeline. '
             'Configurable thresholds and notifications are not built yet.</p></section>'
-            + (attention_list(items, 50) or empty('No alerts', 'Every server is reporting and nothing is waiting on you.')))
+            + (attention_list(items, 50, level=2) or empty('No alerts', 'Every server is reporting and nothing is waiting on you.')))
 
 
-def audit(data):
+def audit(data, customers_data=None):
     verified, broken = data.get('chain', (0, None))
+    names = {row['id']: row['company'] for row in (customers_data or {}).get('customers', [])}
     chain = (f'{status("done", "Chain verified")} {verified} entries, each linked to the one before.' if broken is None
              else f'{status("failed", "Chain broken")} Entry {broken} does not match its predecessor. Investigate before trusting later entries.')
     rows = ''.join(f'''<tr><td>{esc(when(row["at"]))}</td><td>{esc(row.get("actor", ""))}</td><td>{esc(row.get("server", ""))}</td>
-        <th scope="row">{esc(row["project"])}</th><td>{esc(row["action"])}</td><td>{esc(row["event"])}</td><td>{esc(row.get("detail", ""))}</td></tr>'''
+        <th scope="row">{esc(names.get(row["project"], row["project"]))}</th><td>{esc(row["action"])}</td><td>{esc(row["event"])}</td><td>{esc(row.get("detail", ""))}</td></tr>'''
                    for row in data.get('entries', []))
     return f'''<section class="hero"><h1>Audit log</h1><p class="lede">Every privileged action, approval and credential view.</p><p>{chain}</p></section>
       <div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Who</th><th scope="col">Server</th><th scope="col">Target</th>
@@ -692,18 +822,19 @@ def settings(lifecycle_data, onboarding_data, token, operator):
                         f'<td>{esc(", ".join(row["promotion"]))}</td><td>{esc(when(row["at"]))}</td></tr>' for row in lifecycle_data.get('templates', []))
     lifecycle_form = template_form = onboarding_form = ''
     if operator:
-        lifecycle_form = ''.join(form('lifecycle-setting', token, {'key': key}, field(label, 'value', values.get(key, ''), kind) + button('Save', 'quiet'),
+        lifecycle_form = ''.join(form('lifecycle-setting', token, {'key': key}, field(label, 'value', values.get(key, ''), kind, ident=kind == 'text') + button('Save', 'quiet'),
                                       '/settings', 'inline-form') for key, label, kind in
                                  (('demo_domain', 'Demo domain', 'text'), ('demo_days', 'Default demo length (days)', 'number')))
-        template_form = form('template-register', token, {}, '<label class="field"><span class="field-label">Package manifest (vlyntro-package.json)</span>'
-                             '<textarea name="manifest" rows="8" required spellcheck="false"></textarea><span class="hint">Images must be pinned by digest. Unknown keys are refused.</span></label>'
+        template_form = form('template-register', token, {}, '<div class="field"><label class="field-label" for="manifest">Package manifest (vlyntro-package.json)</label>'
+                             '<textarea id="manifest" name="manifest" rows="8" required spellcheck="false" autocapitalize="none" autocorrect="off" aria-describedby="manifest-hint"></textarea>'
+                             '<span class="hint" id="manifest-hint">Images must be pinned by digest. Unknown keys are refused.</span></div>'
                              + button('Register template'), '/settings', 'stack')
         current = onboarding_data.get('settings', {})
         onboarding_form = form('onboard-settings', token, {},
-                               '<div class="grid-2">' + field('Agent connection', 'controller_url', current.get('controller_url', ''), hint='The service-token hostname agents use')
-                               + field('Allowed registries', 'registries', ', '.join(current.get('registries', [])), hint='Comma separated image prefixes') + '</div>'
-                               + '<div class="grid-2">' + field('Proxy image', 'caddy_image', current.get('caddy_image', ''), hint='Pinned by digest')
-                               + field('Archive helper image', 'archive_image', current.get('archive_image', ''), hint='Pinned by digest') + '</div>'
+                               '<div class="grid-2">' + field('Agent connection', 'controller_url', current.get('controller_url', ''), hint='The service-token hostname agents use', ident=True, attrs='inputmode="url"')
+                               + field('Allowed registries', 'registries', ', '.join(current.get('registries', [])), hint='Comma separated image prefixes', ident=True) + '</div>'
+                               + '<div class="grid-2">' + field('Proxy image', 'caddy_image', current.get('caddy_image', ''), hint='Pinned by digest', ident=True)
+                               + field('Archive helper image', 'archive_image', current.get('archive_image', ''), hint='Pinned by digest', ident=True) + '</div>'
                                + '<div class="grid-2">' + field('Certificate email', 'acme_email', current.get('acme_email', ''), 'email')
                                + select('Certificates', 'tls', [('acme', 'Public (Let’s Encrypt)'), ('internal', 'Internal CA, for test servers')], current.get('tls', 'acme')) + '</div>'
                                + button('Save onboarding settings', 'secondary'), '/settings', 'stack')
@@ -731,4 +862,4 @@ def confirm(draft, token):
                     'revoke': 'Rejects this server’s agent key from now on.', 'resources': 'Applies the limits and recreates the listed services.'}
     return f'''<section class="hero"><h1>Confirm: {esc(draft["action"])} {esc(draft["project"])}</h1>
       <p class="lede">{esc(descriptions.get(draft["action"], "Applies this action through the server’s agent."))}</p></section>
-      <section class="panel">{extra}{form("confirm", token, {"id": draft["id"]}, field(f"Type {phrase}", "confirmation", required=True, attrs='autocomplete="off"') + '<div class="actions">' + button("Confirm") + '<a class="button button-quiet" href="/">Cancel</a></div>', "/", "stack")}</section>'''
+      <section class="panel">{extra}{form("confirm", token, {"id": draft["id"]}, phrase_field(phrase) + '<div class="actions">' + button("Confirm") + '<a class="button button-quiet" href="/">Cancel</a></div>', "/", "stack")}</section>'''

@@ -18,14 +18,17 @@ const customers = await page.$$eval('.customer-card > a', (links) => links.filte
 await page.goto(base + '/');
 const plan = await page.$eval('a[href^="/promotions/"]', (link) => link.getAttribute('href')).catch(() => null);
 const targets = [['overview', '/'], ['customers', '/customers'], ['customer', customers[0]], ['promotion', plan],
-  ['new-demo', '/customers/new-demo'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'],
+  ['new-demo', '/customers/new-demo'], ['new-demo-form', '/customers/new-demo?template=vlyntro-crm'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'],
   ['onboarding', '/servers/harbor-vps'], ['resources', '/resources'], ['audit', '/audit']].filter(([, path]) => path);
 for (const [name, path] of targets) {
   await page.goto(base + path);
   await page.screenshot({ path: `${out}/desktop-${name}.png`, fullPage: true });
   const mobile = await phone.newPage();
   await mobile.goto(base + path);
-  await mobile.screenshot({ path: `${out}/mobile-${name}.png`, fullPage: true });
+  // Grow the viewport to the page instead of fullPage: mobile full-page capture draws fixed bars mid-page.
+  const height = await mobile.evaluate(() => document.documentElement.scrollHeight);
+  await mobile.setViewportSize({ width: devices['iPhone 15'].viewport.width, height });
+  await mobile.screenshot({ path: `${out}/mobile-${name}.png` });
   await mobile.close();
 }
 console.log(targets.map(([name]) => name).join(' '));

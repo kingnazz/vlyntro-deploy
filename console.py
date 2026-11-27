@@ -9,6 +9,8 @@ PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64})?)?')
 SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'new-demo', '/servers': 'servers',
           '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
           '/alerts': 'alerts', '/audit': 'audit', '/settings': 'settings', '/more': 'more'}
+# Fields never echoed back into a re-rendered form after an error.
+SECRET_FIELDS = ('confirmation', 'csrf', 'supply.')
 # route: (allowed exact fields, allowed field prefixes, maximum body bytes)
 FORMS = {
     'review': ({'server', 'project', 'action'}, set(), 4096),
@@ -53,8 +55,16 @@ def view(handler, route, **fields):
     return handler.control(route, **fields)
 
 
-def page(handler, path, query, notice=''):
-    """Return (title, active nav, body) for a GET path, or None for 404."""
+def page(handler, path, query, values=None):
+    """Return (title, active nav, body, refresh) for a GET path, or None for 404.
+
+    values are the fields of a form that just failed, so the page can show them again."""
+    values = {key: value for key, value in (values or {}).items() if not key.startswith(SECRET_FIELDS)}
+    found = _page(handler, path, query, values)
+    return found if found is None or len(found) == 4 else (*found, False)
+
+
+def _page(handler, path, query, values):
     operator = handler.is_operator()
     token = handler.csrf()
     key = SIMPLE.get(path)
@@ -65,9 +75,11 @@ def page(handler, path, query, notice=''):
     if key == 'customers':
         return 'Customers', '/customers', pages.customers(view(handler, 'customers'))
     if key == 'new-demo':
-        return 'Create a demo', '/customers', pages.new_demo(view(handler, 'customers'), token, query.get('customer', [''])[0][:16])
+        chosen = values.get('customer') or query.get('customer', [''])[0][:16]
+        template = values.get('template') or query.get('template', [''])[0][:40]
+        return 'Create a demo', '/customers', pages.new_demo(view(handler, 'customers'), token, chosen, template, values)
     if key == 'servers':
-        return 'Servers', '/servers', pages.servers(view(handler, 'fleet'), view(handler, 'onboarding'), token, operator)
+        return 'Servers', '/servers', pages.servers(view(handler, 'fleet'), view(handler, 'onboarding'), token, operator, values)
     if key == 'applications':
         return 'Applications', '/applications', pages.applications(view(handler, 'resources'))
     if key == 'resources':
@@ -80,41 +92,46 @@ def page(handler, path, query, notice=''):
         items = pages.attention(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'), view(handler, 'overview'))
         return 'Alerts', '/alerts', pages.alerts(items)
     if key == 'audit':
-        return 'Audit log', '/audit', pages.audit(view(handler, 'audit'))
+        return 'Audit log', '/audit', pages.audit(view(handler, 'audit'), view(handler, 'customers'))
     if key == 'settings':
         return 'Settings', '/settings', pages.settings(view(handler, 'customers'), view(handler, 'onboarding'), token, operator)
     if key == 'more':
         return 'More', '/more', pages.more()
     if len(parts) == 2 and parts[0] == 'customers':
         data = view(handler, 'customer', customer=parts[1])
-        return data['customer']['company'], '/customers', pages.customer(data, token, operator)
+        provisioning = any(item['status'] == 'provisioning' for item in data['customer']['instances'])
+        return data['customer']['company'], '/customers', pages.customer(data, token, operator, values), provisioning and not values
     if len(parts) == 2 and parts[0] == 'promotions':
         plan = view(handler, 'promotion', plan=parts[1])
-        return 'Promote to production', '/customers', pages.promotion(plan, token, operator)
+        return 'Promote to production', '/customers', pages.promotion(plan, token, operator), pages.promotion_running(plan) and not values
     if len(parts) == 2 and parts[0] == 'servers':
         chosen = query.get('range', ['24h'])[0]
         detail = view(handler, 'server', server=parts[1], range=chosen if chosen in ('1h', '24h', '7d', '30d') else '24h')
-        return detail['server']['label'], '/servers', pages.server(detail, view(handler, 'onboarding'), token, operator)
+        onboarding = view(handler, 'onboarding')
+        record = next((item for item in onboarding.get('onboarding', []) if item['server'] == parts[1]), None)
+        # Bootstrapped but not reporting yet: the only open step is waiting, so refreshing loses nothing.
+        waiting = bool(record and record['status'] == 'bootstrapped' and detail['server']['presence'] == 'awaiting first report')
+        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator), waiting
     return None
 
 
-def get(handler, path, query, notice='', status=200):
+def get(handler, path, query, notice='', status=200, values=None):
     if not PATH.fullmatch(path):
         return handler.respond(404, 'Not found', 'text/plain')
     ok = query.get('ok', [''])[0]
     notice = notice or pages.OK_MESSAGES.get(ok, '')
     try:
-        found = page(handler, path, query)
+        found = page(handler, path, query, values)
     except ControlError as error:
         if 'not found' in str(error).lower():
             return handler.respond(404, 'Not found', 'text/plain')
-        found = ('Unavailable', '/', pages.empty('This page is unavailable', str(error)))
+        found = ('Unavailable', '/', pages.empty('This page is unavailable', str(error)), False)
         status = 503
     if found is None:
         return handler.respond(404, 'Not found', 'text/plain')
-    title, active, body = found
+    title, active, body, refresh = found
     mode = 'Operator' if handler.is_operator() else 'Viewer'
-    handler.respond(status, pages.layout(title, active, body, notice, handler.actor or '', mode))
+    handler.respond(status, pages.layout(title, active, body, notice, handler.actor or '', mode, refresh))
 
 
 def destination(route, fields, result):
@@ -126,8 +143,19 @@ def destination(route, fields, result):
     if route == 'promotion-start':
         return f'/promotions/{result}?ok=promotion'
     if route.startswith('promotion-'):
-        key = 'rolled back' if route == 'promotion-rollback' else 'saved'
-        return f'/promotions/{fields["plan"]}?ok={urllib.parse.quote(key)}'
+        # Land on the stage that was acted on, with a message naming what happened.
+        phrase = str(fields.get('confirmation', '')).strip()
+        key, stage = {
+            # A clean start confirms in one step; a selective one first counts (scope only), then confirms.
+            'promotion-select': ('selected' if fields.get('confirm') or not any(name.startswith('scope.') for name in fields)
+                                 else 'counted', 'selection'),
+            'promotion-domain': ('domain', 'domain'),
+            'promotion-approve': ('live', 'go-live') if phrase.startswith('GO LIVE') else ('retired', 'retire-demo'),
+            'promotion-retry': ('retried', None),
+            'promotion-rollback': ('rolled back', None),
+        }.get(route, ('saved', None))
+        anchor = f'#stage-{stage}' if stage else '#stages'
+        return f'/promotions/{fields["plan"]}?ok={urllib.parse.quote(key)}{anchor}'
     if route == 'register':
         return f'/servers/{fields["host"]}?ok=registered'
     if route.startswith('onboard-') and fields.get('server'):
@@ -137,7 +165,8 @@ def destination(route, fields, result):
     if route == 'demo-extend':
         return f'{fields.get("back") or "/customers"}?ok=extended'
     back = fields.get('back') or '/'
-    return f'{back}?ok={"queued" if route in ("confirm", "login-rotate", "demo-suspend", "demo-resume", "remote-logs") else "saved"}'
+    specific = {'demo-suspend': 'paused', 'demo-resume': 'resumed', 'login-rotate': 'password'}
+    return f'{back}?ok={specific.get(route) or ("queued" if route in ("confirm", "remote-logs") else "saved")}'
 
 
 def post(handler, route, fields):
@@ -149,7 +178,7 @@ def post(handler, route, fields):
     try:
         result = handler.control(route, **fields)
     except ControlError as error:
-        return get(handler, back, {}, '!' + str(error), 409)
+        return get(handler, back, {}, '!' + str(error), 409, fields)
     if route == 'review':
         mode = 'Operator'
         return handler.respond(200, pages.layout('Confirm', back, pages.confirm(result, handler.csrf()), '', handler.actor or '', mode))

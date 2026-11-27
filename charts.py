@@ -123,7 +123,7 @@ def area_chart(chart_id, title, rows, seconds, kind='percent', limit=None, capac
       {grid}<line class="axis" x1="0" x2="{width}" y1="{height}" y2="{height}" {stroke}/>{wash}{line}{marks}{dot}{hits}</svg>
       <span class="x-label x-start">{esc(ago(seconds))}</span><span class="x-label x-end">Now</span></div>
       <ul class="legend">{legend}</ul>
-      <details class="chart-data"><summary>Show data</summary><div class="scroll"><table><thead><tr><th scope="col">Time</th>
+      <details class="chart-data"><summary>Show data<span class="sr-only"> for {esc(title)}</span></summary><div class="scroll"><table><thead><tr><th scope="col">Time</th>
       <th scope="col">Average</th><th scope="col">Peak</th></tr></thead><tbody>{table}</tbody></table></div></details></figure>'''
 
 

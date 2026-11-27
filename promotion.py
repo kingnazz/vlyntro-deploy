@@ -402,7 +402,7 @@ def approve(executor, actor, request):
         raise ControlError('The plan is not waiting for an approval')
     target = f'{plan["destination_project"]}@{plan["destination_server"]}'
     phrase = {'go-live': f'GO LIVE {target}', 'retire-demo': f'RETIRE {plan["data"]["source_project"]}'}[item['key']]
-    if request.get('confirmation') != phrase:
+    if str(request.get('confirmation', '')).strip() != phrase:
         raise ControlError(f'Type {phrase} to approve')
     if item['key'] == 'go-live':
         manifest = lifecycle.template(executor, plan['data']['template'], plan['data']['version'])
@@ -460,7 +460,7 @@ def rollback(executor, actor, request):
     if plan['status'] == 'rolled back' or (plan['status'] == 'completed' and now() > plan['data'].get('rollback_until', 0)):
         raise ControlError('The rollback window for this promotion has closed')
     phrase = f'ROLLBACK {plan["destination_project"]}'
-    if request.get('confirmation') != phrase:
+    if str(request.get('confirmation', '')).strip() != phrase:
         raise ControlError(f'Type {phrase} to roll back')
     data = plan['data']
     jobs = []

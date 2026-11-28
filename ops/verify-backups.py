@@ -17,6 +17,7 @@ import hmac
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -136,6 +137,116 @@ def web_exec(project, *command):
     container = sh('docker', 'ps', '-q', '--filter', f'label=com.docker.compose.project={project}', '--filter',
                    'label=com.docker.compose.service=web')
     return sh('docker', 'exec', '-u', '0', container, *command)
+
+
+def database_names(project, pattern):
+    return sorted(filter(None, psql(project, f"SELECT datname FROM pg_database WHERE datname LIKE '{pattern}'").split()))
+
+
+def count_in(project, database):
+    container = sh('docker', 'ps', '-q', '--filter', f'label=com.docker.compose.project={project}', '--filter',
+                   'label=com.docker.compose.service=db')
+    return int(sh('docker', 'exec', container, 'psql', '-U', 'crm', '-d', database, '-A', '-t', '-c', 'SELECT count(*) FROM customers'))
+
+
+def uncertain_commit(service, queue, job_done, instance_status, data_point, rows_before):
+    """Release blocker: a database rename that PostgreSQL committed while psql reported failure.
+
+    The agent's own psql calls run unchanged against the real database; only the SQL text gains a trailing statement
+    that makes psql fail (or time out) after COMMIT, which is exactly what a dropped exec session or a client timeout
+    does. Each case first proves on the real server that the rename did commit.
+    """
+    real = backup_agent.psql
+    swap = lambda sql: 'RENAME TO' in sql and '_restore_' in sql
+    swap_back = lambda sql: 'RENAME TO' in sql and '_failed' in sql
+    restore = lambda project, server: queue('backup-restore', server=server, project=project, snapshot=data_point if project == 'crm-alpha'
+                                            else backups.recovery_points(service, server, project)[0]['snapshot'],
+                                            confirmation=f'RESTORE {project}@{server}')
+
+    step('Uncertain commit A: the swap commits on real PostgreSQL, then psql exits with an error')
+    seen = {}
+
+    def exit_after_commit(packages, project, database, sql, name='postgres', timeout=300):
+        if swap(sql) and project == 'crm-alpha' and 'error' not in seen:
+            seen['previous'], seen['staging'] = (re.search(r'RENAME TO "(crm_pre_[a-f0-9]+)"', sql).group(1),
+                                                 re.search(r'"(crm_restore_[a-f0-9]+)" RENAME', sql).group(1))
+            try:
+                real(packages, project, database, sql + 'SELECT 1/0;\n', name, timeout)
+            except ControlError as error:
+                seen['error'] = str(error)
+                seen['after'] = database_names('crm-alpha', 'crm%')
+                raise
+            raise AssertionError('psql should have failed after the commit')
+        return real(packages, project, database, sql, name, timeout)
+    with patch.object(backup_agent, 'psql', exit_after_commit):
+        failed = job_done(restore('crm-alpha', 'alpha-vps'))
+    assert seen['previous'] in seen['after'] and seen['staging'] not in seen['after'], ('the rename must really have committed', seen)
+    assert failed['status'] == 'failed' and 'rolled back' in failed['detail'], failed
+    wait('application back after the rollback', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+    assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before, 'the live database must be the original again'
+    assert web_exec('crm-alpha', 'cat', '/srv/documents/amendment-002.txt') == 'amendment'
+    assert instance_status('crm-alpha') == 'active'
+    assert not [name for name in database_names('crm-alpha', 'crm%') if '_restore_' in name or '_failed' in name], 'no stray databases'
+    print(f'   psql failed ({seen["error"]}) after PostgreSQL had committed the swap (databases then: {", ".join(seen["after"])}); '
+          f'Deploy read pg_database, renamed back and proved {rows_before} rows; the CRM stays live')
+
+    step('Uncertain commit B: the rollback rename commits, then the client times out')
+    timed = {}
+
+    def time_out_after_commit(packages, project, database, sql, name='postgres', timeout=300):
+        if swap_back(sql) and project == 'crm-alpha' and 'error' not in timed:
+            timed['previous'] = re.search(r'"(crm_pre_[a-f0-9]+)" RENAME TO "crm"', sql).group(1)
+            try:
+                real(packages, project, database, sql + 'SELECT pg_sleep(30);\n', name, 10)
+            except ControlError as error:
+                timed['error'] = str(error)
+                timed['after'] = database_names('crm-alpha', 'crm%')
+                raise
+            raise AssertionError('psql should have timed out after the commit')
+        return real(packages, project, database, sql, name, timeout)
+    with patch.object(backup_agent, 'psql', time_out_after_commit), patch.object(backup_agent, 'outbound_suppressed', return_value=False):
+        failed = job_done(restore('crm-alpha', 'alpha-vps'))
+    assert timed['previous'] not in timed['after'] and 'crm' in timed['after'], ('the rollback rename must really have committed', timed)
+    assert failed['status'] == 'failed' and 'rolled back' in failed['detail'], failed
+    wait('application back after the rollback', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+    assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before
+    assert instance_status('crm-alpha') == 'active'
+    print(f'   the rollback’s rename committed and the client timed out ({timed["error"]}); judged from pg_database it was '
+          'reported as rolled back, not as an unknown outcome')
+
+    step('Uncertain commit C: the swap commits and the database cannot be read afterwards')
+    psql('crm-beta', "INSERT INTO customers (name, email) SELECT 'After the point ' || n, 'a' || n || '@beta.example' "
+                     "FROM generate_series(1, 3) AS n")
+    beta_before = int(psql('crm-beta', 'SELECT count(*) FROM customers'))
+    db_container = sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=crm-beta', '--filter',
+                      'label=com.docker.compose.service=db')
+    lost = {}
+
+    def lose_the_database(packages, project, database, sql, name='postgres', timeout=300):
+        if swap(sql) and project == 'crm-beta' and 'stopped' not in lost:
+            try:
+                real(packages, project, database, sql + 'SELECT 1/0;\n', name, timeout)
+            except ControlError:
+                lost['stopped'] = True
+                sh('docker', 'stop', '--time', '5', db_container)  # Nothing can read pg_database now.
+                raise
+        return real(packages, project, database, sql, name, timeout)
+    with patch.object(backup_agent, 'psql', lose_the_database):
+        review = job_done(queue('backup-restore', server='beta-vps', project='crm-beta',
+                                snapshot=backups.recovery_points(service, 'beta-vps', 'crm-beta')[-1]['snapshot'],
+                                confirmation='RESTORE crm-beta@beta-vps'))
+    assert review['status'] == 'needs review' and 'may or may not have committed' in review['detail'], review
+    assert not sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=crm-beta', '--filter',
+                  'label=com.docker.compose.service=web'), 'the application stays stopped'
+    sh('docker', 'start', db_container)
+    wait('beta database back', lambda: psql('crm-beta', 'SELECT 1') == '1', 60)
+    kept = database_names('crm-beta', 'crm%')
+    previous = next(name for name in kept if name.startswith('crm_pre_'))
+    assert count_in('crm-beta', previous) == beta_before, 'the previous data is kept untouched'
+    assert count_in('crm-beta', 'crm') < beta_before, 'the restored copy is the one under the live name'
+    service.store.acknowledge(review['id'], OP)
+    print(f'   needs review with the CRM stopped; both copies kept ({", ".join(kept)}); the previous database still holds '
+          f'its {beta_before} rows for the operator to choose from')
 
 
 def main(base):
@@ -375,6 +486,8 @@ def scenario(run, base):
     assert not sh('docker', 'volume', 'ls', '-q', '--filter', 'name=-restore-'), 'No staged copies are left'
     print(f'   a restore failing after the swap rolled back on real Docker and PostgreSQL: {rows_before} rows and a document added '
           'after the recovery point are exactly as before, and the CRM stays live')
+
+    uncertain_commit(service, queue, job_done, instance_status, data_point, rows_before)
 
     step('Retention by explicit IDs, unexpected snapshots, secondary copy')
     request('backup-policy', server='alpha-vps', project='crm-alpha', keep_last=1, keep_daily=1, keep_weekly=0, keep_monthly=0,

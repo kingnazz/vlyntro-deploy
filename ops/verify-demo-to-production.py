@@ -68,6 +68,9 @@ def sweep_previous_runs():
     if ids:
         sh('docker', 'rm', '-f', '-v', *sorted(ids), check=False)
     volumes = {item for flags in projects for item in sh('docker', 'volume', 'ls', '-q', *flags).split()}
+    # Copies a restore keeps beside a test project (previous data, or staged data an uncertain swap left for review).
+    volumes |= {item for project in TEST_PROJECTS
+                for item in sh('docker', 'volume', 'ls', '-q', '--filter', f'label=vlyntro.restore-of={project}').split()}
     if volumes:
         sh('docker', 'volume', 'rm', '-f', *sorted(volumes), check=False)
     networks = {item for flags in projects for item in sh('docker', 'network', 'ls', '-q', *flags).split()}

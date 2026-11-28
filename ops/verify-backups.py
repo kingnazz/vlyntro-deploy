@@ -239,12 +239,17 @@ def uncertain_commit(service, queue, job_done, instance_status, data_point, rows
     assert not sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=crm-beta', '--filter',
                   'label=com.docker.compose.service=web'), 'the application stays stopped'
     sh('docker', 'start', db_container)
-    wait('beta database back', lambda: psql('crm-beta', 'SELECT 1') == '1', 60)
+    wait('beta database back', lambda: sh('docker', 'exec', db_container, 'psql', '-U', 'crm', '-d', 'crm', '-A', '-t', '-c', 'SELECT 1',
+                                          check=False) == '1', 60)
     kept = database_names('crm-beta', 'crm%')
     previous = next(name for name in kept if name.startswith('crm_pre_'))
     assert count_in('crm-beta', previous) == beta_before, 'the previous data is kept untouched'
     assert count_in('crm-beta', 'crm') < beta_before, 'the restored copy is the one under the live name'
     service.store.acknowledge(review['id'], OP)
+    # The operator's clean-up after review; on a shared CI daemon a kept copy would otherwise outlive the run.
+    kept_volumes = sh('docker', 'volume', 'ls', '-q', '--filter', 'label=vlyntro.restore-of=crm-beta').split()
+    assert any('-restore-' in name for name in kept_volumes), ('the staged copy is kept for review', kept_volumes)
+    sh('docker', 'volume', 'rm', '-f', *kept_volumes)
     print(f'   needs review with the CRM stopped; both copies kept ({", ".join(kept)}); the previous database still holds '
           f'its {beta_before} rows for the operator to choose from')
 

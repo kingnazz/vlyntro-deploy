@@ -254,6 +254,36 @@ def uncertain_commit(service, queue, job_done, instance_status, data_point, rows
           f'its {beta_before} rows for the operator to choose from')
 
 
+def development_copy(service, request, customers, base):
+    """Phase 5: a development copy from the latest recovery point, on the same server, without production secrets."""
+    step('Development copy of a live CRM from its latest recovery point')
+    latest = backups.recovery_points(service, 'alpha-vps', 'crm-alpha')[0]
+    expected = int(json.loads(latest['manifest'] or '{}').get('rows') or 0) or None
+    made = request('app-clone', instance=customers['crm-alpha'], slug='alpha-copy')
+    status = lambda: request('app', instance=made['instance'])['app']['status']
+    wait('development copy provisioned', lambda: status() in ('active', 'failed'), 600, 2)
+    assert status() == 'active', request('app', instance=made['instance'])
+    rows = int(psql('dev-alpha-copy', 'SELECT count(*) FROM customers'))
+    source_rows = int(psql('crm-alpha', 'SELECT count(*) FROM customers'))
+    assert rows == source_rows and (expected is None or rows <= expected), (rows, source_rows, expected)
+    copy_dir = base / 'alpha-vps' / 'projects' / 'dev-alpha-copy'
+    assert not (copy_dir / 'supplied.json').exists(), 'production-supplied values are never copied'
+    assert 'OUTBOUND_TEST_URL' not in (copy_dir / 'app.env').read_text()
+    web = sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=dev-alpha-copy', '--filter',
+             'label=com.docker.compose.service=web')
+    env = json.loads(sh('docker', 'inspect', '--format', '{{json .Config.Env}}', web))
+    assert 'VLYNTRO_OUTBOUND=disabled' in env, 'outbound delivery is off in a development copy'
+    egress = subprocess.run(['docker', 'exec', web, 'python3', '-c', "import urllib.request;urllib.request.urlopen('http://1.1.1.1',timeout=4)"],
+                            capture_output=True)
+    assert egress.returncode != 0, 'a development copy has no internet egress'
+    with service.store.connection() as db:
+        assert not db.execute("SELECT 1 FROM jobs WHERE action='backup-adopt' AND project LIKE '%dev-alpha-copy%'").fetchone()
+        assert db.execute("SELECT server, status FROM backup_repositories WHERE project='crm-alpha'").fetchone()[:] == ('alpha-vps', 'active')
+        assert not db.execute("SELECT 1 FROM backup_repositories WHERE project='dev-alpha-copy'").fetchone()
+    print(f'   dev-alpha-copy runs beside crm-alpha with its {rows} customer rows from recovery point {latest["snapshot"][:8]}; '
+          'no production secrets, outbound off, no egress; crm-alpha keeps its own backups')
+
+
 def main(base):
     runtime.DOCKER_SOCKET = 'unix://' + phase3.docker_socket()
     phase3.trace_docker()
@@ -322,7 +352,8 @@ def scenario(run, base):
         policy.write_text(json.dumps({'server': host, 'operations': True, 'projects': {}, 'packages': {
             'root': str(root / 'projects'), 'registries': [f'{phase3.REGISTRY}/'], 'archive_image': built['busybox'],
             'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'teardown', 'transfer-out', 'transfer-in',
-                        'dns-check', 'logs', 'resources', 'backup-offsite', 'restore-test', 'restore-offsite'], 'max_projects': 5},
+                        'dns-check', 'logs', 'resources', 'backup-offsite', 'restore-test', 'restore-offsite'], 'max_projects': 5,
+            'prefixes': ['demo-', 'crm-', 'dev-']},
             'backup': {'restic_image': built['restic'], 'endpoints': [f'http://{nas_ip}:8000'], 'network': NETWORK}}))
         policy.chmod(0o644)
         (root / 'work').mkdir()
@@ -493,6 +524,7 @@ def scenario(run, base):
           'after the recovery point are exactly as before, and the CRM stays live')
 
     uncertain_commit(service, queue, job_done, instance_status, data_point, rows_before)
+    development_copy(service, request, customers, base)
 
     step('Retention by explicit IDs, unexpected snapshots, secondary copy')
     request('backup-policy', server='alpha-vps', project='crm-alpha', keep_last=1, keep_daily=1, keep_weekly=0, keep_monthly=0,

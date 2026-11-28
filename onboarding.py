@@ -97,10 +97,11 @@ def policy_for(server, settings):
     root = settings['root']
     backup = {'backup': settings['backup']} if settings.get('backup') else {}
     return {**backup, 'server': server, 'operations': True, 'shared_networks': ['vlyntro-proxy'], 'projects': {},
-            'packages': {'root': f'{root}/projects', 'prefixes': ['demo-', 'crm-'], 'registries': settings['registries'],
+            'packages': {'root': f'{root}/projects', 'prefixes': ['demo-', 'crm-', 'dev-', 'site-', 'app-'],
+                         'registries': settings['registries'],
                          'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'teardown',
                                      'transfer-out', 'transfer-in', 'dns-check', 'resources', 'logs',
-                                     'backup-offsite', 'restore-test', 'restore-offsite'],
+                                     'backup-offsite', 'restore-test', 'restore-offsite', 'configure', 'upgrade', 'health-check'],
                          'caddy': {'container': 'vlyntro-caddy', 'sites': f'{root}/caddy/sites'},
                          'archive_image': settings['archive_image'], 'max_projects': settings['max_projects']}}
 

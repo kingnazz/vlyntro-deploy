@@ -643,4 +643,5 @@ def restore_into_new(agent, command, packages, project, manifest, field='restore
 ACTIONS = {'backup-offsite': backup_action, 'restore-offsite': restore_action, 'restore-test': restore_test_action}
 # Actions that first take a recovery point when the controller attaches repository credentials to them.
 PRE_ACTION_KINDS = {'go-live': 'pre-deploy', 'resources': 'pre-deploy', 'route': 'pre-deploy', 'job': 'pre-migration',
+                    'upgrade': 'pre-deploy', 'configure': 'pre-deploy',
                     'transfer-in': 'pre-migration', 'teardown': 'pre-delete', 'restore-offsite': 'pre-restore'}

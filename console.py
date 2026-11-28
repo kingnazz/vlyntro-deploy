@@ -3,6 +3,7 @@ import re
 import urllib.parse
 
 import pages
+import pages_apps
 import pages_infra
 from control import ControlError
 
@@ -10,7 +11,8 @@ PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64}){0,2})?')
 SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'new-demo', '/servers': 'servers',
           '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
           '/alerts': 'alerts', '/audit': 'activity', '/activity': 'activity', '/settings': 'settings', '/more': 'more',
-          '/servers/new': 'add-server', '/servers/new/buy': 'buy-server', '/servers/new/existing': 'existing-server'}
+          '/servers/new': 'add-server', '/servers/new/buy': 'buy-server', '/servers/new/existing': 'existing-server',
+          '/applications/new': 'new-app'}
 # Fields never echoed back into a re-rendered form after an error.
 SECRET_FIELDS = ('confirmation', 'csrf', 'supply.')
 # route: (allowed exact fields, allowed field prefixes, maximum body bytes)
@@ -70,8 +72,21 @@ FORMS = {
     'server-maintenance': ({'host', 'state', 'reason'}, set(), 4096),
     'server-link': ({'host', 'connection', 'remote_id'}, set(), 4096),
     'customer-account': ({'customer', 'monthly_revenue', 'currency', 'renewal'}, set(), 4096),
+    'source-connect': ({'owner', 'repo', 'ref', 'path', 'token'}, set(), 4096),
+    'source-refresh': ({'source'}, set(), 4096),
+    'zone-connect': ({'zone', 'token'}, set(), 4096),
+    'app-deploy': ({'template', 'version', 'slug', 'customer', 'environment', 'server', 'domain', 'dns', 'size', 'backups',
+                    'login_email'}, {'branding.', 'module.'}, 16 * 1024),
+    'app-secrets': ({'instance', 'remove'}, {'secret.'}, 64 * 1024),
+    'app-update': ({'instance', 'version'}, set(), 4096),
+    'app-rollback': ({'instance'}, set(), 4096),
+    'app-clone': ({'instance', 'slug', 'domain'}, set(), 4096),
+    'app-archive': ({'instance', 'confirmation'}, set(), 4096),
+    'app-unarchive': ({'instance'}, set(), 4096),
+    'app-health': ({'instance'}, set(), 4096),
+    'app-go-live': ({'instance', 'confirmation'}, set(), 4096),
 }
-SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token')
+SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.')
 
 
 def allowed(route, fields):
@@ -127,7 +142,17 @@ def _page(handler, path, query, values):
         busy = row['status'] in ('approved', 'creating')
         return row['label'], '/servers', pages_infra.purchase(row, data, token, operator, view(handler, 'providers')), busy and not values
     if key == 'applications':
-        return 'Applications', '/applications', pages.applications(view(handler, 'resources'))
+        other = pages.applications(view(handler, 'resources'))
+        other = other[other.index('</section>') + len('</section>'):] if '</section>' in other else ''
+        return 'Applications', '/applications', pages_apps.app_list(view(handler, 'apps'), operator, other)
+    if key == 'new-app':
+        servers = [row for row in view(handler, 'fleet').get('servers', []) if row['presence'] == 'online']
+        return 'Deploy an application', '/applications', pages_apps.wizard(view(handler, 'apps'), view(handler, 'customers'), servers,
+                                                                          view(handler, 'provisions'), query, token, values)
+    if len(parts) == 2 and parts[0] == 'applications':
+        data = view(handler, 'app', instance=parts[1])
+        busy = any(item['status'] == 'running' for item in data['deployments']) or data['app']['status'] in ('provisioning', 'waiting for server')
+        return f'{data["app"]["company"]}: {data["title"]}', '/applications', pages_apps.app_page(data, token, operator), busy and not values
     if key == 'resources':
         return 'Resources', '/resources', pages.resources(view(handler, 'resources'), token, operator)
     if key == 'deployments':
@@ -152,6 +177,8 @@ def _page(handler, path, query, values):
         return 'Settings', '/settings', (pages.settings(view(handler, 'customers'), view(handler, 'onboarding'), token, operator)
                                          + pages_infra.provider_settings(view(handler, 'providers'), provisions, token, operator)
                                          + pages_infra.spending_settings(provisions, token, operator)
+                                         + pages_apps.sources_settings(view(handler, 'apps'), token, operator)
+                                         + pages_apps.zones_settings(view(handler, 'apps'), token, operator)
                                          + pages.backup_settings(view(handler, 'backups'), token, operator))
     if key == 'more':
         return 'More', '/more', pages.more()
@@ -232,6 +259,16 @@ def destination(route, fields, result):
         return '/settings?ok=saved'
     if route.startswith('server-'):
         return f'/servers/{fields["host"]}?ok=saved'
+    if route == 'app-deploy':
+        return f'/applications/{result["instance"]}?ok=deploying'
+    if route == 'app-clone':
+        return f'/applications/{result["instance"]}?ok=deploying'
+    if route.startswith('app-'):
+        return f'/applications/{fields["instance"]}?ok=' + {'app-secrets': 'secrets', 'app-update': 'updating', 'app-rollback': 'updating',
+                                                            'app-archive': 'archiving', 'app-unarchive': 'queued', 'app-health': 'queued',
+                                                            'app-go-live': 'live'}[route]
+    if route in ('source-connect', 'source-refresh', 'zone-connect'):
+        return '/settings?ok=saved'
     if route == 'customer-account':
         return f'/customers/{fields["customer"]}?ok=saved'
     if route.startswith('onboard-') and fields.get('server'):

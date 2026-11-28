@@ -113,8 +113,8 @@ Docker (runner label `vlyntro-deploy-mac-studio-linux-arm64`). There is no GitHu
 - **Jobs, in order.**
   1. The unit suite, the Compose preview check and the Access check.
   2. The Phase 2 Compose operations rehearsal.
-  3. The Demo-to-Production acceptance.
-  4. The backup and disaster recovery acceptance.
+  3. The Demo-to-Production acceptance, then the application acceptance (`ops/verify-applications.py`).
+  4. The backup and disaster recovery acceptance, including the uncertain-commit restore cases and development copies.
 
   The acceptance jobs run one after another on the worker's daemon. Each still runs when an earlier one fails.
 - **Rootless Docker.** `ops/docker-netns.sh` runs them inside the rootless daemon's user and network namespaces,

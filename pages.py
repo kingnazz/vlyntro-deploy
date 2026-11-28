@@ -51,6 +51,10 @@ OK_MESSAGES = {
     'purchase-queued': 'Approved. Deploy is asking the provider for the server; this page updates on its own.',
     'checked': 'Checked with the provider.', 'cancelled': 'Request cancelled. Nothing was bought.',
     'connected': 'Provider connected. Its plans and servers are loaded.',
+    'deploying': 'Deploying. Each step appears below as it finishes; this page updates on its own.',
+    'secrets': 'Saved. The application restarts with the new values in a few seconds.',
+    'updating': 'Started. A recovery point is taken first; the result appears under History.',
+    'archiving': 'Archiving. The application stops and shows a paused notice; its data is kept.',
 }
 IDENT = ' autocapitalize="none" autocorrect="off" spellcheck="false"'
 _ids = itertools.count(1)

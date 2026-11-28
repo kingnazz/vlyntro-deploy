@@ -131,7 +131,7 @@ one stacked draft pull request, with each stage's commits separable into their o
 | 7 | Application management: deployment history, logs, updates and rollback by digest, environment variables, domains and certificates, cloning a development environment, archiving | Lifecycle acceptance on disposable containers |
 
 GitHub repositories enter as packages: CI in the application's repository builds digest-pinned images and
-publishes `vlyntro-package.json`; Deploy never builds on a server. Stages 6 and 7 follow once 1 to 5 are reviewed.
+publishes `vlyntro-package.json`; Deploy never builds on a server.
 
 The five UI/UX skills used for review: `frontend-design`, `emil-design-engineering`,
 `make-interfaces-feel-better`, `web-design-guidelines` and `accessibility-review`.
@@ -141,7 +141,28 @@ The five UI/UX skills used for review: `frontend-design`, `emil-design-engineeri
 Purchasing servers, connecting real provider accounts, enrolling or rebooting real servers, DNS changes,
 changes to Cloudflare Access, merging, and releasing images. CI stays on the Mac Studio worker only.
 
-## 7. Status
+## 7. Stages 6 and 7: applications
+
+Built on the package path, not beside it. Every application is a packaged instance and every change is an agent
+action in the existing queue.
+
+| Requirement | How |
+| --- | --- |
+| One-click deployment wizard | `app-deploy`: choose a package, customer, environment, server, domain, size and backups; one request queues `provision`, then the controller advances DNS, HTTPS and health, and backups on its own (`applications.pump`). Production starts staged; go-live is typed. |
+| GitHub repositories | `source-connect` reads `vlyntro-package.json` at the commit a branch or tag resolves to (`GET /repos/{owner}/{repo}/commits/{ref}`, then `contents/{path}?ref=<sha>`). The manifest must name that repository as its source; images stay digest-pinned and built by the repository's CI. `source-refresh` registers a new version. Private repositories take a sealed fine-grained token. |
+| CRM and website templates | Package `category` (`crm`, `website`, `app`) decides the project prefix (`crm-`, `site-`, `app-`; `demo-` and `dev-` by environment). [Website template](packages/website.json); the Vlyntro CRM package is unchanged. |
+| Existing or new VPS | Any online server whose root-owned policy accepts the prefix, or a server being bought: the deployment waits and starts when it comes online. |
+| Secrets | `configure`: only variables the package declares as `supply`, sealed to the server, never shown again. The contract keeps supplied values production-only. |
+| Update, rollback | `upgrade` by digest with a pre-deploy recovery point; migrations run forward; a failed update puts the previous files back and starts them. Rollback runs the previous images without migrating; data goes back only through a restore. |
+| Clone | A development copy on the same server from the latest recovery point. The source's backup credentials never leave the server that holds them, production-supplied values and the gate are not copied, outbound is off, there is no egress, and the source keeps its repository. |
+| Archive | Stops the application behind a paused notice; volumes and backups stay. Production needs a recovery point from the last 24 hours. |
+| DNS, HTTPS, health | Connected Cloudflare zones get an A record (`GET /zones?name=`, `GET` and `POST /zones/{id}/dns_records`); an existing record is accepted only if it already points at the server and is never changed or deleted. Other domains show the record to add and wait for it. `health-check` connects from the server to the proxy with the hostname's SNI, verifies the certificate (public CAs, or the proxy's local CA on test servers) and requests the package's health path. |
+| Resources, backups | Size scales the package's default limits (half, default, double); exact limits stay under Resources. Backups daily or every six hours; production cannot turn them off. |
+
+New agent actions (`configure`, `upgrade`, `health-check`) and prefixes (`dev-`, `site-`, `app-`) are in the bootstrap
+policy for new servers. Existing servers keep their root-owned policy until its owner adds them.
+
+## 8. Status
 
 | Stage | Status | Evidence |
 | --- | --- | --- |
@@ -150,9 +171,9 @@ changes to Cloudflare Access, merging, and releasing images. CI stays on the Mac
 | 2 Purchases under spending approval | Built | `test_provisioning.py` |
 | 3 Ownership, maintenance, power, margins | Built | `test_infrastructure.py` |
 | 4 Navigation and console pages | Built; five-skill review applied | `pages_infra.py`, `console.py`; console tests; [security notes](security-review.md) |
-| 5 Restore uncertain-commit fix | Built; **remains a release blocker until independently verified** | `backup_agent.rename_outcome`; five `StagedRestoreTests`, three of which fail on the previous code |
-| 6 Deployment wizard | **Not started** | — |
-| 7 Application management | **Not started** | — |
+| 5 Restore uncertain-commit fix | Built and exercised on real PostgreSQL; **remains a release blocker until independently verified** | `backup_agent.rename_outcome`; `StagedRestoreTests`; cases A to C in `ops/verify-backups.py` |
+| 6 Deployment wizard, GitHub, DNS | Built | `applications.py`, `pages_apps.py`; `test_applications.py`; `ops/verify-applications.py` |
+| 7 Application management | Built | Same; development copy in `ops/verify-backups.py` |
 
-Verified here: the unit suite. Not verified here: the Compose preview, Access, fleet and acceptance jobs, which need
-the Mac Studio worker's Docker daemon (this environment has none). No real provider API was called.
+The acceptance tests run on disposable Docker on the Mac Studio worker. GitHub and Cloudflare are in-process
+stand-ins shaped like their documented responses; no real provider, GitHub or Cloudflare API was called.

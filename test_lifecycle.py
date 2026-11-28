@@ -253,7 +253,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("CODE='co'\"'\"'de$(id)'", text)
         self.assertEqual(subprocess.run(['bash', '-n'], input=text, text=True).returncode, 0)
         policy = json.loads(text.split("POLICY='", 1)[1].split("'\n", 1)[0])
-        self.assertEqual(policy['packages']['prefixes'], ['demo-', 'crm-'])
+        self.assertEqual(policy['packages']['prefixes'], ['demo-', 'crm-', 'dev-', 'site-', 'app-'])
         self.assertFalse(policy['projects'])
         self.assertIn('ports: ["80:80", "443:443", "443:443/udp"]', text)
         isolated = onboarding.script('northwind-vps', 'c', {**settings, 'publish': 'none'}, 'f', 'https://a.example', ('agent',))

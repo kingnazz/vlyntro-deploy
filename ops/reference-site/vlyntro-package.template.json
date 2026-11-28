@@ -1,0 +1,20 @@
+{
+  "schema": "vlyntro.package/v1",
+  "category": "website",
+  "name": "reference-site",
+  "title": "Reference website",
+  "version": "SITE_VERSION",
+  "description": "Synthetic static website for the application acceptance. Tests only.",
+  "source": {"repository": "kingnazz/reference-site", "revision": "SOURCE_REVISION"},
+  "images": {"site": "IMAGE_DIGEST"},
+  "public": {"service": "web", "roles": ["site"], "primary": "site"},
+  "services": {
+    "web": {"image": "site", "port": 8080, "health": "/health", "read_only": true, "healthcheck": ["NONE"],
+            "resources": {"demo": {"mem_limit": "64m", "cpus": 0.25, "pids_limit": 32},
+                          "production": {"mem_limit": "128m", "cpus": 0.5, "pids_limit": 64}}}
+  },
+  "env": {"SITE_NOTICE": {"supply": true, "label": "Banner text", "profiles": ["production"]}},
+  "branding": {},
+  "modules": {},
+  "login": {"mode": "gate"}
+}

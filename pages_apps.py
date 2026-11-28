@@ -1,0 +1,238 @@
+"""Applications: the list, the deployment wizard and the management page. Server-rendered, no JavaScript."""
+from charts import esc
+from pages import button, check, empty, field, form, phrase_field, radios, select, status, when
+
+CATEGORY = {'crm': 'CRM', 'website': 'Website', 'app': 'Application'}
+ENVIRONMENT = {'production': 'Production', 'demo': 'Demo', 'development': 'Development'}
+KIND_WORDS = {'production': 'Production', 'demo': 'Demo', 'development': 'Development'}
+STEP_LABELS = {'provision': 'Install', 'dns': 'Domain', 'https': 'HTTPS and health', 'backups': 'Backups', 'run': 'Run'}
+HISTORY_WORDS = {'deploy': 'Deployed', 'update': 'Updated', 'rollback': 'Rolled back', 'configure': 'Settings changed',
+                 'archive': 'Archived', 'unarchive': 'Unarchived', 'health': 'Health check', 'pause': 'Paused', 'resume': 'Resumed',
+                 'go-live': 'Went live'}
+STEP_TONES = {'done': 'done', 'running': 'in progress', 'pending': 'pending', 'failed': 'failed', 'skipped': 'skipped'}
+
+
+def domain(app):
+    hosts = list(app.get('hostnames', {}).values())
+    return hosts[0] if hosts else ''
+
+
+def health_word(value):
+    return {'healthy': status('healthy', 'Healthy'), 'unhealthy': status('unhealthy', 'Unhealthy')}.get(value, '')
+
+
+def app_list(data, operator, other=''):
+    apps = data.get('apps', [])
+    action = '<div class="actions"><a class="button button-primary" href="/applications/new">Deploy an application</a></div>' if operator else ''
+    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app["company"])} · {esc(CATEGORY.get(app["category"], "Application"))}</strong>
+        <span>{esc(domain(app) or app["project"])}</span></a>
+        <span class="app-meta">{esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))} · {esc(app["version"])} · {esc(app["server"])}</span>
+        <span class="app-state">{status(app["status"])}{health_word(app["health"])}</span></li>''' for app in apps)
+    listing = (f'<ul class="apps">{rows}</ul>' if rows else
+               empty('Nothing deployed yet', 'Deploy a CRM, a website or an application from a package.',
+                     '<a class="button button-primary" href="/applications/new">Deploy an application</a>' if operator else ''))
+    others = (f'<details class="band"><summary>Other projects on servers</summary><p>Compose projects the agents report, including ones '
+              f'Deploy does not manage as applications.</p>{other}</details>' if other else '')
+    return f'''<section class="hero"><h1>Applications</h1><p class="lede">Everything Deploy runs for customers and for Vlyntro.</p>{action}</section>
+      {listing}{others}'''
+
+
+# The wizard -------------------------------------------------------------------------------------------------
+
+def choose_template(data):
+    groups = {}
+    latest = {}
+    for item in data.get('templates', []):
+        latest.setdefault(item['name'], item)  # Newest first.
+    for item in latest.values():
+        groups.setdefault(item['category'], []).append(item)
+    cards = ''
+    for key in ('crm', 'website', 'app'):
+        for item in groups.get(key, []):
+            source = item.get('source') or {}
+            origin = f'From {source["repository"]}' if source.get('repository') else 'Registered package'
+            cards += (f'<a class="choice-card" href="/applications/new?template={esc(item["name"])}"><strong>{esc(item["title"])}</strong>'
+                      f'<span>{esc(CATEGORY[key])} · version {esc(item["version"])} · {esc(origin)}'
+                      f'{" · PostgreSQL" if item.get("database") else ""}</span></a>')
+    if not cards:
+        return empty('No packages yet', 'Connect a GitHub repository or register a package under Settings.',
+                     '<a class="button button-primary" href="/settings#packages">Open settings</a>')
+    return (f'<div class="choices-grid">{cards}</div>'
+            '<p class="muted">Another repository? Connect it under <a class="text-link" href="/settings#packages">Settings</a>; '
+            'its CI publishes the package and Deploy never builds on a server.</p>')
+
+
+def wizard(data, customers, servers, provisions, query, token, values=None):
+    values = values or {}
+    value = values.get
+    chosen = value('template') or query.get('template', [''])[0][:40]
+    intro = '<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>Deploy an application</h1>'
+    item = next((entry for entry in data.get('templates', []) if entry['name'] == chosen), None)
+    if item is None:
+        return intro + '<p class="lede">Choose what to deploy.</p></section>' + choose_template(data)
+    environment = value('environment') or query.get('environment', ['production'])[0]
+    options = [(row['host'], f'{row["label"]} ({row["host"]})') for row in servers]
+    options += [(f'purchase:{row["id"]}', f'{row["label"]}: being bought, deploys when ready')
+                for row in provisions.get('provisions', []) if row['status'] in ('approved', 'creating', 'created')]
+    server_field = (select('Server', 'server', [('', 'Choose a server')] + options, value('server', ''), required=True,
+                           hint='Online servers that accept applications, and servers being bought')
+                    if options else '<p>No server is ready. <a class="text-link" href="/servers/new">Add a server</a> first.</p>')
+    zones = ', '.join(zone['zone'] for zone in data.get('zones', []))
+    dns_hint = (f'DNS is created automatically for {zones}. Other domains: Deploy shows the record to add and waits for it.'
+                if zones else 'Deploy shows the DNS record to add and waits until it points to the server.')
+    modules = ''.join(check(label, f'module.{key}', value(f'module.{key}', 'on') == 'on')
+                      for key, label in (item.get('modules') or {}).items())
+    color = next((key for key, spec in (item.get('branding') or {}).items() if spec.get('type') == 'color'), None)
+    brand = field('Brand colour', f'branding.{color}', value(f'branding.{color}', '#2A6F4E'), 'color') if color else ''
+    controls = (f'<input type="hidden" name="template" value="{esc(item["name"])}"><input type="hidden" name="version" value="{esc(item["version"])}">'
+                + '<div class="grid-2">' + field('Short name', 'slug', value('slug', ''), required=True, ident=True,
+                                                 hint='Lowercase letters and hyphens, for example northwind', attrs='maxlength="30"')
+                + select('Customer', 'customer', [('', 'Vlyntro (internal)')] + [(row['id'], row['company']) for row in customers.get('customers', [])],
+                         value('customer', query.get('customer', [''])[0])) + '</div>'
+                + radios('Environment', 'environment', [('production', 'Production', 'Starts staged: email and background jobs stay off until you approve go-live.'),
+                                                        ('demo', 'Demo', 'Sample data, an access gate and no outbound email.'),
+                                                        ('development', 'Development', 'For testing. No outbound email.')], environment)
+                + server_field
+                + field('Domain', 'domain', value('domain', ''), ident=True, hint=dns_hint + ' Leave empty for a Vlyntro address.',
+                        attrs='inputmode="url" placeholder="crm.northwind.example"')
+                + check('Create DNS records automatically', 'dns', value('dns', 'on') == 'on', 'Only for domains in a connected Cloudflare zone')
+                + radios('Size', 'size', [('small', 'Small', 'Half the package’s default memory and CPU'), ('standard', 'Standard', 'The package’s defaults'),
+                                          ('large', 'Large', 'Twice the defaults')], value('size', 'standard'))
+                + select('Backups', 'backups', [('daily', 'Daily'), ('six-hourly', 'Every six hours'), ('off', 'None (not for production)')],
+                         value('backups', 'daily' if environment == 'production' else 'off'))
+                + field('Owner login email', 'login_email', value('login_email', ''), 'email', hint='The first account in the application')
+                + (f'<fieldset class="choices"><legend>Modules</legend>{modules}</fieldset>' if modules else '') + brand
+                + f'<p class="muted">{esc(item["title"])} {esc(item["version"])}' + (' includes its own PostgreSQL database, created empty and migrated.'
+                                                                                      if item.get('database') else ' has no database.') + '</p>'
+                + f'<div class="actions">{button("Deploy")}</div>')
+    return (intro + f'<p class="lede">{esc(item["title"])} {esc(item["version"])}. Deploy installs it, sets up the domain and HTTPS, '
+            'checks it is healthy and turns on backups.</p></section>'
+            + f'<section class="panel">{form("app-deploy", token, {}, controls, "/applications/new", "stack")}</section>')
+
+
+# Managing one application ------------------------------------------------------------------------------------
+
+def steps_list(deployment):
+    items = ''.join(f'<li class="station {"done" if step["status"] in ("done", "skipped") else "current" if step["status"] == "running" else "todo"}">'
+                    f'<span class="mark" aria-hidden="true"></span><span class="name">{esc(STEP_LABELS.get(step["key"], step["key"]))}</span>'
+                    f'{status(STEP_TONES.get(step["status"], step["status"]), step["status"].capitalize())}'
+                    f'{"<span class=muted>" + esc(step["detail"]) + "</span>" if step.get("detail") else ""}</li>'
+                    for step in deployment['steps'])
+    return f'<ol class="deploy-steps">{items}</ol>'
+
+
+def app_page(data, token, operator):
+    app = data['app']
+    host = domain(app)
+    back = f'/applications/{app["id"]}'
+    running = next((item for item in data['deployments'] if item['kind'] == 'deploy' and item['status'] == 'running'), None)
+    failed = next((item for item in data['deployments'][:1] if item['status'] in ('failed', 'needs review')), None)
+    progress = ''
+    if running:
+        progress = f'<section class="panel panel-accent"><h2>Deploying</h2>{steps_list(running)}<p class="muted">This page updates on its own.</p></section>'
+    elif failed:
+        progress = (f'<section class="panel panel-danger"><h2>{esc(HISTORY_WORDS.get(failed["kind"], failed["kind"]))} did not finish</h2>'
+                    f'{steps_list(failed)}</section>')
+    link = f'<a class="text-link" href="https://{esc(host)}" rel="noopener">{esc(host)}</a>' if host else 'No domain'
+    facts = [('Status', status(app['status'])), ('Environment', esc(KIND_WORDS.get(app['kind'], app['kind']))),
+             ('Version', esc(app['version'])), ('Server', f'<a class="text-link" href="/servers/{esc(app["server"])}">{esc(app["server"])}</a>'),
+             ('Database', esc('PostgreSQL' if data.get('database') else 'None')),
+             ('Backups', esc(f'Every {data["backups"]["every"] // 3600} h, last {when(data["backups"]["latest"])}' if data['backups']['every'] else 'Off'))]
+    dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
+    controls = ''
+    if operator and app['status'] in ('active', 'staged', 'suspended', 'archived'):
+        controls = management(data, token, back)
+    history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
+                      f'<td>{status(item["status"])}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
+                      for item in data['deployments'])
+    return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(app["company"])}</h1>
+      <p class="lede">{esc(data["title"])} · {link}</p></section>{progress}
+      <section class="panel"><dl class="facts">{dl}</dl></section>{controls}
+      <section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>'''
+
+
+def management(data, token, back):
+    app = data['app']
+    instance = {'instance': app['id']}
+    blocks = []
+    if app['status'] == 'staged' and app['spec'].get('promotion'):
+        blocks.append('<section class="panel panel-accent"><h2>Go live</h2><p>This CRM came from a demo. Go live from its promotion, '
+                      'which also retires the demo.</p>'
+                      f'<a class="button button-primary" href="/promotions/{esc(app["spec"]["promotion"])}#stage-go-live">Open the promotion</a></section>')
+    elif app['status'] == 'staged':
+        missing = [item['label'] for item in data['secrets'] if item['required'] and not item['set']]
+        blocks.append('<section class="panel panel-accent"><h2>Go live</h2>'
+                      + (f'<p>Set these first: {esc(", ".join(missing))}.</p>' if missing else
+                         '<p>Email, background jobs and webhooks start. A recovery point is taken first.</p>'
+                         + form('app-go-live', token, instance, phrase_field(f'GO LIVE {app["project"]}', 'go live') + button('Go live'), back, 'stack'))
+                      + '</section>')
+    if data['secrets']:
+        rows = ''.join(field(f'{item["label"]}{" (required)" if item["required"] else ""}', f'secret.{item["name"]}', '', 'password',
+                             hint=('Set. Enter a new value to replace it.' if item['set'] else 'Not set'), ident=True, attrs='autocomplete="off"')
+                       for item in data['secrets'])
+        blocks.append(f'<section class="panel" id="settings"><h2>Settings and secrets</h2><p>Values are sent encrypted to the server and never shown again.</p>'
+                      + form('app-secrets', token, instance, rows + f'<div class="actions">{button("Save and restart", "secondary")}</div>', back, 'stack')
+                      + '</section>')
+    newer = [item['version'] for item in data['versions'] if item['version'] != app['version']]
+    changes = ''
+    if newer and app['status'] in ('active', 'staged'):
+        changes += form('app-update', token, instance, select('Version', 'version', [(item, item) for item in newer]) + button('Update', 'secondary'), back, 'inline-form')
+    if any(item['kind'] == 'update' and item['status'] == 'succeeded' for item in data['deployments']) and app['status'] in ('active', 'staged'):
+        changes += form('app-rollback', token, instance, button('Roll back the last update', 'quiet'), back)
+    if changes:
+        blocks.append(f'<section class="panel"><h2>Version</h2><p>Updates take a recovery point first and run the new version’s migrations. '
+                      f'A rollback runs the previous images; restore the pre-update recovery point from Backups if the data must go back too.</p>{changes}</section>')
+    actions = []
+    if app['status'] in ('active', 'staged'):
+        actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
+        actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))
+    if app['status'] == 'archived':
+        actions.append(form('app-unarchive', token, instance, button('Unarchive', 'secondary'), back))
+    clone = ''
+    if app['kind'] != 'development':
+        clone = ('<details><summary>Make a development copy</summary><p>Restores the latest recovery point into a new development '
+                 'application on the same server. Production secrets are not copied and outbound email is off.</p>'
+                 + form('app-clone', token, instance, field('Short name', 'slug', ident=True, hint='For example northwind-test')
+                        + button('Make a copy', 'secondary'), back, 'stack') + '</details>')
+    archive = ''
+    if app['status'] in ('active', 'staged', 'suspended'):
+        archive = ('<details><summary>Archive</summary><p>Stops the application and shows a paused notice. Data, volumes and backups are kept; '
+                   'unarchive to bring it back.</p>' + form('app-archive', token, instance, phrase_field(f'ARCHIVE {app["project"]}', 'archive')
+                                                             + button('Archive', 'secondary'), back, 'stack') + '</details>')
+    blocks.append(f'<section class="panel"><h2>Manage</h2><div class="actions">{"".join(actions)}</div>{clone}{archive}</section>')
+    return ''.join(blocks)
+
+
+# Settings: packages from GitHub and DNS zones ------------------------------------------------------------------
+
+def sources_settings(data, token, operator):
+    rows = ''.join(f'<li><div><strong>{esc(item["owner"])}/{esc(item["repo"])}</strong><span class="muted">{esc(item["detail"])} · '
+                   f'{esc(item["ref"])} at {esc(item["revision"][:12])} · checked {esc(when(item["checked"]))}</span></div>'
+                   + (form('source-refresh', token, {'source': item['id']}, button('Check for a new version', 'quiet'), '/settings') if operator else '')
+                   + '</li>' for item in data.get('sources', []))
+    connect = ''
+    if operator:
+        connect = ('<details><summary>Connect a repository</summary>'
+                   + form('source-connect', token, {}, '<div class="grid-2">' + field('Owner', 'owner', ident=True, required=True, hint='For example kingnazz')
+                          + field('Repository', 'repo', ident=True, required=True, hint='For example vlyntro-crm') + '</div>'
+                          + '<div class="grid-2">' + field('Branch or tag', 'ref', 'main', ident=True)
+                          + field('Package file', 'path', 'vlyntro-package.json', ident=True) + '</div>'
+                          + field('GitHub token', 'token', kind='password', ident=True, attrs='autocomplete="off"',
+                                  hint='Only for private repositories: a fine-grained token with read access to contents')
+                          + f'<div class="actions">{button("Connect", "secondary")}</div>', '/settings', 'stack') + '</details>')
+    return (f'<section class="band" id="packages"><h2>Packages from GitHub</h2><p>The repository’s CI builds the images and publishes '
+            f'vlyntro-package.json with their digests. Deploy reads it at a commit and never builds on a server.</p>'
+            f'{f"<ul class=plain-list>{rows}</ul>" if rows else ""}{connect}</section>')
+
+
+def zones_settings(data, token, operator):
+    rows = ''.join(f'<li><span>{esc(item["zone"])}</span>{status("online", "Connected")}</li>' for item in data.get('zones', []))
+    connect = ''
+    if operator:
+        connect = ('<details><summary>Connect a Cloudflare zone</summary>'
+                   + form('zone-connect', token, {}, field('Domain', 'zone', ident=True, required=True, hint='For example vlyntro.com')
+                          + field('Cloudflare API token', 'token', kind='password', ident=True, required=True, attrs='autocomplete="off"',
+                                  hint='Limited to this zone with DNS edit permission. Stored encrypted.')
+                          + f'<div class="actions">{button("Connect", "secondary")}</div>', '/settings', 'stack') + '</details>')
+    return (f'<section class="band" id="dns"><h2>DNS</h2><p>Deploy creates records for new applications in connected zones. It never '
+            f'changes or deletes an existing record.</p>{f"<ul class=plain-list>{rows}</ul>" if rows else ""}{connect}</section>')

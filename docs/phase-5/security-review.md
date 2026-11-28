@@ -32,7 +32,25 @@ or re-rendered form contains it (`ConnectionTests`, `test_a_rejected_provider_to
 | Deployment onto a server being serviced | Maintenance blocks demos, promotion readiness and deploying actions | `test_maintenance_stops_new_demos_and_deployments` |
 | Destroying a subscription | No adapter implements server deletion | By construction |
 
+## Stages 6 and 7
+
+| Threat | Control | Test |
+| --- | --- | --- |
+| A package from somewhere else impersonates a repository | The manifest is read at a resolved commit and must name the repository it came from | `test_a_manifest_from_another_repository_is_refused` |
+| Request paths steered by input | Owner, repository, ref and path are pattern-checked; `..` refused | `test_inputs_cannot_steer_the_request_elsewhere` |
+| GitHub and Cloudflare tokens leak | Sealed like provider tokens; no view, journal or re-rendered form contains them | `test_private_repository_token_is_sealed_and_never_returned`, `ZoneTests` |
+| DNS takeover of an existing name | Records are only created; an existing record must already point at the server; no update or delete call exists | `test_records_are_created_but_never_changed`; acceptance checks no PUT, PATCH or DELETE |
+| Arbitrary environment variables | Only variables the package declares as `supply`; values sealed to the server and production-only by contract | `test_secrets_are_sealed_write_only_and_limited_to_declared_names`; acceptance checks the controller never holds the value |
+| A clone leaks production credentials or backups | Same server only; supplied values and the gate are not copied; no egress; no repository hand-over | `test_clone_restores_on_the_same_server_and_keeps_the_sources_backups`; `development_copy` in the backup acceptance |
+| A failed update leaves the application down | The previous files are put back and started; otherwise the job needs review | Agent `upgrade` |
+| New agent actions on existing servers | Each server's root-owned policy must list them; the agent validates prefixes and the health address | `instances.check_section` |
+
 ## Residual risks
+
+- **Cloudflare tokens can usually do more than create records.** Scope each token to one zone with DNS edit; Deploy
+  never calls update or delete, but the token could.
+- **Health checks trust the server's view.** They run from the server through its own proxy, so they prove HTTPS
+  and the application, not reachability from the internet.
 
 - **A provider token can do more than Deploy uses.** Hetzner tokens are per project with read or read-write
   scope; DigitalOcean tokens can be scoped per resource. Use a dedicated Hetzner project and a DigitalOcean token

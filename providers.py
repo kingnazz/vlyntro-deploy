@@ -50,7 +50,7 @@ class HttpTransport:
     def __call__(self, method, url, token, body=None):
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(url, data=data, method=method, headers={
-            'Authorization': f'Bearer {token}', 'Accept': 'application/json', 'User-Agent': 'vlyntro-deploy',
+            **({'Authorization': f'Bearer {token}'} if token else {}), 'Accept': 'application/json', 'User-Agent': 'vlyntro-deploy',
             **({'Content-Type': 'application/json'} if data is not None else {})})
         try:
             with self.opener.open(request, timeout=self.timeout) as response:

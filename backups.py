@@ -47,7 +47,7 @@ URL = re.compile(r'https?://[a-z0-9.-]+(?::\d{1,5})?')
 SECONDARY = re.compile(r's3:https?://[a-z0-9.-]+(?::\d{1,5})?/[a-z0-9.-]{3,63}(?:/[a-z0-9-]+)*')
 REMOTE = {'backup-offsite': 3600, 'restore-test': 3600, 'restore-offsite': 3600}
 CONTROLLER_JOBS = ('backup-setup', 'backup-maintenance', 'controller-backup', 'backup-replicate', 'backup-rotate', 'backup-adopt')
-PROTECTED = ('go-live', 'resources', 'route', 'job', 'transfer-in', 'teardown')
+PROTECTED = ('go-live', 'resources', 'route', 'job', 'transfer-in', 'teardown', 'upgrade', 'configure')
 CONTROLLER_PROJECT = 'vlyntro-deploy-controller'
 
 
@@ -426,6 +426,8 @@ def observe(db, job, status, payload):
     if job['action'] == 'provision' and status == 'succeeded':
         args = json.loads(job['args'] or '{}')
         server, project = job['server'], job['project']
+        if args.get('clone'):
+            return  # A development copy: the source keeps its repository, and the copy is not protected by default.
         if args.get('restore'):
             # Persisted in the same transaction, so a restart cannot lose the hand-over.
             enqueue_in(db, 'controller', f'backup:{server}:{project}', 'backup-adopt',

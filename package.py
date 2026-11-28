@@ -24,6 +24,9 @@ PATH = re.compile(r'/[A-Za-z0-9._/-]{0,200}')
 HOSTNAME = re.compile(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 DIGEST_IMAGE = runtime.PINNED_IMAGE
 PROFILES = ('demo', 'production')
+CATEGORIES = ('crm', 'website', 'app')
+# Scale applied to a package's default limits; the operator can still set exact limits under Resources.
+SIZES = {'small': 0.5, 'standard': 1.0, 'large': 2.0}
 DATA_CLASSES = ('customer', 'configuration', 'cache')
 JOBS = ('migrate', 'seed-demo', 'create-login', 'export', 'import', 'verify')
 GENERATORS = {'hex32': lambda: secrets.token_hex(32), 'hex16': lambda: secrets.token_hex(16),
@@ -75,9 +78,10 @@ def validate(manifest):
                 or (placeholder.startswith('module.') and placeholder[7:] in (manifest.get('modules') or {}))
                 or (placeholder.split('.', 1)[0] in ('url', 'hostname') and placeholder.partition('.')[2] in roles))
     allowed = {'schema', 'name', 'title', 'version', 'description', 'source', 'images', 'database', 'services',
-               'volumes', 'jobs', 'env', 'branding', 'modules', 'login', 'outbound', 'promotion', 'public'}
+               'volumes', 'jobs', 'env', 'branding', 'modules', 'login', 'outbound', 'promotion', 'public', 'category'}
     check(not set(manifest) - allowed, 'unknown top-level keys: ' + ', '.join(sorted(set(manifest) - allowed)))
     check(manifest.get('schema') == SCHEMA, f'schema must be "{SCHEMA}"')
+    check(manifest.get('category', 'crm') in CATEGORIES, 'category must be crm, website or app')
     check(isinstance(manifest.get('name'), str) and SLUG.fullmatch(manifest['name']), 'name must be a short lowercase slug')
     check(isinstance(manifest.get('version'), str) and re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.+-]{0,39}', manifest['version']),
           'version is required')
@@ -225,7 +229,8 @@ def slugify(text, limit=30):
 def check_instance(manifest, instance):
     """Validate the per-instance parameters an operator chose."""
     check(instance.get('profile') in PROFILES, 'unknown profile')
-    check(re.fullmatch(r'(?:demo|crm)-[a-z0-9-]{1,40}', str(instance.get('project', ''))), 'invalid project name')
+    check(re.fullmatch(r'(?:demo|crm|dev|site|app)-[a-z0-9-]{1,40}', str(instance.get('project', ''))), 'invalid project name')
+    check(instance.get('size', 'standard') in SIZES, 'size must be small, standard or large')
     branding = instance.get('branding', {})
     check(isinstance(branding, dict) and not set(branding) - set(manifest['branding']), 'unknown branding field')
     for key, value in branding.items():

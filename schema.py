@@ -243,6 +243,28 @@ PHASE_7 = [
 ]
 
 
+PHASE_8 = [
+    # Phase 5 stages 6-7: packages from GitHub, Cloudflare zones and the history of every application change.
+    '''CREATE TABLE IF NOT EXISTS package_sources (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, repo TEXT NOT NULL, ref TEXT NOT NULL, path TEXT NOT NULL,
+        secret TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+        version TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE (owner, repo, path)
+    )''',
+    '''CREATE TABLE IF NOT EXISTS dns_zones (
+        id TEXT PRIMARY KEY, zone TEXT NOT NULL UNIQUE, zone_id TEXT NOT NULL, secret TEXT NOT NULL, status TEXT NOT NULL,
+        checked INTEGER NOT NULL DEFAULT 0, actor TEXT NOT NULL, created INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS deployments (
+        id TEXT PRIMARY KEY, instance TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, steps TEXT NOT NULL DEFAULT '[]',
+        detail TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL, job TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL,
+        updated INTEGER NOT NULL
+    )''',
+    'CREATE INDEX IF NOT EXISTS instance_deployments ON deployments(instance, created)',
+    'CREATE INDEX IF NOT EXISTS deployment_jobs ON deployments(job)',
+]
+
+
 def _apply(db, statements):
     for statement in statements:
         if 'ADD COLUMN' in statement:
@@ -287,6 +309,9 @@ def migrate(db):
     if db.execute('PRAGMA user_version').fetchone()[0] < 7:
         _apply(db, PHASE_7)
         db.execute('PRAGMA user_version=7')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 8:
+        _apply(db, PHASE_8)
+        db.execute('PRAGMA user_version=8')
 
 
 def verify_chain(db):

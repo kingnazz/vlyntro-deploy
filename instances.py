@@ -21,11 +21,13 @@ import runtime
 import vault
 from control import ControlError
 
-PACKAGE_ACTIONS = {'provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'upgrade', 'teardown'}
+PACKAGE_ACTIONS = {'provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'upgrade', 'teardown', 'configure', 'health-check'}
 BCRYPT = re.compile(r'\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}')
 # The gate user is written into the proxy configuration, so it is held to a strict shape on the agent.
 GATE_USER = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
 EDGE_PREFIX = 'vlyntro-edge-'
+# Project names a server's root-owned policy may allow: CRMs, demos, development copies, websites and applications.
+PREFIXES = ('demo-', 'crm-', 'dev-', 'site-', 'app-')
 JOB_RESULT_LIMIT = 64 * 1024
 
 
@@ -40,8 +42,8 @@ def check_section(policy):
     if not isinstance(root, str) or not root.startswith('/') or root.rstrip('/') in ('', '/etc', '/root', '/var/lib/docker'):
         raise ValueError('packages.root must be a dedicated absolute directory')
     prefixes = section.setdefault('prefixes', ['demo-', 'crm-'])
-    if not prefixes or not all(prefix in ('demo-', 'crm-') for prefix in prefixes):
-        raise ValueError('packages.prefixes may contain demo- and crm-')
+    if not prefixes or not all(prefix in PREFIXES for prefix in prefixes):
+        raise ValueError('packages.prefixes may contain ' + ', '.join(PREFIXES))
     registries = section.get('registries', [])
     import agent
     if not registries or not all(isinstance(item, str) and agent.REGISTRY.fullmatch(item) for item in registries):
@@ -55,6 +57,12 @@ def check_section(policy):
         raise ValueError('packages.caddy needs a container name and an absolute sites directory')
     if 'archive_image' in section and not runtime.PINNED_IMAGE.fullmatch(section['archive_image']):
         raise ValueError('packages.archive_image must be pinned by digest')
+    if 'health_address' in section:
+        import ipaddress
+        try:
+            ipaddress.ip_address(str(section['health_address']))
+        except ValueError as error:
+            raise ValueError('packages.health_address must be the IP address the proxy listens on') from error
     if type(section.setdefault('max_projects', 25)) is not int or not 1 <= section['max_projects'] <= 200:
         raise ValueError('packages.max_projects must be 1-200')
 
@@ -306,9 +314,24 @@ def render_files(agent, section, project, manifest, instance, generated, supplie
     write(directory / 'compose.yaml', package.render(manifest, instance, EDGE_PREFIX + project))
     overrides = directory / 'compose.resources.yaml'
     if not overrides.exists():
-        defaults = {name: service.get('resources', {}).get(instance['profile'])
+        scale = package.SIZES.get(instance.get('size', 'standard'), 1.0)
+        defaults = {name: scaled(service.get('resources', {}).get(instance['profile']), scale)
                     for name, service in manifest['services'].items()}
         write(overrides, resources.render({name: spec for name, spec in defaults.items() if spec}))
+
+
+def scaled(spec, scale):
+    """A package's default limits for the chosen size. Never below 64 MiB of memory or 0.05 CPU."""
+    if not spec or scale == 1.0:
+        return spec
+    out = dict(spec)
+    if out.get('mem_limit'):
+        out['mem_limit'] = max(64 * 1024 ** 2, int(out['mem_limit'] * scale) // (1024 ** 2) * 1024 ** 2)
+    if out.get('mem_reservation'):
+        out['mem_reservation'] = min(out.get('mem_limit') or out['mem_reservation'], int(out['mem_reservation'] * scale) // (1024 ** 2) * 1024 ** 2)
+    if out.get('cpus'):
+        out['cpus'] = max(0.05, round(out['cpus'] * scale, 2))
+    return out
 
 
 def fingerprint(section, project, manifest):
@@ -378,6 +401,10 @@ def provision(agent, command, rule):
     ensure_images(manifest, section['registries'])
     directory.mkdir(mode=0o750, parents=True)
     generated = dict(restored.get('generated.json') or {})
+    if args.get('clone'):
+        # A development copy never carries production-supplied values (mail keys, webhooks) or the access gate.
+        restored.pop('supplied.json', None)
+        restored.pop('gate.json', None)
     supplied = supplied or dict(restored.get('supplied.json') or {})
     try:
         render_files(agent, section, project, manifest, instance, generated, supplied)
@@ -556,8 +583,129 @@ def teardown(agent, command, rule):
     return {'detail': 'Containers, volumes, network, route and files removed'}
 
 
+def configure(agent, command, rule):
+    """Set or remove the package's declared secret values (``supply`` variables) and restart. Write-only: values
+    arrive sealed to this server and are never reported back. The activation is unchanged."""
+    section = agent.policy()['packages']
+    directory, manifest, instance, generated = load(section, command['project'])
+    declared = {name for name, entry in manifest['env'].items() if entry.get('supply')}
+    values = opened(agent, command['args'].get('supplied'), {'job': command['job'], 'purpose': 'supplied'}) or {}
+    remove = command['args'].get('remove') or []
+    if not isinstance(values, dict) or not isinstance(remove, list) or set(values) - declared or set(remove) - declared:
+        raise ControlError('Only the variables the package declares can be set')
+    for name, value in values.items():
+        if not isinstance(value, str) or not package.SAFE_VALUE.fullmatch(value) or len(value) > 4096:
+            raise ControlError(f'The value for {name} contains unsupported characters')
+    stored = directory / 'supplied.json'
+    current = json.loads(stored.read_text()) if stored.exists() else {}
+    merged = {key: value for key, value in {**current, **values}.items() if key not in remove}
+    if instance['profile'] == 'production' and instance.get('activation', 'active') == 'active':
+        missing = [name for name, entry in manifest['env'].items()
+                   if entry.get('supply') and entry.get('required') and name not in merged]
+        if missing:
+            raise ControlError('A live CRM needs these values: ' + ', '.join(missing))
+    write(stored, json.dumps(merged), 0o600)
+    render_files(agent, section, command['project'], manifest, instance, generated, merged)
+    remember(agent, command['project'], manifest, instance, fingerprint(section, command['project'], manifest))
+    start(section, command['project'], manifest)
+    return {'variables': sorted(merged), 'detail': f'{len(values)} value(s) set, {len(remove)} removed; services restarted'}
+
+
+def upgrade(agent, command, rule):
+    """Move an instance to another version of its package, by digest. Data and secrets stay; migrations run forward.
+
+    A rollback (``rollback: true``) runs the previous version's images without migrating. If the new version does
+    not come up healthy, the previous version's files are put back and started again.
+    """
+    section = agent.policy()['packages']
+    project = command['project']
+    directory, current, instance, generated = load(section, project)
+    manifest = package.validate(command['args'].get('manifest'))
+    if manifest['name'] != current['name']:
+        raise ControlError('An update must keep the same package')
+    if package.digest(manifest) == package.digest(current):
+        raise ControlError(f'{project} already runs this version')
+    ensure_images(manifest, section['registries'])
+    kept = {key: value for key, value in instance.items()}
+    kept['branding'] = {key: value for key, value in instance.get('branding', {}).items() if key in manifest['branding']}
+    kept['modules'] = [key for key in instance.get('modules', []) if key in manifest['modules']]
+    kept['hostnames'] = {role: host for role, host in instance.get('hostnames', {}).items() if role in manifest['public']['roles']}
+    updated = package.check_instance(manifest, kept)
+    previous = {name: (directory / name).read_text() for name in ('package.json', 'instance.json', 'generated.json', 'compose.yaml')
+                if (directory / name).exists()}
+    try:
+        render_files(agent, section, project, manifest, updated, generated)
+        if manifest.get('database') and not command['args'].get('rollback'):
+            compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '120', 'db',
+                    timeout=180)
+            migrated = run_job(section, project, manifest, updated, generated, 'migrate')
+            if migrated is not None and migrated.get('ok') is not True:
+                raise ControlError('The migration reported a failure')
+        start(section, project, manifest)
+    except ControlError as error:
+        for name, text in previous.items():
+            write(directory / name, text, 0o600 if name == 'generated.json' else 0o640)
+        try:
+            start(section, project, current)
+        except ControlError as restart:
+            raise runtime.OutcomeUnknown(f'The update failed ({error}) and the previous version did not start again ({restart})') from error
+        raise ControlError(f'The update failed and {current["version"]} is running again: {error}') from error
+    remember(agent, project, manifest, updated, fingerprint(section, project, manifest))
+    return {'package': f'{manifest["name"]}@{manifest["version"]}', 'previous': f'{current["name"]}@{current["version"]}',
+            'detail': f'{"Rolled back" if command["args"].get("rollback") else "Updated"} from {current["version"]} to {manifest["version"]}'}
+
+
+def health_check(agent, command, rule):
+    """From this server: does each hostname serve HTTPS with a valid certificate, and does the app answer its health
+    path? Read-only. A certificate from the server's local CA (test servers) is reported as internal, not public."""
+    import http.client
+    import socket
+    import ssl
+    section = agent.policy()['packages']
+    directory, manifest, instance, _ = load(section, command['project'])
+    path = manifest['services'][manifest['public']['service']]['health']
+    address = section.get('health_address') or '127.0.0.1'
+    gated = saved_gate(directory) is not None
+    local_ca = None
+    results = {}
+    for host in sorted(set(instance.get('hostnames', {}).values()))[:8]:
+        outcome = {'certificate': 'invalid', 'status': 0}
+        for trust in ('public', 'internal'):
+            context = ssl.create_default_context()
+            if trust == 'internal':
+                if local_ca is None:
+                    try:
+                        local_ca = runtime.docker('exec', section['caddy']['container'], 'cat',
+                                                  '/data/caddy/pki/authorities/local/root.crt', timeout=20).decode()
+                    except (ControlError, KeyError):
+                        local_ca = ''
+                if not local_ca:
+                    break
+                context = ssl.create_default_context(cadata=local_ca)
+            try:
+                with socket.create_connection((address, 443), timeout=10) as raw, \
+                        context.wrap_socket(raw, server_hostname=host) as secure:
+                    connection = http.client.HTTPConnection(host, timeout=10)
+                    connection.sock = secure
+                    connection.request('GET', path, headers={'Host': host, 'User-Agent': 'vlyntro-agent-health'})
+                    outcome = {'certificate': trust, 'status': connection.getresponse().status}
+                break
+            except ssl.SSLError:
+                continue
+            except OSError as error:
+                outcome = {'certificate': 'unreachable', 'status': 0, 'error': type(error).__name__}
+                break
+        status = outcome['status']
+        outcome['healthy'] = outcome['certificate'] in ('public', 'internal') and (200 <= status < 400 or (gated and status == 401))
+        results[host] = outcome
+    healthy = bool(results) and all(item['healthy'] for item in results.values())
+    return {'hosts': results, 'healthy': healthy,
+            'detail': ', '.join(f'{host}: {"healthy" if item["healthy"] else item["certificate"] + " " + str(item["status"] or "")}'.strip()
+                                for host, item in results.items()) or 'No hostname to check'}
+
+
 ACTIONS = {'provision': provision, 'route': route, 'suspend': suspend, 'resume': resume, 'job': job,
-           'go-live': go_live, 'teardown': teardown}
+           'go-live': go_live, 'teardown': teardown, 'configure': configure, 'upgrade': upgrade, 'health-check': health_check}
 
 
 # Volume transfer -----------------------------------------------------------

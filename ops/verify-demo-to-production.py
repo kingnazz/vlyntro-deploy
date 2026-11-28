@@ -55,7 +55,8 @@ def docker_socket():
 
 # Fixed names these acceptance tests create. A cancelled CI job is killed before its cleanup runs, and the worker's
 # daemon outlives the job, so the next run first removes whatever an interrupted run left behind.
-TEST_PROJECTS = ('demo-northwind-glass', 'crm-northwind-glass', 'vlyntro-caddy', 'crm-alpha', 'crm-beta')
+TEST_PROJECTS = ('demo-northwind-glass', 'crm-northwind-glass', 'vlyntro-caddy', 'crm-alpha', 'crm-beta', 'dev-alpha-copy',
+                 'site-harbor', 'dev-northwind', 'dev-northwind-copy')
 TEST_CONTAINERS = ('vlyntro-e2e-', 'vlyntro-nas-', 'vlyntro-restore-test-', 'vlyntro-restic-', 'vlyntro-test-registry')
 TEST_NETWORKS = ('vlyntro-edge-', 'vlyntro-backup-')
 

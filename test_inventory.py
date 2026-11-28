@@ -28,16 +28,15 @@ def snapshot(at=NOW, containers=None):
 
 
 class CollectorTests(unittest.TestCase):
-    def test_inspect_projects_only_required_fields_and_skips_backup_database(self):
-        data = ['/backup', 'postgres:17', 'sha256:image', '2026-11-01T00:00:00Z', 'running',
-                'not configured', 'crm', 'backup', 'secret-value', {'5432/tcp': None}, []]
-        output = '\t'.join(map(json.dumps, data))
-        with patch('collect_host.command', side_effect=['a' * 64, output]) as command:
+    def test_inspect_skips_backup_database_and_untrusted_revisions(self):
+        raw = {'Name': '/backup', 'Image': 'sha256:image', 'Created': '2026-11-01T00:00:00Z',
+               'Config': {'Image': 'postgres:17', 'Labels': {'com.docker.compose.project': 'crm',
+                                                            'com.docker.compose.service': 'backup',
+                                                            'org.opencontainers.image.revision': 'secret-value'}},
+               'State': {'Status': 'running'}, 'NetworkSettings': {'Ports': {'5432/tcp': None}}, 'Mounts': []}
+        with patch('collect_host.command', side_effect=['a' * 64, json.dumps([raw])]) as command:
             container = collector.container_inventory()[0]
-        args = command.call_args.args
-        self.assertEqual(args[:4], ('docker', 'container', 'inspect', '--format'))
-        self.assertNotIn('.Config.Env', args[4])
-        self.assertNotIn('.Source', args[4])
+        self.assertEqual(command.call_args.args[:3], ('docker', 'container', 'inspect'))
         self.assertEqual(container['database'], '')
         self.assertEqual(container['revision'], '')
         self.assertNotIn('secret-value', str(container))

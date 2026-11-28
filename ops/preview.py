@@ -1,0 +1,228 @@
+"""Serve the fleet console with synthetic data, for design review and screenshots.
+
+    python3 ops/preview.py --port 8090
+
+Prints a signed test assertion. Requests must send it in the
+Cf-Access-Jwt-Assertion header (the screenshot script does this). Nothing
+here touches real servers; every value comes from fixtures.py.
+"""
+import argparse
+import datetime as dt
+import json
+import secrets
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import jwt  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+
+import agent as agent_module  # noqa: E402
+import backups  # noqa: E402
+import app  # noqa: E402
+import executor  # noqa: E402
+import fixtures  # noqa: E402
+import fleet  # noqa: E402
+import lifecycle  # noqa: E402
+import promotion  # noqa: E402
+from access import Access  # noqa: E402
+
+OPERATOR = 'nazar@vlyntro.example'
+AUDIENCE = 'f' * 64
+DIGEST = '@sha256:' + '7c' * 32
+
+
+def access():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys = SimpleNamespace(get_signing_key_from_jwt=lambda value: SimpleNamespace(key=key.public_key()))
+    gate = Access('preview', AUDIENCE, 'viewer@vlyntro.example', OPERATOR, keys)
+    stamp = int(time.time())
+    token = jwt.encode({'email': OPERATOR, 'aud': [AUDIENCE], 'iss': gate.issuer, 'exp': stamp + 8 * 3600, 'iat': stamp,
+                        'sub': 'preview', 'type': 'app'}, key, algorithm='RS256', headers={'kid': 'preview'})
+    return gate, token
+
+
+def policy(base, server, packaged):
+    data = {'server': server, 'operations': True, 'projects': {}}
+    if packaged:
+        data['packages'] = {'root': f'/srv/vlyntro/projects', 'registries': ['ghcr.io/kingnazz/'],
+                            'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'transfer-out',
+                                        'transfer-in', 'dns-check', 'resources', 'logs'],
+                            'caddy': {'container': 'vlyntro-caddy', 'sites': '/srv/vlyntro/caddy/sites'},
+                            'archive_image': 'busybox' + DIGEST, 'max_projects': 25}
+    path = base / f'{server}-policy.json'
+    path.write_text(json.dumps(data))
+    path.chmod(0o644)
+    return path
+
+
+def seed(service, base, request):
+    socket = base / 'agent.sock'
+    server = executor.serve(socket, executor.AgentRequestHandler, service)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    agents = {}
+    for host in ('vlyntro-core-01', 'northwind-vps', 'vlyntro-dev', 'arcsales-01'):
+        spec = fixtures.SERVERS[host]
+        request('register', host=host, label=spec['label'], environment=spec['environment'], provider=spec['provider'],
+                location=spec['location'], purpose=spec['purpose'], address=spec['address'])
+        code = request('enroll-code', server=host)
+        agents[host] = agent_module.Agent(agent_module.State(base / host), policy(base, host, host in ('vlyntro-core-01', 'northwind-vps')),
+                                          agent_module.UnixTransport(str(socket)), check_owner=False,
+                                          collector=lambda host=host: fixtures.snapshot(host, int(time.time())))
+        agents[host].enroll(host, code['code'], code['controller_fingerprint'])
+    print('backfilling seven days of metrics…', flush=True)
+    stamp = int(time.time())
+    for host in agents:
+        previous, last = None, None
+        for at in list(range(stamp - 7 * 86400, stamp - 2 * 3600, 600)) + list(range(stamp - 2 * 3600, stamp, 60)):
+            snapshot = fixtures.snapshot(host, at)
+            if previous is not None:
+                previous['elapsed'] = at - last
+            service.fleet.metrics.record(host, at, fleet.points(snapshot, previous))
+            previous, last = {'network': snapshot['network']}, at
+        agents[host].telemetry()
+    service.fleet.metrics.rollup()
+    request('register', host='harbor-vps', label='Harbor Dental production', environment='production', provider='SSD Nodes',
+            location='Seattle', purpose='Dedicated CRM for Harbor Point Dental')
+    request('onboard-begin', server='harbor-vps')
+
+    reference = (ROOT / 'ops/reference-crm/vlyntro-package.template.json').read_text()
+    reference = reference.replace('IMAGE_DIGEST', 'ghcr.io/kingnazz/reference-crm' + DIGEST).replace('POSTGRES_DIGEST', 'postgres:17-alpine' + DIGEST)
+    request('template-register', manifest=reference)
+    request('template-register', manifest=(ROOT / 'docs/phase-3/packages/vlyntro-crm.json').read_text())
+    people = [('Northwind Glass', 'Dana Reyes', 'dana@northwind.example', 'paid', 14),
+              ('Harbor Point Dental', 'Dr. Mei Tanaka', 'office@harborpoint.example', 'demo', 2),
+              ('Cedar Ridge Builders', 'Luis Ortega', 'luis@cedarridge.example', 'proposal', 9),
+              ('Pine & Pixel', 'Ava Chen', 'ava@pinepixel.example', 'live', 0),
+              ('Lumen Yoga Studio', 'Jordan Blake', 'hello@lumenyoga.example', 'prospect', 0)]
+    ids = {}
+    for company, contact, email, stage, days in people:
+        customer = request('customer-create', company=company, contact=contact, email=email)
+        ids[company] = customer
+        if stage != 'prospect':
+            demo = request('demo-create', customer=customer, template='reference-crm', days=str(max(days, 1)),
+                           **{'branding.color': '#2A6F4E', 'module.pipeline': 'on', 'module.invoices': 'on'})
+            with service.store.connection(write=True) as db:
+                db.execute("UPDATE jobs SET status='succeeded', detail=? WHERE id=?", (f'{demo["project"]} is running Reference CRM 1.0.0', demo['job']))
+                db.execute("UPDATE instances SET status='active', expires_at=? WHERE id=?",
+                           (int(time.time()) + days * 86400 - 3600, demo['instance']))
+                if stage == 'live':
+                    db.execute("UPDATE instances SET status='retired' WHERE id=?", (demo['instance'],))
+                    db.execute("INSERT INTO instances VALUES (?,?,?,?,'production','reference-crm','1.0.0','active',?,'{}',0,?,?,'','')",
+                               (secrets.token_hex(8), customer, 'vlyntro-core-01', 'crm-pine-pixel',
+                                json.dumps({'app': 'crm.pinepixel.example'}), int(time.time()) - 20 * 86400, int(time.time())))
+                lifecycle.advance(db, service, customer, stage, OPERATOR, 'Recorded from the sales pipeline')
+            ids[company + ':demo'] = demo['instance']
+    plan = request('promotion-start', instance=ids['Northwind Glass:demo'], server='northwind-vps', mode='selective',
+                   owner_email='dana@northwind.example')
+    with service.store.connection(write=True) as db:
+        fresh = promotion.load(db, plan)
+        counts = {'settings': 2, 'customers': 2, 'deals': 1}
+        notes = {'selection': ('Approved: configuration, customer. Synthetic demo records are always excluded.', {'counts': {**counts, 'excluded_synthetic': 10}}),
+                 'export': ('Exported 2 settings, 2 customers, 1 deals, 10 excluded synthetic', {'counts': {**counts, 'excluded_synthetic': 10}}),
+                 'transfer-out': ('Sent 1 file(s), 2935 bytes encrypted', {}), 'provision': ('crm-northwind-glass is running Reference CRM 1.0.0 (staged)', {}),
+                 'transfer-in': ('Received and verified 1 file(s)', {}), 'import': ('Counts match: 2 settings, 2 customers, 1 deals', {'counts': counts}),
+                 'verify': ('All application checks passed', {}), 'domain': ('Route and HTTPS active for crm.northwind.example', {})}
+        for key, (detail, evidence) in notes.items():
+            promotion.mark(fresh, key, 'done', detail, **evidence)
+        fresh['data']['hostnames'] = {'app': 'crm.northwind.example'}
+        promotion.save(db, fresh)
+        db.execute("INSERT INTO instances VALUES (?,?,'northwind-vps','crm-northwind-glass','production','reference-crm','1.0.0','staged',?,'{}',0,?,?,'','')",
+                   (secrets.token_hex(8), ids['Northwind Glass'], json.dumps({'app': 'crm.northwind.example'}), int(time.time()) - 3600, int(time.time())))
+        for kind, company in (('proposal.accepted', 'Northwind Glass'), ('invoice.paid', 'Northwind Glass'), ('proposal.sent', 'Cedar Ridge Builders')):
+            db.execute("INSERT INTO crm_events VALUES (?,?,?,?,'{}','applied')", ('evt_' + secrets.token_hex(6), int(time.time()) - 7200, kind, ids[company]))
+    seed_backups(service)
+    return server
+
+
+def seed_backups(service):
+    """Synthetic backup history: three protected CRMs (one failing), restore tests and the controller's own backups."""
+    at = int(time.time())
+    with service.store.connection(write=True) as db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('backups.settings', ?)", (json.dumps({
+            'servers_url': 'https://nas.tailnet-example.ts.net:8000', 'maintenance_url': 'https://nas.tailnet-example.ts.net:8001',
+            'registrar_url': 'https://nas.tailnet-example.ts.net:8002', 'restic_image': 'restic/restic@sha256:' + '0' * 64,
+            'webhook_url': 'https://hooks.example/vlyntro-backups'}),))
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('backups.usage', ?)", (json.dumps({
+            'total': 4 * 2 ** 40, 'free': int(3.12 * 2 ** 40), 'measured': at - 900,
+            'repositories': {'r-5d1c0e9a2b11': 61 * 2 ** 20, 'r-a83f22c4d901': 9 * 2 ** 20, 'r-c07b6e1f3a44': 148 * 2 ** 20,
+                             'deploy-1f2e3d4c5b6a': 3 * 2 ** 20}}),))
+    backups.save_secret_values(service, {'maintenance_password': 'm' * 43, 'webhook_secret': 'w' * 43})
+    crms = [('vlyntro-core-01', 'crm-pine-pixel', 'r-5d1c0e9a2b11', 14, 0, ''),
+            ('northwind-vps', 'crm-northwind-glass', 'r-a83f22c4d901', 1, 0, ''),
+            ('vlyntro-dev', 'vlyntro-crm', 'r-c07b6e1f3a44', 9, 2, 'restic failed: Fatal: unable to open repository at rest:https://***@nas: '
+                                                                     'server response unexpected: 401 Unauthorized')]
+    with service.store.connection(write=True) as db:
+        for server, project, user, days, failures, detail in crms:
+            db.execute('INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) '
+                       "VALUES (?,?,?,?,?,'active',?)", (server, project, user, backups.seal(service, 'x' * 43, 'rest:' + user),
+                                                          backups.seal(service, 'y' * 43, 'repo:' + user), at - days * 86400))
+            last = at - (1 + failures) * 86400 + 2 * 3600
+            db.execute('INSERT INTO backup_policies (server, project, schedule, retention, verify_every, enabled, updated, last_run, '
+                       "last_verify, every, last_success, failures, detail) VALUES (?,?,'interval',?,?,1,?,?,?,86400,?,?,?)",
+                       (server, project, json.dumps({'last': 3, 'daily': 14, 'weekly': 8, 'monthly': 12}), 7 * 86400, at,
+                        at - 4 * 3600 if failures else last, at - 2 * 86400, last, failures, detail))
+            rows = 1840 if project == 'crm-pine-pixel' else 212 if project == 'crm-northwind-glass' else 5260
+            for day in range(days):
+                created = last - day * 86400
+                snapshot = secrets.token_hex(32)
+                origin = 'pre-deploy' if day == 3 else 'manual' if day == 6 else 'scheduled'
+                db.execute('INSERT INTO backups (id, server, project, created, status, bytes, manifest, location, origin, job, snapshot, '
+                           "seconds, added, files) VALUES (?,?,?,?,'succeeded',?,?,'primary',?,'',?,?,?,?)",
+                           (secrets.token_hex(8), server, project, created, 58 * 2 ** 20 + day * 2 ** 18,
+                            json.dumps({'tables': 14, 'rows': rows - day * 9}), origin, snapshot, 21.4 + day % 5 * 3.1,
+                            (4 * 2 ** 20 if day == days - 1 else 310 * 2 ** 10 + day * 7000), 412 + day))
+                if day in (0, 7) and days > 1:
+                    passed = not (failures and day == 0)
+                    db.execute('INSERT INTO restore_tests VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                               (secrets.token_hex(8), snapshot, server, project, 'isolated', created + 1800, 'passed' if passed else 'failed',
+                                34.2, 'Restore test passed: 4 of 4 checks', json.dumps([
+                                    {'check': 'configuration and secrets restored', 'ok': True, 'detail': 'generated.json, instance.json, package.json'},
+                                    {'check': 'volume files readable from the repository', 'ok': True, 'detail': '412 files, 18 MB'},
+                                    {'check': 'database restores into an isolated server', 'ok': True, 'detail': '14 tables'},
+                                    {'check': 'row counts match the recovery point', 'ok': passed, 'detail': f'{rows - day * 9} rows'}]), ''))
+                    db.execute("UPDATE backups SET verified=?, verify_status=? WHERE snapshot=?", (created + 1800, 'passed' if passed else 'failed', snapshot))
+        for day in range(7):
+            db.execute('INSERT INTO backups (id, server, project, created, status, bytes, manifest, location, origin, job, snapshot, seconds, added, files) '
+                       "VALUES (?,'controller',?,?,'succeeded',?,'{}','primary','controller','',?,2.3,?,3)",
+                       (secrets.token_hex(8), backups.CONTROLLER_PROJECT, at - day * 86400 - 5400, 3 * 2 ** 20, secrets.token_hex(32), 90 * 2 ** 10))
+        for offset, (action, project, outcome) in enumerate((('backup-offsite', 'crm-pine-pixel', 'succeeded'),
+                                                              ('backup-offsite', 'vlyntro-crm', 'failed'),
+                                                              ('restore-test', 'crm-pine-pixel', 'succeeded'),
+                                                              ('controller-backup', backups.CONTROLLER_PROJECT, 'succeeded'),
+                                                              ('backup-maintenance', 'backup:vlyntro-core-01:crm-pine-pixel', 'succeeded'))):
+            db.execute("INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server, args) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,'{}')", (secrets.token_hex(16), 'system:backup', project, action, outcome,
+                                                           at - offset * 2400 - 600, at - offset * 2400 - 300, '', 'controller'))
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--port', type=int, default=8090)
+    args = cli.parse_args()
+    gate, token = access()
+    base = Path(tempfile.mkdtemp(prefix='vlyntro-preview-'))
+    service = executor.build(base, gate, None, base / 'backups', operations=False, local=False)
+    request = lambda route, **fields: service.handle({'route': route, 'assertion': token, **fields})
+    seed(service, base, request)
+    control = base / 'control.sock'
+    controller = executor.serve(control, executor.RequestHandler, service)
+    threading.Thread(target=controller.serve_forever, daemon=True).start()
+    handler = type('Preview', (app.Handler,), {'access': gate, 'control_socket': str(control), 'fleet_mode': True,
+                                                'public_origin': f'http://127.0.0.1:{args.port}'})
+    import os
+    os.environ.setdefault('CSRF_SECRET', secrets.token_hex(32))
+    (base / 'assertion').write_text(token)
+    print(f'preview ready on http://127.0.0.1:{args.port}', flush=True)
+    print(f'assertion file: {base / "assertion"}', flush=True)
+    app.ThreadingHTTPServer(('127.0.0.1', args.port), handler).serve_forever()
+
+
+if __name__ == '__main__':
+    main()

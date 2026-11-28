@@ -17,18 +17,49 @@ PROTECTED = {'caddy', 'summitcrm', 'vlyntro-crm', 'vlyntro-deploy-preview', 'vly
 PINNED_IMAGE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}')
 MAX_BACKUP = 128 * 1024 * 1024
 MAX_BACKUP_REPOSITORY = 1024 ** 3
-
-
+SAFE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+# Resolved once from a fixed search path: the binary never depends on an environment a caller supplies.
+DOCKER = shutil.which('docker', path=SAFE_PATH) or '/usr/bin/docker'
+# The daemon is fixed too, never DOCKER_HOST or a CLI context. Acceptance tests on a rootless worker repoint it.
 DOCKER_SOCKET = 'unix:///var/run/docker.sock'
+# Names that change how the Docker CLI process itself behaves. Callers (and package manifests) may not set them.
+RESERVED_ENV = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD', 'TMPDIR', 'TMP', 'TEMP', 'IFS', 'ENV',
+                'BASH_ENV', 'CDPATH', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'NO_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                'SSL_CERT_FILE', 'SSL_CERT_DIR', 'GODEBUG', 'GOMAXPROCS', 'GOGC', 'GOMEMLIMIT', 'GOTRACEBACK', 'GOENV',
+                'GOFLAGS', 'GOROOT', 'GOPATH'}
+RESERVED_PREFIXES = ('LC_', 'LD_', 'DOCKER_', 'COMPOSE_', 'BUILDKIT_', 'BUILDX_', 'XDG_', 'OTEL_')
 
 
-def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False):
-    """Cap both stdout size and total command duration. Never return CLI errors."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith(('COMPOSE_', 'DOCKER_'))}
-    env['LC_ALL'] = 'C'
-    with subprocess.Popen(('docker', '--host', DOCKER_SOCKET, *args), env=env,
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
+def reserved_env(name):
+    name = str(name).upper()
+    return name in RESERVED_ENV or name.startswith(RESERVED_PREFIXES)
+
+
+def docker(*args, timeout=8, output=None, limit=1024 * 1024, logs=False, input=None, extra_env=None):
+    """Cap both stdout size and total command duration. Never return CLI errors.
+
+    ``input`` (bytes, or an open file passed straight through as stdin) feeds the
+    command. ``extra_env`` is visible only to this process, so secrets passed with
+    ``compose run -e NAME`` never appear in argv. The CLI never inherits this
+    process's environment: it would carry the agent's own credentials into
+    Compose interpolation.
+    """
+    env = {'PATH': SAFE_PATH, 'LC_ALL': 'C'}
+    if os.environ.get('HOME'):
+        env['HOME'] = os.environ['HOME']  # The CLI's registry credentials live here.
+    for name, value in (extra_env or {}).items():
+        if reserved_env(name) or not isinstance(value, str):
+            raise ControlError(f'{name} cannot be passed to a container')
+        env[name] = value
+    streamed = input is not None and hasattr(input, 'fileno')
+    with subprocess.Popen((DOCKER, '--host', DOCKER_SOCKET, *args), env=env,
+                          stdin=input if streamed else subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if logs else subprocess.DEVNULL) as child:
+        if input is not None and not streamed:
+            try:
+                child.stdin.write(input)
+            finally:
+                child.stdin.close()
         chunks = []
         remaining = limit
         deadline = time.monotonic() + timeout
@@ -85,15 +116,46 @@ def configuration(project, paths):
     return docker(*command_prefix(project, paths), 'config', '--format', 'json')
 
 
-def compose_profile(project, policy):
-    if project in PROTECTED or policy.get('environment') != 'development':
+# Keys Deploy writes into its managed override files. They are excluded from the
+# v2 fingerprint so approved resource or release changes do not void approval.
+MANAGED_KEYS = ('cpus', 'cpu_shares', 'mem_limit', 'mem_reservation', 'pids_limit')
+
+
+def managed_fingerprint(raw, policy):
+    document = json.loads(raw)
+    release_services = set(policy.get('release_services', []))
+    for name, service in (document.get('services') or {}).items():
+        for key in MANAGED_KEYS:
+            service.pop(key, None)
+        if isinstance(service.get('deploy'), dict):
+            # Compose adds empty sections such as placement once any deploy key exists.
+            deploy = {key: value for key, value in service['deploy'].items()
+                      if key != 'resources' and value not in ({}, [], None)}
+            if deploy:
+                service['deploy'] = deploy
+            else:
+                service.pop('deploy')
+        if name in release_services:
+            service.pop('image', None)
+    encoded = json.dumps(document, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def fingerprint_matches(raw, policy):
+    if policy.get('compose_fingerprint'):
+        return managed_fingerprint(raw, policy) == policy['compose_fingerprint']
+    return hashlib.sha256(raw).hexdigest() == policy.get('compose_sha256')
+
+
+def compose_profile(project, policy, environments=('development',), protected=PROTECTED):
+    if project in protected or policy.get('environment') not in environments:
         raise ControlError('This project is protected')
     paths = projects().get(project)
-    if (not paths or paths != policy.get('files') or len(paths) > 4
+    if (not paths or paths != policy.get('files') or len(paths) > 6
             or any(not Path(path).is_absolute() or str(Path(path).resolve()) != path for path in paths)):
         raise ControlError('Discovered Compose files do not match the approved project')
     raw = configuration(project, paths)
-    if hashlib.sha256(raw).hexdigest() != policy.get('compose_sha256'):
+    if not fingerprint_matches(raw, policy):
         raise ControlError('Compose configuration changed. Review and reapprove it.')
     service = policy['service']
     profile = json.loads(raw)['services'].get(service, {})
@@ -254,8 +316,8 @@ def snapshot(project, rule, mounts, root, job):
             shutil.rmtree(temporary)
 
 
-def execute(project, rule, action, job, root, archive=None):
-    paths, profile = compose_profile(project, rule)
+def execute(project, rule, action, job, root, archive=None, environments=('development',), protected=PROTECTED):
+    paths, profile = compose_profile(project, rule, environments, protected)
     service = rule['service']
     container = container_id(project, service)
     state, _, image_id, mounts = inspect_container(container)

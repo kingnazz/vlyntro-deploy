@@ -1,0 +1,79 @@
+{
+  "schema": "vlyntro.package/v1",
+  "name": "vlyntro-crm",
+  "title": "Vlyntro CRM",
+  "version": "2026.11.27",
+  "description": "Mapping of kingnazz/vlyntro-crm to the package contract. Replace the zero digests with the digests CI publishes.",
+  "source": {"repository": "kingnazz/vlyntro-crm", "revision": "337bfd676b53b1a5a380d343b0eb96622d4a0924"},
+  "images": {
+    "app": "ghcr.io/kingnazz/vlyntro-crm@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "migrator": "ghcr.io/kingnazz/vlyntro-crm-migrator@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "database": {
+    "engine": "postgres",
+    "image": "postgres:17-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "name": "vlyntro_crm",
+    "user": "vlyntro"
+  },
+  "public": {"service": "app", "roles": ["app", "proposals", "invoices", "portal"], "primary": "app"},
+  "services": {
+    "app": {
+      "image": "app", "port": 3000, "health": "/api/health", "read_only": true, "tmpfs": ["/tmp"],
+      "resources": {
+        "demo": {"mem_limit": "512m", "mem_reservation": "192m", "cpus": 0.5, "pids_limit": 256},
+        "production": {"mem_limit": "768m", "mem_reservation": "320m", "cpus": 1.0, "pids_limit": 512}
+      }
+    },
+    "rfp-collector": {
+      "image": "migrator", "command": ["npx", "tsx", "scripts/rfp-collector.ts"], "singleton": true, "demo": "stopped",
+      "resources": {"production": {"mem_limit": "192m", "cpus": 0.25, "pids_limit": 128}}
+    }
+  },
+  "jobs": {
+    "migrate": {"image": "migrator", "command": ["npx", "prisma", "migrate", "deploy"], "timeout": 600},
+    "seed-demo": {"image": "migrator", "command": ["npm", "run", "db:seed"], "env": {"ALLOW_DEMO_SEED": "true"}, "timeout": 600},
+    "create-login": {
+      "image": "migrator",
+      "command": ["npx", "tsx", "scripts/create-user.ts", "--email", "{login.email}", "--name", "{branding.company} owner", "--role", "OWNER"],
+      "env": {"USER_PASSWORD": "{login.password}"}
+    }
+  },
+  "env": {
+    "APP_URL": {"value": "{url}"},
+    "BETTER_AUTH_URL": {"value": "{url}"},
+    "PUBLIC_PROPOSAL_URL": {"value": "{url.proposals}"},
+    "PUBLIC_INVOICE_URL": {"value": "{url.invoices}"},
+    "PUBLIC_PORTAL_URL": {"value": "{url.portal}"},
+    "DATABASE_URL": {"value": "{db.url}"},
+    "BETTER_AUTH_SECRET": {"generate": "base64-32", "secret": true},
+    "MAIL_ENCRYPTION_KEY": {"generate": "hex32", "secret": true, "profiles": ["production"]},
+    "MAIL_WORKER": {"value": "{module.mail}", "demo": "false"},
+    "OUTREACH_WORKER": {"value": "{module.outreach}", "demo": "false"},
+    "REMINDER_WORKER": {"value": "{module.reminders}", "demo": "false"},
+    "RECURRING_WORKER": {"value": "{module.recurring}", "demo": "false"},
+    "SCREENSHOT_WORKER": {"value": "false"},
+    "RFP_COLLECTOR": {"value": "{module.rfp}", "demo": "false"},
+    "STRIPE_LIVE_MODE": {"supply": true, "label": "Stripe live mode (true or false)", "profiles": ["production"]},
+    "STRIPE_SECRET_KEY": {"supply": true, "secret": true, "label": "Stripe secret key", "profiles": ["production"]},
+    "STRIPE_WEBHOOK_SECRET": {"supply": true, "secret": true, "label": "Stripe webhook signing secret", "profiles": ["production"]},
+    "VLYNTRO_BRAND_NAME": {"value": "{branding.company}"},
+    "VLYNTRO_BRAND_COLOR": {"value": "{branding.color}"},
+    "VLYNTRO_BRAND_LOGO_URL": {"value": "{branding.logo}"},
+    "APP_TIMEZONE": {"value": "America/Los_Angeles"}
+  },
+  "branding": {
+    "company": {"label": "Company name", "type": "text"},
+    "color": {"label": "Brand colour", "type": "color"},
+    "logo": {"label": "Logo URL", "type": "url"}
+  },
+  "modules": {
+    "mail": {"label": "Mailbox sync and sending"},
+    "outreach": {"label": "Website outreach"},
+    "reminders": {"label": "Payment reminders"},
+    "recurring": {"label": "Recurring tasks"},
+    "rfp": {"label": "RFP collector"}
+  },
+  "login": {"mode": "password"},
+  "outbound": {"env": "VLYNTRO_OUTBOUND"},
+  "promotion": {"modes": ["clean"]}
+}

@@ -32,6 +32,15 @@ def read_snapshot(path):
     if len(payload) > MAX_BYTES:
         raise ValueError('Snapshot exceeds size limit')
     data = json.loads(payload)
+    return data, validate_snapshot(data)
+
+
+SECTIONS = ('domains', 'disks', 'listeners', 'services', 'repositories', 'containers', 'volumes', 'probes',
+            'deployments', 'projects')
+
+
+def validate_snapshot(data):
+    """Check the shape of a host snapshot and return its collection time."""
     if not isinstance(data, dict) or data.get('schema') != 1:
         raise ValueError('Unsupported inventory schema')
     collected = timestamp(data.get('collected_at'))
@@ -39,12 +48,18 @@ def read_snapshot(path):
         raise ValueError('Snapshot timestamp is in the future')
     if not isinstance(data.get('host'), str) or not data['host']:
         raise ValueError('Missing host')
-    for key in ('domains', 'disks', 'listeners', 'services', 'repositories', 'containers', 'volumes', 'probes', 'deployments', 'projects'):
+    for key in SECTIONS:
         if key in data and (not isinstance(data[key], list) or any(not isinstance(row, dict) for row in data[key])):
             raise ValueError('Invalid inventory section')
-    if not isinstance(data.get('resources', {}), dict) or not isinstance(data.get('errors'), list):
+    for key in ('resources', 'network', 'system'):
+        if not isinstance(data.get(key, {}), dict):
+            raise ValueError('Invalid inventory section')
+    if not isinstance(data.get('errors'), list) or not all(isinstance(item, str) for item in data['errors']):
         raise ValueError('Invalid inventory section')
-    return data, collected
+    for row in data.get('containers', []):
+        if not isinstance(row.get('name'), str) or not isinstance(row.get('project', ''), str):
+            raise ValueError('Invalid container record')
+    return collected
 
 
 def observe(connection, data, collected):

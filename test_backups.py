@@ -1,0 +1,606 @@
+"""Phase 4 unit tests: NAS registrar, retention, dump counting, endpoint pinning, notifications, job hooks."""
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import backup_agent
+import backup_registrar
+import backups
+import lifecycle
+import notify
+import protocol
+import schema
+from control import ControlError
+from testkit import harness
+
+PASSWORD = 'p' * 43
+
+
+def fake_hash(user, password):
+    return '{SHA}' + base64.b64encode(hashlib.sha1(password.encode()).digest()).decode()
+
+
+class RegistrarTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        root = Path(self.folder.name)
+        (root / 'config').mkdir()
+        (root / 'data').mkdir()
+        self.controller = protocol.Identity()
+        self.reloads = []
+        self.registrar = backup_registrar.Registrar(root / 'config', root / 'data', self.controller.sign_public,
+                                                    reload=self.reloads.append, hasher=fake_hash)
+        self.root = root
+
+    def call(self, operation, identity=None, **args):
+        return self.registrar.handle(backup_registrar.sign_request(identity or self.controller, operation, args))
+
+    def test_accounts_are_added_rotated_and_disabled_but_data_is_never_deleted(self):
+        self.assertEqual(self.call('ensure-user', user='r-alpha', password=PASSWORD), {'user': 'r-alpha', 'created': True})
+        self.assertEqual(self.call('ensure-user', user='r-alpha', password='q' * 43)['created'], False)
+        (self.root / 'data' / 'r-alpha' / 'keep').write_text('repository data')
+        self.call('disable-user', user='r-alpha')
+        users = backup_registrar.read_users(self.root / 'config' / 'servers.htpasswd')
+        self.assertTrue(users['r-alpha'].startswith('!disabled'))
+        self.assertTrue((self.root / 'data' / 'r-alpha' / 'keep').exists())
+        self.call('ensure-maintenance', password=PASSWORD)
+        self.assertEqual(list(backup_registrar.read_users(self.root / 'config' / 'maintenance.htpasswd')), ['maintenance'])
+        self.assertNotIn('maintenance', backup_registrar.read_users(self.root / 'config' / 'servers.htpasswd'))
+        self.assertEqual(self.reloads, ['servers', 'servers', 'servers', 'maintenance'])
+        self.assertEqual((self.root / 'config' / 'servers.htpasswd').stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.call('usage', fresh=True)['repositories'], {'r-alpha': len('repository data')})
+
+    def test_requests_must_be_signed_fresh_and_never_replayed(self):
+        request = backup_registrar.sign_request(self.controller, 'ensure-user', {'user': 'r-alpha', 'password': PASSWORD})
+        self.registrar.handle(request)
+        with self.assertRaisesRegex(backup_registrar.RegistrarError, 'Replayed'):
+            self.registrar.handle(request)
+        with self.assertRaisesRegex(backup_registrar.RegistrarError, 'Signature'):
+            self.call('ensure-user', identity=protocol.Identity(), user='r-beta', password=PASSWORD)
+        stale = backup_registrar.sign_request(self.controller, 'health', {}, now=int(time.time()) - 3600)
+        with self.assertRaisesRegex(backup_registrar.RegistrarError, 'time window'):
+            self.registrar.handle(stale)
+        tampered = backup_registrar.sign_request(self.controller, 'disable-user', {'user': 'r-alpha'})
+        tampered['args']['user'] = 'r-beta'
+        with self.assertRaisesRegex(backup_registrar.RegistrarError, 'Signature'):
+            self.registrar.handle(tampered)
+        for user, password, message in (('maintenance', PASSWORD, 'user name'), ('R-UPPER', PASSWORD, 'user name'),
+                                        ('../x', PASSWORD, 'user name'), ('r-gamma', 'short', '32 to 128')):
+            with self.subTest(user), self.assertRaisesRegex(backup_registrar.RegistrarError, message):
+                self.call('ensure-user', user=user, password=password)
+
+
+    def test_an_idle_connection_does_not_block_the_tls_registrar(self):
+        """Review finding 7: the TLS handshake used to run in the accept loop with no timeout."""
+        import datetime as clock
+        import socket
+        import ssl
+        import threading
+        import urllib.request
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'localhost')])
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(clock.datetime.now(clock.timezone.utc))
+                .not_valid_after(clock.datetime.now(clock.timezone.utc) + clock.timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost')]), critical=False).sign(key, hashes.SHA256()))
+        cert_file, key_file = self.root / 'server.crt', self.root / 'server.key'
+        cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        server = backup_registrar.QuietServer(('127.0.0.1', 0), backup_registrar.handler_for(self.registrar))
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.load_cert_chain(cert_file, key_file)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        idle = socket.create_connection(('127.0.0.1', server.server_address[1]))
+        self.addCleanup(idle.close)
+        body = json.dumps(backup_registrar.sign_request(self.controller, 'health', {})).encode()
+        client = ssl.create_default_context(cafile=str(cert_file))
+        request = urllib.request.Request(f'https://localhost:{server.server_address[1]}/v1/registrar', data=body,
+                                         headers={'Content-Type': 'application/json'})
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=client), urllib.request.ProxyHandler({}))
+        started = time.monotonic()
+        with opener.open(request, timeout=5) as reply:
+            self.assertEqual(json.load(reply)['result']['ok'], True)
+        self.assertLess(time.monotonic() - started, 5)
+
+
+class RetentionTests(unittest.TestCase):
+    def test_keeps_by_rule_using_controller_time_and_always_keeps_the_last_verified_point(self):
+        at = int(dt.datetime(2026, 11, 27, 12, tzinfo=dt.timezone.utc).timestamp())
+        points = [{'snapshot': f'daily-{day}', 'created': at - day * 86400, 'origin': 'scheduled', 'verify_status': 'unverified'}
+                  for day in range(60)]
+        points[45]['verify_status'] = 'passed'
+        points += [{'snapshot': 'pre-new', 'created': at - 2 * 86400, 'origin': 'pre-deploy'},
+                   {'snapshot': 'pre-old', 'created': at - 40 * 86400, 'origin': 'pre-migration'}]
+        keep, forget = backups.retention_plan(points, {'last': 3, 'daily': 7, 'weekly': 4, 'monthly': 2}, 30, 90, at)
+        self.assertTrue({f'daily-{day}' for day in range(7)} <= keep)
+        self.assertIn('daily-45', keep, 'the newest point a restore test proved is always kept')
+        self.assertIn('pre-new', keep)
+        self.assertIn('pre-old', forget)
+        self.assertIn('daily-59', forget)
+        self.assertEqual(keep | forget, {p['snapshot'] for p in points})
+        self.assertFalse(keep & forget)
+
+    def test_a_future_dated_snapshot_cannot_push_real_points_out(self):
+        """Retention never sees snapshots it did not record, so forged timestamps have no effect."""
+        at = int(time.time())
+        known = [{'snapshot': f's{n}', 'created': at - n * 86400, 'origin': 'scheduled'} for n in range(3)]
+        keep, forget = backups.retention_plan(known, {'last': 3, 'daily': 3}, at=at)
+        self.assertEqual(forget, set())
+        self.assertEqual(keep, {'s0', 's1', 's2'})
+
+
+class AgentTests(unittest.TestCase):
+    def test_row_counts_come_from_the_dump_stream_even_across_chunk_boundaries(self):
+        stream = (b'SET x;\nCOPY public.customers (id, name) FROM stdin;\n1\tA\n2\tB\\nwith newline\n\\.\n'
+                  b'COPY public."Order Items" (id) FROM stdin;\n1\n\\.\nCOPY public.empty (id) FROM stdin;\n\\.\n')
+        counter = backup_agent.CopyCounter()
+        for index in range(0, len(stream), 7):
+            counter.write(stream[index:index + 7])
+        self.assertEqual(counter.counts, {'public.customers': 2, 'public.Order Items': 1, 'public.empty': 0})
+
+    def test_restores_need_an_explicit_recovery_point(self):
+        for value in ('latest', '', 'abc', 'f' * 63):
+            with self.subTest(value), self.assertRaisesRegex(ControlError, 'full ID'):
+                backup_agent.snapshot_of({'args': {'snapshot': value}})
+        self.assertEqual(backup_agent.snapshot_of({'args': {'snapshot': 'f' * 64}}), 'f' * 64)
+
+    def test_policy_section_and_endpoint_pinning(self):
+        image = 'restic/restic@sha256:' + 'a' * 64
+        for section, message in (({'restic_image': 'restic/restic:latest', 'endpoints': ['https://nas.example.ts.net:8000']}, 'pinned'),
+                                 ({'restic_image': image, 'endpoints': ['https://user:pw@nas:8000']}, 'origins'),
+                                 ({'restic_image': image, 'endpoints': []}, 'origins')):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                backup_agent.check_section({'backup': section})
+        identity = protocol.Identity()
+        agent = SimpleNamespace(identity=identity)
+        section = {'restic_image': image, 'endpoints': ['https://nas.example.ts.net:8000'], 'network': 'bridge'}
+
+        def command(repository):
+            sealed = lifecycle.seal_for(identity.box_public, {'repository': repository, 'password': 'r' * 40}, 'j' * 32, 'repository')
+            return {'job': 'j' * 32, 'args': {'repository': sealed}}
+        good = f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/r-a/repo'
+        self.assertEqual(backup_agent.credentials(agent, command(good), section)[0], good)
+        for repository in (f'rest:https://r-a:{PASSWORD}@attacker.example:8000/r-a/repo', 's3:https://bucket/x',
+                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/../r-b/repo',
+                           # Review finding 1: a fragment or query hides the real host from a naive check.
+                           f'rest:https://attacker.example#:{PASSWORD}@nas.example.ts.net:8000/r-a/repo',
+                           f'rest:https://attacker.example?:{PASSWORD}@nas.example.ts.net:8000/r-a/repo',
+                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net:8000/r-b/repo',
+                           f'rest:https://r-a:{PASSWORD}@nas.example.ts.net%2eattacker.example:8000/r-a/repo'):
+            with self.subTest(repository), self.assertRaises(ControlError):
+                backup_agent.credentials(agent, command(repository), section)
+
+
+class NotifyTests(unittest.TestCase):
+    def test_signed_throttled_and_recorded(self):
+        h = harness(self)
+        sent = []
+        with patch('notify.deliver', side_effect=lambda url, secret, event: sent.append((url, event)) or True):
+            settings = {'webhook_url': 'https://hooks.example/backups', 'webhook_secret': 's' * 32}
+            self.assertEqual(notify.notify(h.executor.store, settings, 'backup-failed:a/b', 'critical', 'Backup failed'), 'sent')
+            self.assertEqual(notify.notify(h.executor.store, settings, 'backup-failed:a/b', 'critical', 'Backup failed'), 'throttled')
+            notify.clear(h.executor.store, 'backup-failed:a/b')
+            self.assertEqual(notify.notify(h.executor.store, settings, 'backup-failed:a/b', 'critical', 'Again'), 'sent')
+        self.assertEqual(notify.notify(h.executor.store, {}, 'other', 'warning', 'No URL'), 'not configured')
+        with patch('notify.deliver', return_value=False):
+            self.assertEqual(notify.notify(h.executor.store, settings, 'flaky', 'critical', 'x', now=1000), 'failed')
+            self.assertEqual(notify.notify(h.executor.store, settings, 'flaky', 'critical', 'x', now=1300), 'throttled')
+            self.assertEqual(notify.notify(h.executor.store, settings, 'flaky', 'critical', 'x', now=1700), 'failed',
+                             'a failed delivery is retried after ten minutes, not silenced for six hours')
+        self.assertEqual(notify.slack_text('<!channel> <https://evil|ok> & co'), '&lt;!channel&gt; &lt;https://evil|ok&gt; &amp; co')
+        self.assertEqual(sent[0][1]['severity'], 'critical')
+        body, stamp = b'{"event":"x"}', 1_800_000_000
+        header = notify.signature('secret', stamp, body)
+        self.assertEqual(header, f't={stamp},v1=' + hmac.new(b'secret', f'{stamp}.'.encode() + body, hashlib.sha256).hexdigest())
+        events = [row['event'] for row in h.executor.store.overview()['audit'] if row['action'] == 'notify']
+        self.assertIn('not configured', events)
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.h = harness(self)
+        self.agent = self.h.add_agent('alpha-vps')
+        self.h.request('recovery-key', public_key=__import__('vault').generate_recovery_key()[1])
+
+    def configure(self):
+        with patch('backups.registrar', return_value={'user': 'maintenance'}):
+            self.h.request('backup-settings', servers_url='https://nas.example.ts.net:8000', maintenance_url='https://nas.example.ts.net:8001',
+                           registrar_url='https://nas.example.ts.net:8002', restic_image='restic/restic@sha256:' + 'b' * 64)
+
+    def test_settings_are_validated_and_secrets_sealed(self):
+        for fields, message in (({'servers_url': 'ftp://nas'}, 'origin'), ({'restic_image': 'restic/restic:latest'}, 'pinned'),
+                                ({'secondary': 'https://bucket'}, 's3:'), ({'webhook_url': 'http://example.com/hook'}, 'origin'),
+                                ({'keep_last': '0'}, 'between')):
+            with self.subTest(message), self.assertRaisesRegex(ControlError, message):
+                self.h.request('backup-settings', **fields)
+        self.configure()
+        self.assertTrue(backups.configured(self.h.executor))
+        with self.h.executor.store.connection() as db:
+            raw = db.execute("SELECT value FROM settings WHERE key='backups.secrets'").fetchone()[0]
+        self.assertNotIn('maintenance_password', raw)
+        self.assertIn('maintenance_password', backups.secret_values(self.h.executor))
+        self.assertTrue(self.h.request('backups', auth='viewer@example.test')['configured'])
+
+    def test_protected_actions_carry_a_recovery_point_only_when_the_instance_has_a_policy(self):
+        self.configure()
+        with self.h.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) "
+                       "VALUES ('alpha-vps', 'crm-alpha', 'r-alpha', ?, ?, 'active', 0)",
+                       (backups.seal(self.h.executor, PASSWORD, 'rest:r-alpha'), backups.seal(self.h.executor, 'z' * 43, 'repo:r-alpha')))
+        build = self.h.executor.job_actions['go-live']['build']
+        row = {'id': 'j' * 32, 'server': 'alpha-vps', 'project': 'crm-alpha', 'action': 'go-live'}
+        with self.h.executor.store.connection() as db:
+            unprotected = build(self.h.executor, db, {**row, 'project': 'crm-other'}, {})
+        self.assertNotIn('recovery_point', unprotected)
+        with self.h.executor.store.connection(write=True) as db:
+            backups.ensure_policy(db, 'alpha-vps', 'crm-alpha', backups.settings(self.h.executor))
+            db.execute("UPDATE backup_policies SET enabled=0")  # Review finding 8: pausing must not drop safety points.
+        with self.h.executor.store.connection() as db:
+            built = build(self.h.executor, db, row, {})
+            preview = self.h.executor.job_actions['job']['build'](self.h.executor, db, {**row, 'action': 'job'},
+                                                                 {'name': 'export', 'dry_run': True})
+        self.assertNotIn('recovery_point', preview, 'a dry-run count is not a migration')
+        opened = __import__('instances').opened(self.agent, built['recovery_point'], {'job': row['id'], 'purpose': 'repository'})
+        self.assertEqual(opened['repository'], f'rest:https://r-alpha:{PASSWORD}@nas.example.ts.net:8000/r-alpha/repo')
+        with self.assertRaises(Exception):
+            __import__('instances').opened(self.agent, built['recovery_point'], {'job': 'k' * 32, 'purpose': 'repository'})
+
+    def test_server_reported_values_are_validated(self):
+        with self.h.executor.store.connection(write=True) as db:
+            backups.record_point(db, 'alpha-vps', 'crm-alpha', 'j', 'bogus', {'snapshot': 'a' * 64, 'tables': '<form>', 'rows': 'x',
+                                                                           'bytes': -5, 'seconds': 'NaN?', 'files': 10 ** 30})
+            backups.record_point(db, 'alpha-vps', 'crm-alpha', 'j', 'manual', {'snapshot': 'latest'})
+            row = dict(db.execute('SELECT * FROM backups').fetchone())
+            self.assertEqual(db.execute('SELECT count(*) FROM backups').fetchone()[0], 1)
+        self.assertEqual((row['origin'], row['bytes'], row['seconds']), ('manual', 0, 0.0))
+        self.assertEqual(json.loads(row['manifest']), {'tables': 0, 'rows': 0})
+        self.assertEqual(backups.maintenance_due({'last_prune': 0, 'last_check': 0}, 10 ** 9), (True, True))
+        self.assertEqual(backups.maintenance_due({'last_prune': 10 ** 9 - 86400, 'last_check': 10 ** 9 - 8 * 86400}, 10 ** 9), (False, True))
+
+    def test_restore_and_recovery_need_the_exact_phrase(self):
+        self.configure()
+        with self.h.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) "
+                       "VALUES ('alpha-vps', 'crm-alpha', 'r-alpha', 'x', 'y', 'active', 0)")
+            db.execute("INSERT INTO backups (id, server, project, created, status, snapshot) VALUES ('b1', 'alpha-vps', 'crm-alpha', 1, "
+                       "'succeeded', ?)", ('c' * 64,))
+        with self.assertRaisesRegex(ControlError, 'Type RESTORE crm-alpha@alpha-vps'):
+            self.h.request('backup-restore', server='alpha-vps', project='crm-alpha', snapshot='c' * 64, confirmation='restore')
+        with self.assertRaisesRegex(ControlError, 'Choose a recovery point'):
+            self.h.request('backup-restore', server='alpha-vps', project='crm-alpha', snapshot='d' * 64,
+                           confirmation='RESTORE crm-alpha@alpha-vps')
+        with self.assertRaises(ControlError):
+            self.h.request('backup-now', auth='viewer@example.test', server='alpha-vps', project='crm-alpha')
+
+
+class RecoveryFenceTests(unittest.TestCase):
+    """Review finding: the old server must be fenced before the NAS password is rotated, and stay fenced."""
+
+    def setUp(self):
+        self.h = harness(self)
+        self.source = self.h.add_agent('alpha-vps')  # Online: it keeps collecting commands throughout.
+        self.target = self.h.add_agent('beta-vps')
+        with patch('backups.registrar', return_value={'user': 'maintenance'}):
+            self.h.request('backup-settings', servers_url='https://nas.example.ts.net:8000',
+                           maintenance_url='https://nas.example.ts.net:8001', registrar_url='https://nas.example.ts.net:8002',
+                           restic_image='restic/restic@sha256:' + 'b' * 64)
+        executor = self.h.executor
+        with executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) "
+                       "VALUES ('alpha-vps', 'crm-alpha', 'r-alpha', ?, ?, 'active', 0)",
+                       (backups.seal(executor, PASSWORD, 'rest:r-alpha'), backups.seal(executor, 'z' * 43, 'repo:r-alpha')))
+            backups.ensure_policy(db, 'alpha-vps', 'crm-alpha', backups.settings(executor), every=3600)
+            db.execute("INSERT INTO backups (id, server, project, created, status, snapshot) "
+                       "VALUES ('b1', 'alpha-vps', 'crm-alpha', 1, 'succeeded', ?)", ('c' * 64,))
+            db.execute("INSERT INTO instances VALUES ('i-alpha', 'cust', 'alpha-vps', 'crm-alpha', 'production', 'reference-crm', "
+                       "'1.0.0', 'active', '{}', '{}', 0, 1, 1, 'j', '')")
+        patcher = patch.object(executor, 'permitted', lambda *args, **kwargs: None)  # Agent policy is not under test.
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for target, value in (('lifecycle.template', {'name': 'reference-crm', 'version': '1.0.0'}),
+                              ('package.check_instance', {'profile': 'production', 'project': 'crm-alpha'})):
+            patcher = patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(executor.fleet, 'capabilities', return_value={'packages': True, 'backup': True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def recover(self, target='beta-vps'):
+        return self.h.request('backup-recover', instance='i-alpha', target=target, confirmation=f'RECOVER crm-alpha@{target}')
+
+    def source_commands(self):
+        return [c for c in self.h.executor.fleet.deliver('alpha-vps') if c['project'] == 'crm-alpha']
+
+    def test_the_online_source_is_fenced_before_rotation_and_never_receives_the_new_password(self):
+        executor = self.h.executor
+        # A backup was already handed to the source but not collected yet.
+        queued = backups.enqueue(executor, 'alpha-vps', 'crm-alpha', 'backup-offsite', {'kind': 'scheduled'}, 'Scheduled')
+        executor.run_job()
+        self.assertEqual(self.h.job(queued)['status'], 'dispatched')
+        seen = {}
+
+        def registrar(_, operation, **args):
+            # The moment the password changes, the source must already be cut off.
+            with executor.store.connection() as db:
+                seen['fence'] = backups.fenced(db, 'alpha-vps', 'crm-alpha')
+                seen['issuable'] = backups._repository(db, 'alpha-vps', 'crm-alpha')
+                seen['pending'] = db.execute("SELECT count(*) FROM commands WHERE server='alpha-vps' AND status='pending'").fetchone()[0]
+            seen['password'] = args['password']
+            return {'user': args['user']}
+
+        with patch('backups.registrar', side_effect=registrar):
+            started = self.recover()
+        self.assertEqual(seen['fence'], 'beta-vps')
+        self.assertIsNone(seen['issuable'], 'no credentials may be built for the old mapping once rotation starts')
+        self.assertEqual(seen['pending'], 0, 'commands the source had not collected are withdrawn')
+        self.assertEqual(self.source_commands(), [])
+        # Whatever the scheduler or an operator asks later, nothing is built or sent to the source for this project.
+        executor.tick()
+        later = backups.enqueue(executor, 'alpha-vps', 'crm-alpha', 'backup-offsite', {'kind': 'manual'}, 'Manual')
+        while executor.run_job():
+            pass
+        self.assertEqual(self.h.job(later)['status'], 'failed')
+        self.assertIn('fenced', self.h.job(later)['detail'])
+        self.assertEqual(self.h.job(queued)['status'], 'failed', 'the withdrawn backup is reported, not left dispatched')
+        self.assertEqual(self.source_commands(), [])
+        # The rotated password reaches only the replacement, sealed to it.
+        with executor.store.connection() as db:
+            provision = json.loads(db.execute('SELECT args FROM jobs WHERE id=?', (started['job'],)).fetchone()[0])
+        opened = __import__('instances').opened(self.target, provision['restore'], {'job': started['job'], 'purpose': 'repository'})
+        self.assertIn(seen['password'], opened['repository'])
+        with self.assertRaises(Exception):
+            __import__('instances').opened(self.source, provision['restore'], {'job': started['job'], 'purpose': 'repository'})
+        # The hand-over reactivates the repository on the new server only; the source stays fenced.
+        backups.adopt_job(executor, {'args': json.dumps({'server': 'beta-vps', 'project': 'crm-alpha', 'previous': 'alpha-vps'}),
+                                     'actor': 'system:backup'})
+        with executor.store.connection() as db:
+            self.assertIsNotNone(backups._repository(db, 'beta-vps', 'crm-alpha'))
+            self.assertEqual(backups.fenced(db, 'alpha-vps', 'crm-alpha'), 'beta-vps')
+
+    def test_a_restored_production_instance_stays_staged_until_it_goes_live(self):
+        completions = self.h.executor.fleet.completions
+        job = {'server': 'alpha-vps', 'project': 'crm-alpha'}
+
+        def status():
+            with self.h.executor.store.connection() as db:
+                return db.execute("SELECT status FROM instances WHERE id='i-alpha'").fetchone()[0]
+        with self.h.executor.store.connection(write=True) as db:
+            completions['restore-offsite'](db, job, 'succeeded', {'activation': 'staged', 'outbound': 'disabled'})
+        self.assertEqual(status(), 'staged')
+        with self.h.executor.store.connection(write=True) as db:
+            completions['go-live'](db, job, 'succeeded', {'outbound': 'live'})
+        self.assertEqual(status(), 'active')
+
+    def test_an_interrupted_recovery_resumes_onto_the_same_target_only(self):
+        with patch('backups.registrar', side_effect=ControlError('NAS unreachable')), self.assertRaises(ControlError):
+            self.recover()
+        with self.h.executor.store.connection() as db:
+            self.assertEqual(backups.fenced(db, 'alpha-vps', 'crm-alpha'), 'beta-vps', 'the fence survives the failure')
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE action='provision'").fetchone()[0], 0)
+        self.h.add_agent('gamma-vps')
+        with self.assertRaisesRegex(ControlError, 'resume it onto beta-vps'):
+            self.recover('gamma-vps')
+        with patch('backups.registrar', return_value={'user': 'r-alpha'}):
+            self.recover()
+        with self.h.executor.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE action='provision'").fetchone()[0], 1)
+        self.assertEqual(self.source_commands(), [])
+
+
+class FakeHost:
+    """The parts of a server a restore touches: PostgreSQL databases, Docker volumes and the application's state."""
+
+    MANIFEST = {'database': {'name': 'crm', 'user': 'crm'}, 'volumes': {'documents': {'class': 'customer'}},
+                'services': {'web': {}, 'worker': {'singleton': True}}}
+    INSTANCE = {'profile': 'production', 'project': 'crm-x', 'activation': 'active', 'outbound': 'live'}
+
+    def __init__(self, test, fail=()):
+        self.databases = {'crm': {'public.customers': 25}}
+        self.volumes = {'crm-x_documents': 'contract v2'}
+        self.running, self.rendered, self.fail, self.suppressed = True, [], set(fail), True
+        self.events = []
+        module = backup_agent
+        for name, value in {
+                'restore_database': self.restore_database, 'restore_volumes': self.restore_volumes,
+                'table_counts': lambda packages, project, database, name: dict(self.databases[name]),
+                'psql': self.psql, 'volume_digest': lambda packages, name: self.volumes[name], 'copy_volume': self.copy,
+                'outbound_suppressed': lambda packages, project, manifest: self.suppressed and not self.running_singletons(),
+                'settings': lambda agent: {'restic_image': 'r@sha256:' + 'a' * 64},
+                'credentials': lambda agent, command, section: ('rest:https://u:p@nas/u/repo', 'pw'),
+                'ensure_image': lambda image: None}.items():
+            patcher = patch.object(module, name, value)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+        for target, value in (('instances.load', lambda packages, project: (Path('/nonexistent'), self.MANIFEST, dict(self.INSTANCE), {})),
+                              ('instances.compose', self.compose), ('instances.render_files', self.render),
+                              ('instances.start', self.start), ('instances.remember', lambda *args: None),
+                              ('instances.fingerprint', lambda *args: 'f'), ('runtime.mutate', self.mutate),
+                              ('package.check_instance', lambda manifest, instance: instance),
+                              ('runtime.docker', self.docker), ('backup_agent.subprocess.run', self.remove)):
+            patcher = patch(target, value)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+    def running_singletons(self):
+        return self.running and self.rendered and self.rendered[-1] == 'active'
+
+    def step(self, name):
+        self.events.append(name)
+        if name in self.fail:
+            self.fail.discard(name)  # Fails once, like a real fault; the rollback's own steps then work.
+            raise ControlError(f'simulated failure: {name}')
+
+    def restore_database(self, section, packages, project, manifest, root, snapshot, name=None):
+        self.step('stage database')
+        self.databases[name] = {'public.customers': 30}
+        return self.databases[name]
+
+    def restore_volumes(self, section, project, manifest, root, snapshot, names=None):
+        self.step('stage volumes')
+        for name in names.values():
+            self.volumes[name] = 'contract v1'
+
+    def psql(self, packages, project, database, sql, name='postgres', timeout=300):
+        renames = re.findall(r'ALTER DATABASE "([^"]+)" RENAME TO "([^"]+)"', sql)
+        if renames:
+            self.step('swap database' if 'restore' in renames[1][0] or not any('failed' in b for _, b in renames) else 'swap back')
+            assert not self.running, 'databases are only renamed while the application is stopped'
+            staged = dict(self.databases)
+            for old, new in renames:  # One transaction: all or nothing.
+                staged[new] = staged.pop(old)
+            self.databases = staged
+        for dropped in re.findall(r'DROP DATABASE IF EXISTS "([^"]+)"', sql):
+            self.databases.pop(dropped, None)
+        if 'SELECT datname FROM pg_database' in sql:
+            keep = re.search(r"datname <> '([^']+)'", sql).group(1)
+            return '\n'.join(name for name in self.databases if name.startswith('crm_pre_') and name != keep)
+        return ''
+
+    def copy(self, packages, source, target):
+        self.step(f'copy {source} -> {target}')
+        assert not self.running, 'live volumes are only replaced while the application is stopped'
+        self.volumes[target] = self.volumes[source]
+
+    def compose(self, packages, project, *args, **options):
+        self.step(args[0])
+        if args[0] == 'stop':
+            self.running = False
+
+    def render(self, agent, packages, project, manifest, instance, generated, supplied=None):
+        self.rendered.append(instance['activation'])
+
+    def start(self, packages, project, manifest, wait=180):
+        self.step('start')
+        self.running = True
+
+    def mutate(self, *args, timeout):
+        if args[:2] == ('volume', 'create'):
+            self.volumes.setdefault(args[-1], '')
+
+    def docker(self, *args, **options):
+        if args[:2] == ('volume', 'ls'):
+            return ' '.join(name for name in self.volumes if '-restore-' in name or '-pre-' in name).encode()
+        return b''
+
+    def remove(self, argv, **options):
+        if argv[-3:-1] == ['rm', '--force']:
+            self.volumes.pop(argv[-1], None)
+        return SimpleNamespace(returncode=0)
+
+
+class StagedRestoreTests(unittest.TestCase):
+    """Review finding: an in-place restore must never leave the instance down with a partial restore."""
+
+    COMMAND = {'project': 'crm-x', 'job': 'abcdef12' + '0' * 24,
+               'args': {'snapshot': 'c' * 64, 'recovery_point': 'sealed', 'repository': 'sealed'}}
+
+    def restore(self, host, **changes):
+        command = {**self.COMMAND, 'args': {**self.COMMAND['args'], **changes}}
+        agent = SimpleNamespace(policy=lambda: {'packages': {'root': '/srv', 'archive_image': 'b@sha256:' + '0' * 64}},
+                                work_dir=Path(tempfile.mkdtemp()))
+        self.addCleanup(__import__('shutil').rmtree, agent.work_dir, True)
+        return backup_agent.restore_action(agent, command, {})
+
+    def test_a_verified_restore_swaps_and_comes_back_staged_with_outbound_off(self):
+        host = FakeHost(self)
+        host.databases['crm_pre_0ld0ld00'] = {'public.customers': 1}  # From an earlier restore.
+        host.volumes['crm-x_documents-pre-0ld0ld00'] = 'contract v0'
+        result = self.restore(host)
+        self.assertNotIn('crm_pre_0ld0ld00', host.databases, 'only the latest restore keeps a previous copy')
+        self.assertNotIn('crm-x_documents-pre-0ld0ld00', host.volumes)
+        self.assertEqual(host.databases['crm'], {'public.customers': 30})
+        self.assertEqual(host.databases['crm_pre_abcdef12'], {'public.customers': 25}, 'the previous data is kept')
+        self.assertEqual(host.volumes['crm-x_documents'], 'contract v1')
+        self.assertEqual(host.volumes['crm-x_documents-pre-abcdef12'], 'contract v2')
+        self.assertNotIn('crm-x_documents-restore-abcdef12', host.volumes, 'staged copies are removed')
+        self.assertEqual((result['activation'], result['outbound']), ('staged', 'disabled'))
+        self.assertEqual(host.rendered, ['staged'])
+        self.assertLess(host.events.index('stage database'), host.events.index('stop'), 'staging happens while the app still runs')
+
+    def test_a_restore_without_a_pre_restore_point_is_refused(self):
+        host = FakeHost(self)
+        with self.assertRaisesRegex(ControlError, 'pre-restore recovery point'):
+            self.restore(host, recovery_point=None)
+        self.assertEqual(host.events, [])
+
+    def test_an_incomplete_recovery_point_changes_nothing_live(self):
+        for failing in ('stage database', 'stage volumes'):
+            with self.subTest(failing):
+                host = FakeHost(self, fail={failing})
+                with self.assertRaisesRegex(ControlError, 'simulated'):
+                    self.restore(host)
+                self.assertTrue(host.running, 'the application never stopped')
+                self.assertNotIn('stop', host.events)
+                self.assertEqual((host.databases, host.volumes), ({'crm': {'public.customers': 25}}, {'crm-x_documents': 'contract v2'}))
+
+    def test_a_failed_swap_is_rolled_back_and_checked(self):
+        for failing in ('copy crm-x_documents-restore-abcdef12 -> crm-x_documents', 'start'):
+            with self.subTest(failing):
+                host = FakeHost(self, fail={failing})
+                with self.assertRaisesRegex(ControlError, 'rolled back; the data is as it was before'):
+                    self.restore(host)
+                self.assertEqual(host.databases['crm'], {'public.customers': 25})
+                self.assertEqual(host.volumes['crm-x_documents'], 'contract v2')
+                self.assertEqual(host.rendered[-1], 'active', 'the original activation is restored')
+                self.assertTrue(host.running)
+                self.assertFalse([name for name in host.volumes if 'abcdef12' in name], 'no staging or aside copies are left')
+                self.assertFalse([name for name in host.databases if 'abcdef12' in name or 'failed' in name])
+
+    def test_outbound_that_cannot_be_confirmed_off_is_rolled_back(self):
+        host = FakeHost(self)
+        host.suppressed = False
+        with self.assertRaisesRegex(ControlError, 'Outbound delivery could not be confirmed off'):
+            self.restore(host)
+        self.assertEqual(host.databases['crm'], {'public.customers': 25})
+
+    def test_a_rollback_that_cannot_be_proven_needs_review_and_keeps_the_previous_copy(self):
+        host = FakeHost(self, fail={'start'})
+        original = host.copy
+
+        def corrupt(packages, source, target):
+            original(packages, source, target)
+            if source.endswith('-pre-abcdef12'):
+                host.volumes[target] = 'half copied'
+
+        host.copy = corrupt
+        patch.object(backup_agent, 'copy_volume', corrupt).start()
+        self.addCleanup(patch.stopall)
+        with self.assertRaises(__import__('runtime').OutcomeUnknown):
+            self.restore(host)
+        self.assertEqual(host.volumes['crm-x_documents-pre-abcdef12'], 'contract v2', 'kept for the operator')
+
+
+class SchemaTests(unittest.TestCase):
+    def test_phase_three_database_upgrades_to_version_four(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'control.db'
+            with sqlite3.connect(path) as db:
+                schema.migrate(db)
+                schema.migrate(db)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 6)
+                columns = {row[1] for row in db.execute('PRAGMA table_info(backups)')}
+                self.assertTrue({'snapshot', 'seconds', 'forgotten', 'copied'} <= columns)
+                self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_repositories'").fetchone())
+
+
+if __name__ == '__main__':
+    unittest.main()

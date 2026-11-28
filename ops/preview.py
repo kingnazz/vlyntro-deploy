@@ -138,7 +138,27 @@ def seed(service, base, request):
         for kind, company in (('proposal.accepted', 'Northwind Glass'), ('invoice.paid', 'Northwind Glass'), ('proposal.sent', 'Cedar Ridge Builders')):
             db.execute("INSERT INTO crm_events VALUES (?,?,?,?,'{}','applied')", ('evt_' + secrets.token_hex(6), int(time.time()) - 7200, kind, ids[company]))
     seed_backups(service)
+    seed_infrastructure(service, request, ids)
     return server
+
+
+def seed_infrastructure(service, request, ids):
+    """Mock provider accounts (nothing leaves this process), a purchase awaiting approval, and hosting figures."""
+    import provider_mocks
+    mocks = {key: factory() for key, factory in provider_mocks.MOCKS.items()}
+    service.provider_transport = lambda provider: mocks[provider]
+    hetzner = request('provider-connect', provider='hetzner', label='Hetzner main project', token=provider_mocks.TOKEN)['connection']
+    ssd = request('provider-connect', provider='ssdnodes', label='SSD Nodes account', token=provider_mocks.TOKEN)['connection']
+    request('spending-settings', monthly_limit='60', server_limit='20')
+    request('provision-quote', connection=hetzner, host='cedar-ridge-prod', label='Cedar Ridge production', region='hil', plan='cx32',
+            image='ubuntu-24.04', environment='production', customer=ids['Cedar Ridge Builders'])
+    request('server-link', host='vlyntro-core-01', connection=ssd, remote_id='1234')
+    request('server-profile', host='vlyntro-core-01', monthly_cost='29.00', currency='USD', **{'class': 'shared'})
+    request('server-profile', host='northwind-vps', owner='customer', customer=ids['Northwind Glass'], monthly_cost='19.00', currency='USD',
+            renewal=time.strftime('%Y-%m-%d', time.gmtime(time.time() + 12 * 86400)), **{'class': 'production'})
+    request('server-profile', host='vlyntro-dev', monthly_cost='12.00', currency='USD', **{'class': 'development'})
+    for company, revenue in (('Northwind Glass', '249.00'), ('Pine & Pixel', '149.00'), ('Harbor Point Dental', '0.00')):
+        request('customer-account', customer=ids[company], monthly_revenue=revenue, currency='USD')
 
 
 def seed_backups(service):

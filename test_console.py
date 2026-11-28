@@ -88,14 +88,16 @@ class ConsoleTests(unittest.TestCase):
 
     def test_pages_render_for_viewers_without_operator_controls(self):
         for path in ('/', '/customers', '/customers/new-demo', '/servers', '/servers/vlyntro-core-01', '/applications',
-                     '/resources', '/deployments', '/backups', '/alerts', '/audit', '/settings', '/more'):
+                     '/resources', '/deployments', '/backups', '/alerts', '/audit', '/activity', '/settings', '/more',
+                     '/servers/new', '/servers/new/buy', '/servers/new/existing'):
             with self.subTest(path):
                 status, body, headers = self.fetch(path, VIEW)
                 self.assertEqual(status, 200)
                 self.assertIn("font-src 'self'", headers['Content-Security-Policy'])
                 self.assertNotIn('<script', body)
-        self.assertNotIn('action="/control/register"', self.fetch('/servers', VIEW)[1])
-        self.assertIn('action="/control/register"', self.fetch('/servers', OP)[1])
+        self.assertNotIn('action="/control/register"', self.fetch('/servers/new/existing', VIEW)[1])
+        self.assertIn('action="/control/register"', self.fetch('/servers/new/existing', OP)[1])
+        self.assertNotIn('href="/servers/new"', self.fetch('/servers', VIEW)[1])
         self.assertEqual(self.fetch('/servers/nope', OP)[0], 404)
         self.assertEqual(self.fetch('/../etc/passwd', OP)[0], 404)
 
@@ -135,10 +137,10 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn(password, headers.get('Location', ''))
 
     def test_a_failed_form_keeps_what_was_typed_and_announces_the_error(self):
-        status, body, _ = self.fetch('/control/register', data={'csrf': self.csrf(), 'back': '/servers', 'host': 'Northwind Prod',
+        status, body, _ = self.fetch('/control/register', data={'csrf': self.csrf(), 'back': '/servers/new/existing', 'host': 'Northwind Prod',
                                                                 'label': 'Northwind production', 'location': 'Seattle'})
         self.assertEqual(status, 409)
-        self.assertIn('<title>Error: Servers', body)
+        self.assertIn('<title>Error: Connect an existing server', body)
         self.assertIn('role="alert"', body)
         self.assertIn('Server ID may only use lowercase letters, digits and hyphens', body)
         self.assertIn('value="Northwind production"', body)
@@ -150,6 +152,74 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('value="Harbor Point"', body)
         self.assertIn('value="harbor"', body)
         self.assertEqual(self.h.request('customers')['customers'], [], 'a failed demo must not leave a customer behind')
+
+    def mock_providers(self):
+        import provider_mocks
+        mocks = {key: factory() for key, factory in provider_mocks.MOCKS.items()}
+        self.h.executor.provider_transport = lambda provider: mocks[provider]
+        self.h.executor.provider_poll = (2, 0)
+        return mocks, provider_mocks.TOKEN
+
+    def test_a_rejected_provider_token_is_never_echoed(self):
+        self.mock_providers()
+        secret = 'wrong-but-secret-token-1234'
+        status, body, _ = self.fetch('/control/provider-connect', data={'csrf': self.csrf(), 'back': '/settings', 'provider': 'hetzner',
+                                                                        'label': 'Main', 'token': secret})
+        self.assertEqual(status, 409)
+        self.assertIn('rejected the token', body)
+        self.assertNotIn(secret, body)
+
+    def test_buying_a_server_through_the_console(self):
+        mocks, token = self.mock_providers()
+        status, _, headers = self.fetch('/control/provider-connect', data={'csrf': self.csrf(), 'back': '/settings', 'provider': 'hetzner',
+                                                                           'label': 'Main', 'token': token})
+        self.assertEqual((303, '/settings?ok=connected'), (status, headers['Location']))
+        settings = self.fetch('/settings')[1]
+        self.assertIn('Main', settings)
+        self.assertNotIn(token, settings)
+        self.assertNotIn(token, self.fetch('/settings', VIEW)[1])
+        self.fetch('/control/spending-settings', data={'csrf': self.csrf(), 'back': '/settings', 'monthly_limit': '30', 'server_limit': '10',
+                                                       'purchasing': 'enabled', 'confirmation': 'ENABLE PURCHASES'})
+        page = self.fetch('/servers/new/buy?region=fsn1')[1]
+        self.assertIn('cx22', page)
+        self.assertIn('€4.51', page)
+        self.assertNotIn('cax11', page)
+        status, body, headers = self.fetch('/control/provision-quote', data={
+            'csrf': self.csrf(), 'back': '/servers/new/buy', 'connection': self.h.request('providers')['connections'][0]['id'],
+            'host': 'northwind-prod', 'label': 'Northwind', 'region': 'fsn1', 'plan': 'cx22', 'image': 'ubuntu-24.04',
+            'environment': 'production', 'customer': ''})
+        self.assertEqual(status, 303, body[:300])
+        purchase = headers['Location'].split('?')[0]
+        self.assertIn('switched off for this installation', self.fetch(purchase)[1])
+        self.assertNotIn('action="/control/provision-approve"', self.fetch(purchase, VIEW)[1])
+        with patch.dict(os.environ, {'PROVIDER_PURCHASES': 'enabled'}):
+            page = self.fetch(purchase)[1]
+            self.assertIn('action="/control/provision-approve"', page)
+            self.assertIn('APPROVE 4.51 EUR/MONTH northwind-prod', page)
+            status, _, _ = self.fetch('/control/provision-approve', data={'csrf': self.csrf(), 'back': purchase,
+                                                                          'provision': purchase.rsplit('/', 1)[1],
+                                                                          'confirmation': 'APPROVE 4.51 EUR/MONTH northwind-prod'})
+            self.assertEqual(status, 303)
+            self.h.executor.run_job()
+        self.assertEqual(1, len(mocks['hetzner'].posts('/v1/servers')))
+        self.assertIn('Open server', self.fetch(purchase)[1])
+        server = self.fetch('/servers/northwind-prod')[1]
+        self.assertIn('Review bootstrap', server)
+        self.assertNotIn('Fetch host key', server)
+        self.assertIn('Ownership and cost', server)
+
+    def test_navigation_has_the_eight_sections(self):
+        body = self.fetch('/')[1]
+        rail = body.split('<nav class="rail-nav"', 1)[1].split('</nav>', 1)[0]
+        self.assertEqual(['Overview', 'Servers', 'Applications', 'Customers', 'Deployments', 'Backups', 'Activity', 'Settings'],
+                         [part.split('>', 1)[1].split('<', 1)[0] for part in rail.split('<a ')[1:]])
+        self.assertIn('href="/activity" aria-current=page', self.fetch('/audit')[1])
+        self.assertIn('href="/servers" aria-current=page', self.fetch('/resources')[1])
+
+    def test_server_ids_used_by_routes_are_reserved(self):
+        for host in ('new', 'purchases'):
+            with self.assertRaisesRegex(Exception, 'reserved'):
+                self.h.request('register', host=host, label='x', environment='development')
 
     def test_template_choice_is_its_own_step_and_promotion_needs_a_ready_server(self):
         other = reference()

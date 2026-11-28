@@ -107,7 +107,7 @@ server committed (the exec session dies, the client times out, the container sto
 drops the staging name, and the job reports *rolled back; the data is as it was before* while the live
 database is the restored copy. The same class of uncertainty exists for the rollback's own rename.
 
-Proposed fix (separate stage, below): after a failed or uncertain rename, never infer the outcome from the
+Fix (Stage 5, built): after a failed or uncertain rename, never infer the outcome from the
 exception. Read `pg_database` and decide from which names exist: committed, not committed, or unknown. Unknown
 ends as `needs review` with every copy kept. Regression tests cover each failure point.
 
@@ -140,3 +140,19 @@ The five UI/UX skills used for review: `frontend-design`, `emil-design-engineeri
 
 Purchasing servers, connecting real provider accounts, enrolling or rebooting real servers, DNS changes,
 changes to Cloudflare Access, merging, and releasing images. CI stays on the Mac Studio worker only.
+
+## 7. Status
+
+| Stage | Status | Evidence |
+| --- | --- | --- |
+| 0 Plan, blocker recorded | Done | This document; [release readiness](../release-readiness.md) |
+| 1 Provider adapters and connections | Built | `providers.py`, `infrastructure.py`; `test_providers.py` |
+| 2 Purchases under spending approval | Built | `test_provisioning.py` |
+| 3 Ownership, maintenance, power, margins | Built | `test_infrastructure.py` |
+| 4 Navigation and console pages | Built; five-skill review applied | `pages_infra.py`, `console.py`; console tests; [security notes](security-review.md) |
+| 5 Restore uncertain-commit fix | Built; **remains a release blocker until independently verified** | `backup_agent.rename_outcome`; five `StagedRestoreTests`, three of which fail on the previous code |
+| 6 Deployment wizard | **Not started** | — |
+| 7 Application management | **Not started** | — |
+
+Verified here: the unit suite. Not verified here: the Compose preview, Access, fleet and acceptance jobs, which need
+the Mac Studio worker's Docker daemon (this environment has none). No real provider API was called.

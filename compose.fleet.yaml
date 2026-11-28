@@ -37,6 +37,8 @@ services:
       ACCESS_AUDIENCE: "${ACCESS_AUDIENCE:?Set the dashboard application AUD}"
       ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
       ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
+      # Server purchases also need the console switch and a typed approval each time. Leave empty to forbid them.
+      PROVIDER_PURCHASES: "${PROVIDER_PURCHASES:-}"
     volumes:
       - controller-state:/state
       - control-socket:/control
@@ -45,7 +47,8 @@ services:
         target: /agents
         bind: {create_host_path: false}
     tmpfs: [/tmp]
-    # Egress only for Access signing keys and one-time SSH bootstrap of new servers.
+    # Egress only for Access signing keys, one-time SSH bootstrap of new servers and the provider APIs
+    # (api.hetzner.cloud, api.digitalocean.com, api.ssdnodes.com) with operator-connected tokens.
     networks: [access]
     mem_limit: 256m
     cpus: 1.0

@@ -3,12 +3,14 @@ import re
 import urllib.parse
 
 import pages
+import pages_infra
 from control import ControlError
 
 PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64}){0,2})?')
 SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'new-demo', '/servers': 'servers',
           '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
-          '/alerts': 'alerts', '/audit': 'audit', '/settings': 'settings', '/more': 'more'}
+          '/alerts': 'alerts', '/audit': 'activity', '/activity': 'activity', '/settings': 'settings', '/more': 'more',
+          '/servers/new': 'add-server', '/servers/new/buy': 'buy-server', '/servers/new/existing': 'existing-server'}
 # Fields never echoed back into a re-rendered form after an error.
 SECRET_FIELDS = ('confirmation', 'csrf', 'supply.')
 # route: (allowed exact fields, allowed field prefixes, maximum body bytes)
@@ -56,8 +58,20 @@ FORMS = {
     'backup-recover': ({'instance', 'target', 'snapshot', 'confirmation'}, set(), 4096),
     'controller-backup-now': (set(), set(), 4096),
     'controller-backup-reveal': (set(), set(), 4096),
+    'provider-connect': ({'provider', 'label', 'token'}, set(), 4096),
+    'provider-refresh': ({'connection'}, set(), 4096),
+    'provider-disconnect': ({'connection', 'confirmation'}, set(), 4096),
+    'spending-settings': ({'monthly_limit', 'server_limit', 'purchasing', 'confirmation'}, set(), 4096),
+    'provision-quote': ({'connection', 'host', 'label', 'region', 'plan', 'image', 'environment', 'customer'}, set(), 4096),
+    'provision-approve': ({'provision', 'confirmation'}, set(), 4096),
+    'provision-cancel': ({'provision'}, set(), 4096),
+    'provision-check': ({'provision'}, set(), 4096),
+    'server-profile': ({'host', 'owner', 'customer', 'class', 'monthly_cost', 'currency', 'renewal', 'notes'}, set(), 4096),
+    'server-maintenance': ({'host', 'state', 'reason'}, set(), 4096),
+    'server-link': ({'host', 'connection', 'remote_id'}, set(), 4096),
+    'customer-account': ({'customer', 'monthly_revenue', 'currency', 'renewal'}, set(), 4096),
 }
-SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key')
+SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token')
 
 
 def allowed(route, fields):
@@ -84,16 +98,34 @@ def _page(handler, path, query, values):
     key = SIMPLE.get(path)
     parts = path.strip('/').split('/')
     if key == 'overview':
+        infrastructure = view(handler, 'infrastructure')
+        extra = pages_infra.attention_items(view(handler, 'provisions'), infrastructure, view(handler, 'providers')) if operator else []
         return 'Overview', '/', pages.overview(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'),
-                                               view(handler, 'overview'), view(handler, 'backups'))
+                                               view(handler, 'overview'), view(handler, 'backups'), extra, pages_infra.renewals_list(infrastructure))
     if key == 'customers':
-        return 'Customers', '/customers', pages.customers(view(handler, 'customers'))
+        return 'Customers', '/customers', (pages.customers(view(handler, 'customers'))
+                                           + (pages_infra.economics_summary(view(handler, 'infrastructure')) if operator else ''))
     if key == 'new-demo':
         chosen = values.get('customer') or query.get('customer', [''])[0][:16]
         template = values.get('template') or query.get('template', [''])[0][:40]
         return 'Create a demo', '/customers', pages.new_demo(view(handler, 'customers'), token, chosen, template, values)
     if key == 'servers':
-        return 'Servers', '/servers', pages.servers(view(handler, 'fleet'), view(handler, 'onboarding'), token, operator, values)
+        return 'Servers', '/servers', (pages_infra.servers_intro(operator, view(handler, 'provisions'))
+                                       + pages.server_rows(view(handler, 'fleet').get('servers', [])))
+    if key == 'add-server':
+        return 'Add a server', '/servers', pages_infra.add_server(view(handler, 'providers'), operator)
+    if key == 'existing-server':
+        return 'Connect an existing server', '/servers', pages_infra.existing_server(token, operator, values)
+    if key == 'buy-server':
+        return 'Buy a new server', '/servers', pages_infra.buy_server(view(handler, 'providers'), view(handler, 'provisions'),
+                                                                     view(handler, 'customers'), query, token, values)
+    if len(parts) == 3 and parts[:2] == ['servers', 'purchases']:
+        data = view(handler, 'provisions')
+        row = next((item for item in data['provisions'] if item['id'] == parts[2]), None)
+        if row is None:
+            return None
+        busy = row['status'] in ('approved', 'creating')
+        return row['label'], '/servers', pages_infra.purchase(row, data, token, operator, view(handler, 'providers')), busy and not values
     if key == 'applications':
         return 'Applications', '/applications', pages.applications(view(handler, 'resources'))
     if key == 'resources':
@@ -113,17 +145,21 @@ def _page(handler, path, query, values):
         items = pages.attention(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'), view(handler, 'overview'),
                                 view(handler, 'backups'))
         return 'Alerts', '/alerts', pages.alerts(items)
-    if key == 'audit':
-        return 'Audit log', '/audit', pages.audit(view(handler, 'audit'), view(handler, 'customers'))
+    if key == 'activity':
+        return 'Activity', '/activity', pages_infra.activity(view(handler, 'audit'), view(handler, 'customers'))
     if key == 'settings':
+        provisions = view(handler, 'provisions')
         return 'Settings', '/settings', (pages.settings(view(handler, 'customers'), view(handler, 'onboarding'), token, operator)
+                                         + pages_infra.provider_settings(view(handler, 'providers'), provisions, token, operator)
+                                         + pages_infra.spending_settings(provisions, token, operator)
                                          + pages.backup_settings(view(handler, 'backups'), token, operator))
     if key == 'more':
         return 'More', '/more', pages.more()
     if len(parts) == 2 and parts[0] == 'customers':
         data = view(handler, 'customer', customer=parts[1])
         provisioning = any(item['status'] == 'provisioning' for item in data['customer']['instances'])
-        return data['customer']['company'], '/customers', pages.customer(data, token, operator, values), provisioning and not values
+        hosting = pages_infra.customer_hosting(view(handler, 'infrastructure'), parts[1], token, operator)
+        return data['customer']['company'], '/customers', pages.customer(data, token, operator, values) + hosting, provisioning and not values
     if len(parts) == 2 and parts[0] == 'promotions':
         plan = view(handler, 'promotion', plan=parts[1])
         return 'Promote to production', '/customers', pages.promotion(plan, token, operator), pages.promotion_running(plan) and not values
@@ -134,7 +170,11 @@ def _page(handler, path, query, values):
         record = next((item for item in onboarding.get('onboarding', []) if item['server'] == parts[1]), None)
         # Bootstrapped but not reporting yet: the only open step is waiting, so refreshing loses nothing.
         waiting = bool(record and record['status'] == 'bootstrapped' and detail['server']['presence'] == 'awaiting first report')
-        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator), waiting
+        infrastructure = view(handler, 'infrastructure')
+        item = next((entry for entry in infrastructure['servers'] if entry['host'] == parts[1]), None)
+        manage = pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
+                                               token, operator)
+        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + manage, waiting
     return None
 
 
@@ -181,6 +221,19 @@ def destination(route, fields, result):
         return f'/promotions/{fields["plan"]}?ok={urllib.parse.quote(key)}{anchor}'
     if route == 'register':
         return f'/servers/{fields["host"]}?ok=registered'
+    if route == 'provision-quote':
+        return f'/servers/purchases/{result["provision"]}?ok=quoted'
+    if route in ('provision-approve', 'provision-check', 'provision-cancel'):
+        key = {'provision-approve': 'purchase-queued', 'provision-check': 'checked', 'provision-cancel': 'cancelled'}[route]
+        return f'/servers/purchases/{fields["provision"]}?ok={key}'
+    if route.startswith('provider-'):
+        return f'/settings?ok={"connected" if route == "provider-connect" else "saved"}'
+    if route == 'spending-settings':
+        return '/settings?ok=saved'
+    if route.startswith('server-'):
+        return f'/servers/{fields["host"]}?ok=saved'
+    if route == 'customer-account':
+        return f'/customers/{fields["customer"]}?ok=saved'
     if route.startswith('onboard-') and fields.get('server'):
         return f'/servers/{fields["server"]}?ok=saved'
     if route == 'template-register':

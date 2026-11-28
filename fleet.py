@@ -20,6 +20,8 @@ DELIVERY_BATCH = 4
 TELEMETRY_LIMIT = 4 * 1024 * 1024
 RESULT_LIMIT = 256 * 1024
 FINAL = ('succeeded', 'failed', 'needs review')
+# Words used by console routes under /servers/.
+RESERVED = ('new', 'purchases', 'controller', 'local')
 
 
 def now():
@@ -138,6 +140,8 @@ class Fleet:
 
     def register(self, actor, fields):
         host = text(fields.get('host'), 63, SERVER_ID, label='Server ID')
+        if host in RESERVED:
+            raise ControlError('That server ID is reserved. Choose another.')
         label = text(fields.get('label'), 60, label='Display name')
         environment = fields.get('environment')
         if environment not in ENVIRONMENTS:

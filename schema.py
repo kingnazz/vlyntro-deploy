@@ -219,7 +219,7 @@ PHASE_7 = [
         catalog_at INTEGER NOT NULL DEFAULT 0, discovered TEXT NOT NULL DEFAULT '[]', actor TEXT NOT NULL, created INTEGER NOT NULL
     )''',
     '''CREATE TABLE IF NOT EXISTS provisions (
-        id TEXT PRIMARY KEY, connection TEXT NOT NULL, provider TEXT NOT NULL, host TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+        id TEXT PRIMARY KEY, connection TEXT NOT NULL, provider TEXT NOT NULL, host TEXT NOT NULL, name TEXT NOT NULL,
         label TEXT NOT NULL, region TEXT NOT NULL, plan TEXT NOT NULL, image TEXT NOT NULL, price TEXT NOT NULL,
         currency TEXT NOT NULL, environment TEXT NOT NULL, customer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
         actor TEXT NOT NULL, approved_by TEXT NOT NULL DEFAULT '', approved_at INTEGER NOT NULL DEFAULT 0,
@@ -227,6 +227,8 @@ PHASE_7 = [
         ssh_key_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '',
         created INTEGER NOT NULL, updated INTEGER NOT NULL
     )''',
+    # One live intent per server ID and per provider name; a failed or cancelled one can be quoted again.
+    "CREATE UNIQUE INDEX IF NOT EXISTS provision_host ON provisions(host) WHERE status NOT IN ('failed', 'cancelled')",
     "CREATE UNIQUE INDEX IF NOT EXISTS provision_name ON provisions(connection, name) WHERE status NOT IN ('failed', 'cancelled')",
     '''CREATE TABLE IF NOT EXISTS server_profiles (
         host TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT 'vlyntro', customer TEXT NOT NULL DEFAULT '',

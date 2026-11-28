@@ -596,7 +596,9 @@ class SchemaTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 schema.migrate(db)
                 schema.migrate(db)
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 6)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 7)
+                for table in ('provider_connections', 'provisions', 'server_profiles', 'customer_accounts'):
+                    self.assertTrue(db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone(), table)
                 columns = {row[1] for row in db.execute('PRAGMA table_info(backups)')}
                 self.assertTrue({'snapshot', 'seconds', 'forgotten', 'copied'} <= columns)
                 self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_repositories'").fetchone())

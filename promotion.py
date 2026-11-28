@@ -81,6 +81,8 @@ def readiness(executor, plan, override=''):
     capabilities = executor.fleet.capabilities(plan['destination_server'])
     if destination is None or destination['presence'] != 'online':
         problems.append('The destination server must be enrolled and online.')
+    elif lifecycle.in_maintenance(executor, plan['destination_server']):
+        problems.append('The destination server is in maintenance.')
     elif not capabilities.get('packages') or not capabilities.get('proxy'):
         problems.append('The destination server must have packaged instances and the managed proxy enabled.')
     if plan['destination_server'] == source['server']:

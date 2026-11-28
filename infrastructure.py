@@ -505,15 +505,313 @@ def provisions_view(executor, actor, operator, request):
     return {'provisions': rows, 'spending': limits, 'committed': totals}
 
 
+# Fleet ownership, maintenance and power ----------------------------------------------
+
+OWNERS = ('vlyntro', 'customer')
+SERVER_CLASSES = ('production', 'demo', 'development', 'shared')
+CURRENCY = re.compile(r'[A-Z]{3}')
+DATE = re.compile(r'20[0-9]{2}-[01][0-9]-[0-3][0-9]')
+# Actions that put new work on a server; none of them may target a server in maintenance.
+DEPLOYING = ('provision', 'route', 'go-live', 'transfer-in', 'upgrade', 'resources', 'redeploy', 'release')
+POWER_ACTIONS = {'reboot': 'reboot', 'power-off': 'power_off', 'power-on': 'power_on'}
+
+
+def profile(executor, host):
+    with executor.store.connection() as db:
+        row = db.execute('SELECT * FROM server_profiles WHERE host=?', (host,)).fetchone()
+    return dict(row) if row else {'host': host, 'owner': 'vlyntro', 'customer': '', 'class': 'shared', 'monthly_cost': '',
+                                  'currency': '', 'renewal': '', 'connection': '', 'remote_id': '', 'maintenance': 0, 'notes': ''}
+
+
+def in_maintenance(executor, host):
+    with executor.store.connection() as db:
+        row = db.execute('SELECT maintenance FROM server_profiles WHERE host=?', (host,)).fetchone()
+    return bool(row and row[0])
+
+
+def save_profile(db, host, values):
+    columns = ', '.join(values)
+    db.execute(f"INSERT INTO server_profiles (host, {columns}, updated) VALUES (?, {', '.join('?' * len(values))}, ?) "
+               f"ON CONFLICT(host) DO UPDATE SET {', '.join(f'{key}=excluded.{key}' for key in values)}, updated=excluded.updated",
+               (host, *values.values(), now()))
+
+
+def registered(executor, host):
+    host = fleet_module.text(host, 63, fleet_module.SERVER_ID, label='Server ID')
+    if not any(item['host'] == host for item in executor.fleet.servers()):
+        raise ControlError('Server not found')
+    return host
+
+
+def update_profile(executor, actor, request):
+    host = registered(executor, request.get('host'))
+    values = {}
+    owner = text(request, 'owner', 10)
+    if owner:
+        if owner not in OWNERS:
+            raise ControlError('The owner is Vlyntro or a customer')
+        values['owner'] = owner
+    if 'customer' in request:
+        values['customer'] = text(request, 'customer', 16)
+    if (values.get('owner') or profile(executor, host)['owner']) == 'vlyntro' and 'owner' in values:
+        values['customer'] = ''
+    server_class = text(request, 'class', 12)
+    if server_class:
+        if server_class not in SERVER_CLASSES:
+            raise ControlError('Choose production, demo, development or shared')
+        values['class'] = server_class
+    if text(request, 'monthly_cost', 20):
+        values['monthly_cost'] = str(amount(text(request, 'monthly_cost', 20), 'Monthly cost'))
+    currency = text(request, 'currency', 20).upper()
+    if currency:
+        if not CURRENCY.fullmatch(currency):
+            raise ControlError('Use a three-letter currency such as USD or EUR')
+        values['currency'] = currency
+    renewal = text(request, 'renewal', 20)
+    if renewal:
+        if not DATE.fullmatch(renewal):
+            raise ControlError('Enter the renewal date as YYYY-MM-DD')
+        values['renewal'] = renewal
+    if 'notes' in request:
+        values['notes'] = text(request, 'notes', 300)
+    if not values:
+        raise ControlError('Nothing to update')
+    with executor.store.connection(write=True) as db:
+        customer = values.get('customer')
+        if customer and not db.execute('SELECT 1 FROM customers WHERE id=?', (customer,)).fetchone():
+            raise ControlError('Customer not found')
+        if values.get('owner') == 'customer' and not (customer or profile(executor, host)['customer']):
+            raise ControlError('Choose the customer who owns this server')
+        save_profile(db, host, values)
+        audit(executor, db, actor, host, 'server profile', 'updated', ', '.join(f'{key}={value}' for key, value in values.items()))
+    return {'host': host}
+
+
+def set_maintenance(executor, actor, request):
+    host = registered(executor, request.get('host'))
+    state = text(request, 'state', 4)
+    if state not in ('on', 'off'):
+        raise ControlError('Maintenance is on or off')
+    reason = text(request, 'reason', 200)
+    if state == 'on' and not reason:
+        raise ControlError('Give a reason for the maintenance, for example the provider’s notice')
+    with executor.store.connection(write=True) as db:
+        save_profile(db, host, {'maintenance': 1 if state == 'on' else 0})
+        audit(executor, db, actor, host, 'maintenance', 'started' if state == 'on' else 'ended', reason)
+    return {'host': host, 'maintenance': state}
+
+
+def link(executor, actor, request):
+    """Attach a registered server to the provider server it runs on, e.g. an existing SSD Nodes VPS."""
+    host = registered(executor, request.get('host'))
+    row = connection(executor, text(request, 'connection', 16, True))
+    remote_id = text(request, 'remote_id', 20, True)
+    found = next((item for item in json.loads(row['discovered'] or '[]') if item['id'] == remote_id), None)
+    if found is None:
+        raise ControlError('Refresh the connection and choose one of the servers it found')
+    values = {'connection': row['id'], 'remote_id': remote_id}
+    if found.get('renewal_date') and DATE.fullmatch(found['renewal_date']):
+        values['renewal'] = found['renewal_date']
+    with executor.store.connection(write=True) as db:
+        other = db.execute('SELECT host FROM server_profiles WHERE connection=? AND remote_id=? AND host!=?',
+                           (row['id'], remote_id, host)).fetchone()
+        if other:
+            raise ControlError(f'That provider server is already linked to {other[0]}')
+        save_profile(db, host, values)
+        audit(executor, db, actor, host, 'server profile', 'linked', f'{providers.TITLES[row["provider"]]} server {remote_id}')
+    return {'host': host}
+
+
+def production_running(executor, host):
+    with executor.store.connection() as db:
+        return [row[0] for row in db.execute("SELECT project FROM instances WHERE server=? AND kind='production' "
+                                             "AND status IN ('active', 'staged', 'provisioning')", (host,))]
+
+
+def check_power(executor, server, project):
+    if server != 'controller':
+        raise ControlError('Power operations run on the controller')
+    found = profile(executor, project)
+    if not found['connection'] or not found['remote_id']:
+        raise ControlError('Link this server to its provider first')
+    provider = connection(executor, found['connection'])['provider']
+    if 'power' not in providers.ADAPTERS[provider].supports:
+        raise ControlError(f'{providers.TITLES[provider]} has no power operations through its API')
+    running = production_running(executor, project)
+    if running and not found['maintenance']:
+        raise ControlError(f'Production runs here ({", ".join(running)}). Put the server in maintenance first.')
+
+
+def power_job(operation):
+    def run(executor, job):
+        found = profile(executor, job['project'])
+        row = connection(executor, found['connection'])
+        try:
+            client(executor, row).power(found['remote_id'], POWER_ACTIONS[operation])
+        except providers.OutcomeUnknown as error:
+            raise runtime.OutcomeUnknown(str(error)) from error
+        return {'detail': f'{providers.TITLES[row["provider"]]} accepted the {operation.replace("-", " ")}. '
+                          'The agent reports again once the server is back.'}
+    return run
+
+
+def guard_maintenance(executor, original):
+    def permitted(project, action, server='local'):
+        if action in DEPLOYING and server not in ('local', 'controller') and in_maintenance(executor, server):
+            raise ControlError('The server is in maintenance. Take it out of maintenance to deploy to it.')
+        return original(project, action, server)
+    return permitted
+
+
+# Customers: revenue, costs and margins -----------------------------------------------
+
+def update_account(executor, actor, request):
+    customer = text(request, 'customer', 16, True)
+    values = {}
+    if text(request, 'monthly_revenue', 20):
+        values['monthly_revenue'] = str(amount(text(request, 'monthly_revenue', 20), 'Monthly revenue'))
+    currency = text(request, 'currency', 20).upper()
+    if currency:
+        if not CURRENCY.fullmatch(currency):
+            raise ControlError('Use a three-letter currency such as USD or EUR')
+        values['currency'] = currency
+    renewal = text(request, 'renewal', 20)
+    if renewal:
+        if not DATE.fullmatch(renewal):
+            raise ControlError('Enter the renewal date as YYYY-MM-DD')
+        values['renewal'] = renewal
+    if not values:
+        raise ControlError('Nothing to update')
+    with executor.store.connection(write=True) as db:
+        if not db.execute('SELECT 1 FROM customers WHERE id=?', (customer,)).fetchone():
+            raise ControlError('Customer not found')
+        columns = ', '.join(values)
+        db.execute(f"INSERT INTO customer_accounts (customer, {columns}, updated) VALUES (?, {', '.join('?' * len(values))}, ?) "
+                   f"ON CONFLICT(customer) DO UPDATE SET {', '.join(f'{key}=excluded.{key}' for key in values)}, updated=excluded.updated",
+                   (customer, *values.values(), now()))
+        audit(executor, db, actor, customer, 'customer account', 'updated', ', '.join(f'{key}={value}' for key, value in values.items()))
+    return {'customer': customer}
+
+
+def economics(db):
+    """Estimated monthly cost and margin per customer.
+
+    A customer-owned server's cost is theirs in full. A shared (Vlyntro-owned) server's cost is split evenly across
+    the customers with an instance on it; with none, it is overhead. Margins are only computed within one currency.
+    """
+    customers = {row['id']: {'id': row['id'], 'company': row['company'], 'stage': row['stage'], 'costs': {}, 'servers': []}
+                 for row in db.execute('SELECT id, company, stage FROM customers')}
+    accounts = {row['customer']: dict(row) for row in db.execute('SELECT * FROM customer_accounts')}
+    placements = {}
+    for row in db.execute("SELECT DISTINCT server, customer FROM instances WHERE status NOT IN ('retired', 'failed')"):
+        placements.setdefault(row['server'], set()).add(row['customer'])
+    overhead = {}
+    for row in db.execute("SELECT * FROM server_profiles WHERE monthly_cost != '' AND currency != ''"):
+        cost, currency = Decimal(row['monthly_cost']), row['currency']
+        owners = [row['customer']] if row['owner'] == 'customer' and row['customer'] in customers else \
+            sorted(customer for customer in placements.get(row['host'], ()) if customer in customers)
+        if not owners:
+            overhead[currency] = overhead.get(currency, Decimal('0')) + cost
+            continue
+        share = (cost / len(owners)).quantize(Decimal('0.01'))
+        for customer in owners:
+            entry = customers[customer]
+            entry['costs'][currency] = entry['costs'].get(currency, Decimal('0')) + share
+            entry['servers'].append({'host': row['host'], 'share': str(share), 'currency': currency,
+                                     'dedicated': row['owner'] == 'customer'})
+    result = []
+    for customer, entry in customers.items():
+        account = accounts.get(customer, {})
+        revenue, currency = account.get('monthly_revenue', ''), account.get('currency', '')
+        costs = {key: str(value) for key, value in entry['costs'].items()}
+        margin = None
+        if revenue and currency and set(entry['costs']) <= {currency}:
+            margin = str(Decimal(revenue) - entry['costs'].get(currency, Decimal('0')))
+        result.append({**entry, 'costs': costs, 'revenue': revenue, 'currency': currency, 'renewal': account.get('renewal', ''),
+                       'margin': margin, 'mixed': bool(revenue and set(entry['costs']) - {currency})})
+    totals = {}
+    for entry in result:
+        if entry['revenue'] and entry['currency']:
+            total = totals.setdefault(entry['currency'], {'revenue': Decimal('0'), 'cost': Decimal('0')})
+            total['revenue'] += Decimal(entry['revenue'])
+        for currency, value in entry['costs'].items():
+            totals.setdefault(currency, {'revenue': Decimal('0'), 'cost': Decimal('0')})['cost'] += Decimal(value)
+    for currency, value in overhead.items():
+        totals.setdefault(currency, {'revenue': Decimal('0'), 'cost': Decimal('0')})['cost'] += value
+    return {'customers': sorted(result, key=lambda item: item['company'].lower()),
+            'overhead': {key: str(value) for key, value in overhead.items()},
+            'totals': {key: {'revenue': str(value['revenue']), 'cost': str(value['cost']),
+                             'margin': str(value['revenue'] - value['cost'])} for key, value in totals.items()}}
+
+
+def renewals(db, horizon_days=60):
+    today = time.strftime('%Y-%m-%d', time.gmtime())
+    limit = time.strftime('%Y-%m-%d', time.gmtime(now() + horizon_days * 86400))
+    items = [{'kind': 'server', 'subject': row['host'], 'date': row['renewal'], 'amount': row['monthly_cost'], 'currency': row['currency']}
+             for row in db.execute("SELECT * FROM server_profiles WHERE renewal != ''")]
+    items += [{'kind': 'customer', 'subject': row['company'], 'customer': row['customer'], 'date': row['renewal'],
+               'amount': row['monthly_revenue'], 'currency': row['currency']}
+              for row in db.execute("SELECT a.*, c.company FROM customer_accounts a JOIN customers c ON c.id=a.customer "
+                                    "WHERE a.renewal != ''")]
+    for item in items:
+        item['overdue'] = item['date'] < today
+    return sorted((item for item in items if item['date'] <= limit), key=lambda item: item['date'])
+
+
+def capacity(executor):
+    """Fleet totals from the latest reports, by server class."""
+    import features
+    classes = {}
+    for row in executor.fleet.servers():
+        summary = features.host_summary(executor.fleet.snapshot(row['host'])[0])
+        entry = classes.setdefault(profile(executor, row['host'])['class'], {'servers': 0, 'cpus': 0, 'memory_total': 0,
+                                                                              'memory_used': 0, 'disk_total': 0, 'disk_used': 0})
+        entry['servers'] += 1
+        for key, source in (('cpus', 'cpu_count'), ('memory_total', 'memory_total'), ('memory_used', 'memory_used'),
+                            ('disk_total', 'disk_total'), ('disk_used', 'disk_used')):
+            entry[key] += summary.get(source) or 0
+    return classes
+
+
+def infrastructure_view(executor, actor, operator, request):
+    servers = []
+    connections = {}
+    with executor.store.connection() as db:
+        for row in db.execute('SELECT id, provider, label FROM provider_connections'):
+            connections[row['id']] = {'provider': row['provider'], 'label': row['label'], 'title': providers.TITLES[row['provider']]}
+        profiles = {row['host']: dict(row) for row in db.execute('SELECT * FROM server_profiles')}
+        money_view = economics(db)
+        due = renewals(db)
+    for row in executor.fleet.servers():
+        found = profiles.get(row['host']) or profile(executor, row['host'])
+        linked = connections.get(found['connection'])
+        supports = providers.ADAPTERS[linked['provider']].supports if linked else frozenset()
+        servers.append({'host': row['host'], 'label': row['label'], 'presence': row['presence'], 'environment': row['environment'],
+                        **{key: found[key] for key in ('owner', 'customer', 'class', 'monthly_cost', 'currency', 'renewal',
+                                                       'maintenance', 'notes', 'remote_id')},
+                        'provider': linked['title'] if linked else row.get('provider') or 'Manual',
+                        'connection': found['connection'] if linked else '', 'power': 'power' in supports and bool(found['remote_id']),
+                        'production': production_running(executor, row['host'])})
+    if not operator:
+        money_view = {'customers': [], 'overhead': {}, 'totals': {}}
+        for item in servers:
+            item['notes'] = ''
+    return {'servers': servers, 'economics': money_view, 'renewals': due if operator else [], 'capacity': capacity(executor)}
+
+
 def install(executor, state_dir):
-    executor.views.update(providers=providers_view, provisions=provisions_view)
+    executor.views.update(providers=providers_view, provisions=provisions_view, infrastructure=infrastructure_view)
     executor.operator_routes.update({'provider-connect': connect, 'provider-refresh': refresh, 'provider-disconnect': disconnect,
                                      'spending-settings': save_spending, 'provision-quote': quote, 'provision-approve': approve,
-                                     'provision-cancel': cancel, 'provision-check': reconcile})
+                                     'provision-cancel': cancel, 'provision-check': reconcile, 'server-profile': update_profile,
+                                     'server-maintenance': set_maintenance, 'server-link': link, 'customer-account': update_account})
     executor.job_actions['purchase'] = {'controller': purchase_job, 'check': check_purchase}
+    for action in POWER_ACTIONS:
+        executor.job_actions[action] = {'controller': power_job(action), 'check': check_power}
+    executor.permitted = guard_maintenance(executor, executor.permitted)
     original = executor.remote_actions
 
     def remote_actions(server, project):
         actions = original(server, project)
-        return actions + ['purchase'] if server == 'controller' else actions
+        return actions + ['purchase', *POWER_ACTIONS] if server == 'controller' else actions
     executor.remote_actions = remote_actions

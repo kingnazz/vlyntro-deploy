@@ -273,8 +273,6 @@ def fail_closed_rollback(service, queue, job_done, instance_status, data_point, 
     project must stay blocked (also after an agent restart), and instances.start must never run before verification.
     """
     packages = lambda: agents['alpha-vps'].agent.policy()['packages']
-    restored_rows = int(json.loads(next(p for p in backups.recovery_points(service, 'alpha-vps', 'crm-alpha')
-                                        if p['snapshot'] == data_point)['manifest'] or '{}').get('rows') or 0)
     real_copy, real_start, real_verify, real_psql = backup_agent.copy_volume, instances.start, backup_agent.verify_original, backup_agent.psql
     events = []
 
@@ -356,8 +354,8 @@ def fail_closed_rollback(service, queue, job_done, instance_status, data_point, 
     assert live_rows != int(rows_before) and kept_rows == int(rows_before), (live_rows, kept_rows, rows_before)
     # The controller-level review is acknowledged now: from here only the agent's own persisted block protects the CRM.
     service.store.acknowledge(job['id'], OP)
-    print(f'   PostgreSQL aborted the rename back; the restored database ({live_rows} rows) stays under the live name and the '
-          f'original ({kept_rows} rows) under {previous}; nothing started; blocked')
+    print(f'   PostgreSQL aborted the rename back; the restored database ({live_rows} customer rows) stays under the live name '
+          f'and the original ({kept_rows} customer rows) under {previous}; nothing started; blocked')
 
     step('Fail-closed rollback 6: the block survives an agent restart')
     restart_agent('alpha-vps')
@@ -433,7 +431,7 @@ def fail_closed_rollback(service, queue, job_done, instance_status, data_point, 
     operator_recover(job, state)
     assert instance_status('crm-alpha') == 'active'
     print(f'   after each case the operator procedure (identify the original by its OID, verify, clear, go live) brought '
-          f'crm-alpha back with its {rows_before} rows; the restored copy had {restored_rows or "more"} rows')
+          f'crm-alpha back with its {rows_before} customer rows')
 
 
 def development_copy(service, request, customers, base):

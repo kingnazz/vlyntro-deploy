@@ -298,7 +298,10 @@ def spending_settings(provisions_data, token, operator):
     limits = provisions_data.get('spending', {})
     committed = ', '.join(money(value, currency) for currency, value in provisions_data.get('committed', {}).items()) or 'nothing yet'
     state = 'On' if limits.get('purchasing') == 'enabled' else 'Off'
-    environment = '' if limits.get('environment_allows') else '<p class="muted">Buying servers is switched off for this installation of Deploy. Whoever runs Deploy can turn it on.</p>'
+    if not limits.get('environment_allows'):
+        return ('<section class="band" id="spending"><h2>Spending</h2><p>Buying servers is turned off on this installation. '
+                f'Committed through Deploy: {esc(committed)} a month.</p></section>')
+    environment = ''
     controls = ''
     if operator:
         turning_on = limits.get('purchasing') != 'enabled'
@@ -388,11 +391,30 @@ def attention_items(provisions_data, infrastructure, providers_data=None):
     return items
 
 
+ACTIVITY_WORDS = {'provision': 'Installed', 'enroll': 'Connected', 'register': 'Added server', 'bootstrap': 'Set up',
+                  'go-live': 'Went live', 'upgrade': 'Updated', 'configure': 'Changed settings for', 'health-check': 'Checked',
+                  'dns-check': 'Checked DNS for', 'suspend': 'Paused', 'resume': 'Resumed', 'purchase': 'Purchase of',
+                  'backup-offsite': 'Backed up', 'restore-test': 'Tested a restore of', 'restore-offsite': 'Restored'}
+
+
+def sentence(row, names):
+    """One readable line: who changed what, without repeating the event in the action."""
+    subject = names.get(row['project'], row['project'])
+    if len(subject) == 16 and all(c in '0123456789abcdef' for c in subject):
+        subject = 'a connection'
+    action, event = row['action'], row['event']
+    if action in ACTIVITY_WORDS and event in ('succeeded', 'queued', 'running', 'dispatched'):
+        verb = ACTIVITY_WORDS[action]
+        return f'{verb} {subject}' + ('' if event == 'succeeded' else f' ({event})')
+    if event.lower() in action.lower() or action.lower() in event.lower():
+        return f'{event.capitalize()}: {subject}'
+    return f'{action.capitalize()} {subject}: {event}'
+
+
 def activity(audit_data, customers_data):
     import pages
     names = {row['id']: row['company'] for row in (customers_data or {}).get('customers', [])}
-    rows = ''.join(f'<li><span class="activity-what">{esc(row["event"].capitalize())}: {esc(row["action"])} '
-                   f'<strong>{esc(names.get(row["project"], row["project"]))}</strong>'
+    rows = ''.join(f'<li><span class="activity-what">{esc(sentence(row, names))} '
                    f'{" <span class=muted>by " + esc(row["actor"]) + "</span>" if row.get("actor") else ""}</span>'
                    f'<span class="activity-when">{esc(when(row["at"]))}</span></li>' for row in audit_data.get('entries', [])[:60])
     table = pages.audit(audit_data, customers_data)

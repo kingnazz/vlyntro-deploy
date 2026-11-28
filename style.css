@@ -620,16 +620,21 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .app-meta { color: var(--muted); font-size: 13.5px; }
 .app .app-state { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .app .deploy-steps { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 10px; }
-.app .deploy-steps li { display: grid; grid-template-columns: 14px minmax(0, 9rem) auto minmax(0, 1fr); gap: 4px 12px; align-items: center; }
-.app .deploy-steps .mark { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line-strong); background: var(--card); }
-.app .deploy-steps .done .mark { background: var(--good); border-color: var(--good); }
-.app .deploy-steps .current .mark { background: var(--here); border-color: var(--ink); }
-.app .deploy-steps .name { font-weight: 700; }
+.app .deploy-steps .step { display: grid; grid-template-columns: 14px minmax(0, 9rem) auto minmax(0, 1fr); gap: 4px 12px; align-items: center; justify-items: start; }
+.app .deploy-steps .step .mark { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line-strong); background: var(--card); }
+.app .deploy-steps .step.done .mark { background: var(--good); border-color: var(--good); }
+.app .deploy-steps .step.current .mark { background: var(--here); border-color: var(--ink); }
+.app .deploy-steps .step .name { font-weight: 700; }
 .app .deploy-steps .muted { font-size: 13.5px; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   .app .app-row { grid-template-columns: minmax(0, 1fr) auto; }
   .app .app-meta { grid-column: 1; grid-row: 2; }
   .app .app-state { grid-column: 2; grid-row: 1 / span 2; }
-  .app .deploy-steps li { grid-template-columns: 14px minmax(0, 1fr) auto; }
+  .app .deploy-steps .step { grid-template-columns: 14px minmax(0, 1fr) auto; }
   .app .deploy-steps .muted { grid-column: 2 / -1; }
 }
+.app .plain-list > li > div { display: grid; gap: 2px; min-width: 0; }
+.app .jump { list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.app .jump a { color: var(--coral-ink); font-weight: 650; text-underline-offset: .18em; display: inline-block; padding: 8px 0; }
+.app .choices-grid + .muted { margin-top: 16px; }
+.app .facts-band { border-block: 1px solid var(--line); padding: 14px 0; margin: 0 0 8px; }

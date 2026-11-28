@@ -348,7 +348,7 @@ class ManagementTests(Base):
         self.assertEqual(('1.1.0', False), (update['args']['manifest']['version'], update['args']['rollback']))
         self.assertEqual('1.1.0', self.h.request('app', instance=self.id)['app']['version'])
         self.results['upgrade'] = {'package': 'reference-crm@1.0.0', 'detail': 'Rolled back'}
-        self.h.request('app-rollback', instance=self.id)
+        self.h.request('app-rollback', instance=self.id, confirmation='ROLL BACK crm-northwind')
         self.drain()
         rollback = [command for action, command in self.calls if action == 'upgrade'][-1]
         self.assertEqual(('1.0.0', True), (rollback['args']['manifest']['version'], rollback['args']['rollback']))

@@ -1138,17 +1138,22 @@ def settings(lifecycle_data, onboarding_data, token, operator):
                                + '<div class="grid-2">' + field('Certificate email', 'acme_email', current.get('acme_email', ''), 'email')
                                + select('Certificates', 'tls', [('acme', 'Public (Let’s Encrypt)'), ('internal', 'Internal CA, for test servers')], current.get('tls', 'acme')) + '</div>'
                                + button('Save onboarding settings', 'secondary'), '/settings', 'stack')
-    return f'''<section class="hero"><h1>Settings</h1></section>
-      <section class="band"><h2>Demos</h2>{lifecycle_form or esc(json.dumps(values))}</section>
-      <section class="band" id="templates"><h2>CRM templates</h2><div class="scroll"><table><thead><tr><th scope="col">Template</th><th scope="col">Version</th>
+    jump = ''.join(f'<li><a href="#{key}">{label}</a></li>' for key, label in (
+        ('demos', 'Demos'), ('packages', 'Packages'), ('providers', 'Server providers'), ('spending', 'Spending'), ('dns', 'Domains'),
+        ('backups', 'Backups'), ('advanced', 'Advanced')))
+    return f'''<section class="hero"><h1>Settings</h1><nav aria-label="Settings sections"><ul class="jump">{jump}</ul></nav></section>
+      <section class="band" id="demos"><h2>Demos</h2>{lifecycle_form or esc(json.dumps(values))}</section>
+      <section class="band" id="templates"><h2>Registered packages</h2><div class="scroll"><table><thead><tr><th scope="col">Template</th><th scope="col">Version</th>
       <th scope="col">Hostnames</th><th scope="col">Promotion</th><th scope="col">Added</th></tr></thead><tbody>{templates or '<tr><td colspan="5">None yet</td></tr>'}</tbody></table></div>{template_form}</section>
-      <section class="band"><h2>Server onboarding</h2><p>Controller fingerprint <code>{esc(onboarding_data.get("controller_fingerprint", ""))}</code></p>{onboarding_form}</section>
-      <section class="band"><h2>Vlyntro CRM events</h2><p>Vlyntro CRM sends signed events to <code>/v1/crm-events</code> on the agents hostname:
-      <code>proposal.sent</code>, <code>proposal.accepted</code>, <code>invoice.paid</code>, <code>customer.lost</code>. The shared secret lives in the controller’s state directory.</p></section>'''
+      <details class="band" id="advanced"><summary>Advanced</summary>
+      <h2>Server onboarding</h2><p>Controller fingerprint <code>{esc(onboarding_data.get("controller_fingerprint", ""))}</code></p>{onboarding_form}
+      <h2>Vlyntro CRM events</h2><p>Vlyntro CRM sends signed events to <code>/v1/crm-events</code> on the agents hostname:
+      <code>proposal.sent</code>, <code>proposal.accepted</code>, <code>invoice.paid</code>, <code>customer.lost</code>. The shared secret lives in the controller’s state directory.</p></details>'''
 
 
 def more():
-    links = ''.join(f'<li><a href="{href}">{esc(label)}</a></li>' for label, href in NAV)
+    tabs = {href for _, href in TABS}
+    links = ''.join(f'<li><a href="{href}">{esc(label)}</a></li>' for label, href in NAV if href not in tabs)
     return f'<section class="hero"><h1>More</h1></section><ul class="more-list">{links}</ul>'
 
 

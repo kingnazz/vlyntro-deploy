@@ -251,7 +251,7 @@ def scenario(run, base):
     latest(made['instance'], 'update')
     assert 'Version 1.1.0' in https(proxy_ip, f'harbor.{ZONE}')[1]
     assert app(made['instance'])['app']['version'] == '1.1.0'
-    request('app-rollback', instance=made['instance'])
+    request('app-rollback', instance=made['instance'], confirmation='ROLL BACK site-harbor')
     latest(made['instance'], 'rollback')
     assert 'Version 1.0.0' in https(proxy_ip, f'harbor.{ZONE}')[1]
     assert app(made['instance'])['app']['version'] == '1.0.0'

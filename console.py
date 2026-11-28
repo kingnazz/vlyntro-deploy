@@ -79,7 +79,7 @@ FORMS = {
                     'login_email'}, {'branding.', 'module.'}, 16 * 1024),
     'app-secrets': ({'instance', 'remove'}, {'secret.'}, 64 * 1024),
     'app-update': ({'instance', 'version'}, set(), 4096),
-    'app-rollback': ({'instance'}, set(), 4096),
+    'app-rollback': ({'instance', 'confirmation'}, set(), 4096),
     'app-clone': ({'instance', 'slug', 'domain'}, set(), 4096),
     'app-archive': ({'instance', 'confirmation'}, set(), 4096),
     'app-unarchive': ({'instance'}, set(), 4096),
@@ -156,7 +156,7 @@ def _page(handler, path, query, values):
     if key == 'resources':
         return 'Resources', '/resources', pages.resources(view(handler, 'resources'), token, operator)
     if key == 'deployments':
-        return 'Deployments', '/deployments', pages.deployments(view(handler, 'overview'), view(handler, 'customers'))
+        return 'Deployments', '/deployments', pages_apps.deployments(view(handler, 'apps'), view(handler, 'overview'))
     if key == 'backups':
         data = view(handler, 'backups')
         running = any(job['status'] in ('queued', 'dispatched', 'running') for job in data.get('jobs', []))

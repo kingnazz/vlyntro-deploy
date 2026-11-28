@@ -571,8 +571,9 @@ def set_secrets(executor, actor, request):
                                     'Updating ' + ', '.join(sorted(values) + [f'removing {name}' for name in remove]), job)
     if queued is None:
         raise ControlError('Another job is active for this application')
+    labels = lambda names: ', '.join(declared[name].get('label', name) for name in sorted(names))
     with executor.store.connection(write=True) as db:
-        history(db, row['id'], 'configure', actor, 'Set ' + ', '.join(sorted(values)) + (('; removed ' + ', '.join(remove)) if remove else ''), job)
+        history(db, row['id'], 'configure', actor, ('Changed ' + labels(values) if values else '') + (('; removed ' + labels(remove)) if remove else ''), job)
     return {'job': job}
 
 
@@ -600,6 +601,8 @@ def update(executor, actor, request, rollback=False):
 
 def rollback(executor, actor, request):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    if str(request.get('confirmation', '')).strip() != f'ROLL BACK {row["project"]}':
+        raise ControlError(f'Type ROLL BACK {row["project"]} to roll back')
     with executor.store.connection() as db:
         last = db.execute("SELECT detail FROM deployments WHERE instance=? AND kind='update' AND status='succeeded' "
                           "ORDER BY created DESC LIMIT 1", (row['id'],)).fetchone()
@@ -775,7 +778,15 @@ def apps_view(executor, actor, operator, request):
         manifest = lifecycle.template(executor, item['name'], item['version'])
         item['category'] = category(manifest)
         item['database'] = bool(manifest.get('database'))
-    return {'apps': rows, 'sources': sources, 'zones': zones, 'templates': templates}
+    labels = {item['host']: item['label'] for item in executor.fleet.servers()}
+    with executor.store.connection() as db:
+        recent = [dict(item) for item in db.execute(
+            "SELECT d.id, d.instance, d.kind, d.status, d.detail, d.created, i.customer, i.template, i.server FROM deployments d "
+            "JOIN instances i ON i.id = d.instance ORDER BY d.created DESC LIMIT 60")]
+    for item in recent:
+        item['company'] = names.get(item['customer'], 'Vlyntro')
+        item['server_label'] = labels.get(item['server'], item['server'])
+    return {'apps': rows, 'sources': sources, 'zones': zones, 'templates': templates, 'servers': labels, 'recent': recent}
 
 
 def app_view(executor, actor, operator, request):
@@ -801,6 +812,7 @@ def app_view(executor, actor, operator, request):
                         'deploy', 'cloned_from', 'branding', 'modules', 'promotion')}},
             'title': manifest['title'], 'database': manifest.get('database', {}).get('engine', '') if manifest.get('database') else '',
             'versions': versions(executor, row['template']), 'deployments': deployments, 'secrets': declared,
+            'server_label': next((item['label'] for item in executor.fleet.servers() if item['host'] == row['server']), row['server']),
             'backups': {'points': len(points), 'latest': points[0]['created'] if points else 0,
                         'every': policy['every'] if policy else 0}, 'clones': clones}
 

@@ -23,16 +23,17 @@ def health_word(value):
 
 def app_list(data, operator, other=''):
     apps = data.get('apps', [])
+    labels = data.get('servers', {})
     action = '<div class="actions"><a class="button button-primary" href="/applications/new">Deploy an application</a></div>' if operator else ''
-    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app["company"])} · {esc(CATEGORY.get(app["category"], "Application"))}</strong>
-        <span>{esc(domain(app) or app["project"])}</span></a>
-        <span class="app-meta">{esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))} · {esc(app["version"])} · {esc(app["server"])}</span>
+    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app["company"])}</strong>
+        <span>{esc(CATEGORY.get(app["category"], "Application"))} · {esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))}</span></a>
+        <span class="app-meta">{esc(domain(app) or "No domain")} · {esc(labels.get(app["server"], app["server"]))}</span>
         <span class="app-state">{status(app["status"])}{health_word(app["health"])}</span></li>''' for app in apps)
     listing = (f'<ul class="apps">{rows}</ul>' if rows else
                empty('Nothing deployed yet', 'Deploy a CRM, a website or an application from a package.',
                      '<a class="button button-primary" href="/applications/new">Deploy an application</a>' if operator else ''))
-    others = (f'<details class="band"><summary>Other projects on servers</summary><p>Compose projects the agents report, including ones '
-              f'Deploy does not manage as applications.</p>{other}</details>' if other else '')
+    others = (f'<details class="band"><summary>Everything running on your servers</summary><p>What each server reports, including software '
+              f'Deploy doesn’t manage.</p>{other}</details>' if other else '')
     return f'''<section class="hero"><h1>Applications</h1><p class="lede">Everything Deploy runs for customers and for Vlyntro.</p>{action}</section>
       {listing}{others}'''
 
@@ -49,11 +50,8 @@ def choose_template(data):
     cards = ''
     for key in ('crm', 'website', 'app'):
         for item in groups.get(key, []):
-            source = item.get('source') or {}
-            origin = f'From {source["repository"]}' if source.get('repository') else 'Registered package'
             cards += (f'<a class="choice-card" href="/applications/new?template={esc(item["name"])}"><strong>{esc(item["title"])}</strong>'
-                      f'<span>{esc(CATEGORY[key])} · version {esc(item["version"])} · {esc(origin)}'
-                      f'{" · PostgreSQL" if item.get("database") else ""}</span></a>')
+                      f'<span>{esc(CATEGORY[key])} · version {esc(item["version"])}{" · includes a database" if item.get("database") else ""}</span></a>')
     if not cards:
         return empty('No packages yet', 'Connect a GitHub repository or register a package under Settings.',
                      '<a class="button button-primary" href="/settings#packages">Open settings</a>')
@@ -80,7 +78,8 @@ def wizard(data, customers, servers, provisions, query, token, values=None):
     zones = ', '.join(zone['zone'] for zone in data.get('zones', []))
     dns_hint = (f'DNS is created automatically for {zones}. Other domains: Deploy shows the record to add and waits for it.'
                 if zones else 'Deploy shows the DNS record to add and waits until it points to the server.')
-    modules = ''.join(check(label, f'module.{key}', value(f'module.{key}', 'on') == 'on')
+    ticked = '' if values else 'on'  # An unticked box submits nothing: after an error, keep it unticked.
+    modules = ''.join(check(label, f'module.{key}', value(f'module.{key}', ticked) == 'on')
                       for key, label in (item.get('modules') or {}).items())
     color = next((key for key, spec in (item.get('branding') or {}).items() if spec.get('type') == 'color'), None)
     brand = field('Brand colour', f'branding.{color}', value(f'branding.{color}', '#2A6F4E'), 'color') if color else ''
@@ -95,7 +94,7 @@ def wizard(data, customers, servers, provisions, query, token, values=None):
                 + server_field
                 + field('Domain', 'domain', value('domain', ''), ident=True, hint=dns_hint + ' Leave empty for a Vlyntro address.',
                         attrs='inputmode="url" placeholder="crm.northwind.example"')
-                + check('Create DNS records automatically', 'dns', value('dns', 'on') == 'on', 'Only for domains in a connected Cloudflare zone')
+                + check('Create DNS records automatically', 'dns', value('dns', ticked) == 'on', 'Only for domains in a connected Cloudflare zone')
                 + radios('Size', 'size', [('small', 'Small', 'Half the package’s default memory and CPU'), ('standard', 'Standard', 'The package’s defaults'),
                                           ('large', 'Large', 'Twice the defaults')], value('size', 'standard'))
                 + select('Backups', 'backups', [('daily', 'Daily'), ('six-hourly', 'Every six hours'), ('off', 'None (not for production)')],
@@ -104,7 +103,7 @@ def wizard(data, customers, servers, provisions, query, token, values=None):
                 + (f'<fieldset class="choices"><legend>Modules</legend>{modules}</fieldset>' if modules else '') + brand
                 + f'<p class="muted">{esc(item["title"])} {esc(item["version"])}' + (' includes its own PostgreSQL database, created empty and migrated.'
                                                                                       if item.get('database') else ' has no database.') + '</p>'
-                + f'<div class="actions">{button("Deploy")}</div>')
+                + f'<div class="actions">{button("Deploy " + item["title"])}</div>')
     return (intro + f'<p class="lede">{esc(item["title"])} {esc(item["version"])}. Deploy installs it, sets up the domain and HTTPS, '
             'checks it is healthy and turns on backups.</p></section>'
             + f'<section class="panel">{form("app-deploy", token, {}, controls, "/applications/new", "stack")}</section>')
@@ -113,7 +112,7 @@ def wizard(data, customers, servers, provisions, query, token, values=None):
 # Managing one application ------------------------------------------------------------------------------------
 
 def steps_list(deployment):
-    items = ''.join(f'<li class="station {"done" if step["status"] in ("done", "skipped") else "current" if step["status"] == "running" else "todo"}">'
+    items = ''.join(f'<li class="step {"done" if step["status"] in ("done", "skipped") else "current" if step["status"] == "running" else "todo"}">'
                     f'<span class="mark" aria-hidden="true"></span><span class="name">{esc(STEP_LABELS.get(step["key"], step["key"]))}</span>'
                     f'{status(STEP_TONES.get(step["status"], step["status"]), step["status"].capitalize())}'
                     f'{"<span class=muted>" + esc(step["detail"]) + "</span>" if step.get("detail") else ""}</li>'
@@ -129,25 +128,27 @@ def app_page(data, token, operator):
     failed = next((item for item in data['deployments'][:1] if item['status'] in ('failed', 'needs review')), None)
     progress = ''
     if running:
-        progress = f'<section class="panel panel-accent"><h2>Deploying</h2>{steps_list(running)}<p class="muted">This page updates on its own.</p></section>'
+        progress = f'<section class="panel panel-accent"><h2>Deploying</h2>{steps_list(running)}</section>'
     elif failed:
         progress = (f'<section class="panel panel-danger"><h2>{esc(HISTORY_WORDS.get(failed["kind"], failed["kind"]))} did not finish</h2>'
                     f'{steps_list(failed)}</section>')
     link = f'<a class="text-link" href="https://{esc(host)}" rel="noopener">{esc(host)}</a>' if host else 'No domain'
     facts = [('Status', status(app['status'])), ('Environment', esc(KIND_WORDS.get(app['kind'], app['kind']))),
-             ('Version', esc(app['version'])), ('Server', f'<a class="text-link" href="/servers/{esc(app["server"])}">{esc(app["server"])}</a>'),
+             ('Version', esc(app['version'])),
+             ('Server', f'<a class="text-link" href="/servers/{esc(app["server"])}">{esc(data.get("server_label", app["server"]))}</a>'),
              ('Database', esc('PostgreSQL' if data.get('database') else 'None')),
-             ('Backups', esc(f'Every {data["backups"]["every"] // 3600} h, last {when(data["backups"]["latest"])}' if data['backups']['every'] else 'Off'))]
+             ('Backups', esc(f'Every {data["backups"]["every"] // 3600} h, last {when(data["backups"]["latest"])}') if data['backups']['every']
+              else status('unprotected', 'Off') if app['kind'] == 'production' else 'Off')]
     dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
     controls = ''
     if operator and app['status'] in ('active', 'staged', 'suspended', 'archived'):
         controls = management(data, token, back)
     history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
-                      f'<td>{status(item["status"])}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
+                      f'<td>{status(STEP_TONES.get(item["status"], item["status"]), item["status"].capitalize())}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
                       for item in data['deployments'])
     return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(app["company"])}</h1>
       <p class="lede">{esc(data["title"])} · {link}</p></section>{progress}
-      <section class="panel"><dl class="facts">{dl}</dl></section>{controls}
+      <dl class="facts facts-band">{dl}</dl>{controls}
       <section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>'''
 
 
@@ -170,18 +171,22 @@ def management(data, token, back):
         rows = ''.join(field(f'{item["label"]}{" (required)" if item["required"] else ""}', f'secret.{item["name"]}', '', 'password',
                              hint=('Set. Enter a new value to replace it.' if item['set'] else 'Not set'), ident=True, attrs='autocomplete="off"')
                        for item in data['secrets'])
-        blocks.append(f'<section class="panel" id="settings"><h2>Settings and secrets</h2><p>Values are sent encrypted to the server and never shown again.</p>'
+        blocks.append(f'<section class="band" id="settings"><h2>Settings and secrets</h2><p>Values are sent encrypted to the server and never shown again.</p>'
                       + form('app-secrets', token, instance, rows + f'<div class="actions">{button("Save and restart", "secondary")}</div>', back, 'stack')
                       + '</section>')
     newer = [item['version'] for item in data['versions'] if item['version'] != app['version']]
     changes = ''
     if newer and app['status'] in ('active', 'staged'):
-        changes += form('app-update', token, instance, select('Version', 'version', [(item, item) for item in newer]) + button('Update', 'secondary'), back, 'inline-form')
+        changes += form('app-update', token, instance, '<label class="sr-only" for="version-choice">Version</label>'
+                        '<select id="version-choice" name="version">' + ''.join(f'<option value="{esc(item)}">{esc(item)}</option>' for item in newer)
+                        + '</select>' + button('Update version', 'secondary'), back, 'inline-form')
     if any(item['kind'] == 'update' and item['status'] == 'succeeded' for item in data['deployments']) and app['status'] in ('active', 'staged'):
-        changes += form('app-rollback', token, instance, button('Roll back the last update', 'quiet'), back)
+        changes += ('<details><summary>Roll back the last update</summary>'
+                    + form('app-rollback', token, instance, phrase_field(f'ROLL BACK {app["project"]}', 'roll back') + button('Roll back', 'secondary'),
+                           back, 'stack') + '</details>')
     if changes:
-        blocks.append(f'<section class="panel"><h2>Version</h2><p>Updates take a recovery point first and run the new version’s migrations. '
-                      f'A rollback runs the previous images; restore the pre-update recovery point from Backups if the data must go back too.</p>{changes}</section>')
+        blocks.append(f'<section class="band"><h2>Version {esc(app["version"])}</h2><p>Deploy saves a backup first. Rolling back restores the previous '
+                      f'version, not the data. To bring the data back, restore that backup from Backups.</p>{changes}</section>')
     actions = []
     if app['status'] in ('active', 'staged'):
         actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
@@ -199,7 +204,7 @@ def management(data, token, back):
         archive = ('<details><summary>Archive</summary><p>Stops the application and shows a paused notice. Data, volumes and backups are kept; '
                    'unarchive to bring it back.</p>' + form('app-archive', token, instance, phrase_field(f'ARCHIVE {app["project"]}', 'archive')
                                                              + button('Archive', 'secondary'), back, 'stack') + '</details>')
-    blocks.append(f'<section class="panel"><h2>Manage</h2><div class="actions">{"".join(actions)}</div>{clone}{archive}</section>')
+    blocks.append(f'<section class="band"><h2>Manage</h2><div class="actions">{"".join(actions)}</div>{clone}{archive}</section>')
     return ''.join(blocks)
 
 
@@ -236,3 +241,19 @@ def zones_settings(data, token, operator):
                           + f'<div class="actions">{button("Connect", "secondary")}</div>', '/settings', 'stack') + '</details>')
     return (f'<section class="band" id="dns"><h2>DNS</h2><p>Deploy creates records for new applications in connected zones. It never '
             f'changes or deletes an existing record.</p>{f"<ul class=plain-list>{rows}</ul>" if rows else ""}{connect}</section>')
+
+
+def deployments(data, ops):
+    """Every application change, newest first, in plain words; server set-ups follow."""
+    rows = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row"><a class="text-link" href="/applications/{esc(item["instance"])}">'
+                   f'{esc(item["company"])}</a></th><td>{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</td>'
+                   f'<td>{status(STEP_TONES.get(item["status"], item["status"]), item["status"].capitalize())}</td>'
+                   f'<td>{esc(item["detail"])}</td><td>{esc(item["server_label"])}</td></tr>' for item in data.get('recent', []))
+    setups = ''.join(f'<li><span>{esc(job["project"])} set up</span><span class="muted">{esc(when(job["updated"]))}</span></li>'
+                     for job in ops.get('jobs', []) if job['action'] == 'bootstrap' and job['status'] == 'succeeded')
+    table = (f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Application</th><th scope="col">Change</th>'
+             f'<th scope="col">Result</th><th scope="col">Detail</th><th scope="col">Server</th></tr></thead><tbody>{rows}</tbody></table></div>'
+             if rows else empty('No deployments yet', 'Deployments, updates, rollbacks and setting changes appear here.',
+                                '<a class="button button-primary" href="/applications/new">Deploy an application</a>'))
+    return ('<section class="hero"><h1>Deployments</h1><p class="lede">Every installation, update, rollback and settings change, newest first.</p></section>'
+            + table + (f'<section class="band"><h2>Servers set up</h2><ul class="activity">{setups}</ul></section>' if setups else ''))

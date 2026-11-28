@@ -20,6 +20,7 @@ import backups
 import lifecycle
 import notify
 import protocol
+import instances
 import runtime
 import schema
 from control import ControlError
@@ -416,13 +417,14 @@ class FakeHost:
 
     def __init__(self, test, fail=()):
         self.databases = {'crm': {'public.customers': 25}}
+        self.oids = {'crm': 16384}  # A database's identity: renames keep it.
         self.volumes = {'crm-x_documents': 'contract v2'}
         self.running, self.rendered, self.fail, self.suppressed = True, [], set(fail), True
         self.events = []
         module = backup_agent
         for name, value in {
                 'restore_database': self.restore_database, 'restore_volumes': self.restore_volumes,
-                'table_counts': lambda packages, project, database, name: dict(self.databases[name]),
+                'table_counts': self.counts,
                 'psql': self.psql, 'volume_digest': lambda packages, name: self.volumes[name], 'copy_volume': self.copy,
                 'outbound_suppressed': lambda packages, project, manifest: self.suppressed and not self.running_singletons(),
                 'settings': lambda agent: {'restic_image': 'r@sha256:' + 'a' * 64},
@@ -450,9 +452,14 @@ class FakeHost:
             self.fail.discard(name)  # Fails once, like a real fault; the rollback's own steps then work.
             raise ControlError(f'simulated failure: {name}')
 
+    def counts(self, packages, project, database, name):
+        self.events.append(f'counts {name}')
+        return dict(self.databases[name])
+
     def restore_database(self, section, packages, project, manifest, root, snapshot, name=None):
         self.step('stage database')
         self.databases[name] = {'public.customers': 30}
+        self.oids[name] = max(self.oids.values()) + 1
         return self.databases[name]
 
     def restore_volumes(self, section, project, manifest, root, snapshot, names=None):
@@ -462,6 +469,10 @@ class FakeHost:
 
     def psql(self, packages, project, database, sql, name='postgres', timeout=300):
         renames = re.findall(r'ALTER DATABASE "([^"]+)" RENAME TO "([^"]+)"', sql)
+        if sql.startswith('SELECT oid FROM pg_database'):
+            name = re.search(r"datname = '([^']+)'", sql).group(1)
+            self.step(f'identity {name}')
+            return str(self.oids.get(name, ''))
         if sql.startswith('SELECT datname FROM pg_database WHERE datname IN ('):
             self.step('list databases')
             asked = re.findall(r"'([^']+)'", sql.split('IN (', 1)[1])
@@ -470,20 +481,26 @@ class FakeHost:
             label = 'swap database' if 'restore' in renames[1][0] or not any('failed' in b for _, b in renames) else 'swap back'
             # "<label> committed": the server commits, then the client fails (a dropped exec session, a timeout).
             committed_then_lost = f'{label} committed' in self.fail
+            if label == 'swap back' and 'impostor' in self.fail:
+                # Someone replaced the previous copy with another database of the same name before the rename back.
+                self.oids[renames[1][0]] = max(self.oids.values()) + 1
             if not committed_then_lost:
                 self.step(label)
             assert not self.running, 'databases are only renamed while the application is stopped'
-            staged = dict(self.databases)
+            staged, oids = dict(self.databases), dict(self.oids)
             for old, new in renames:  # One transaction: all or nothing.
                 staged[new] = staged.pop(old)
-            self.databases = staged
+                oids[new] = oids.pop(old)
+            self.databases, self.oids = staged, oids
             for dropped in re.findall(r'DROP DATABASE IF EXISTS "([^"]+)"', sql):
                 self.databases.pop(dropped, None)
+                self.oids.pop(dropped, None)
             if committed_then_lost:
                 self.step(f'{label} committed')
             return ''
         for dropped in re.findall(r'DROP DATABASE IF EXISTS "([^"]+)"', sql):
             self.databases.pop(dropped, None)
+            self.oids.pop(dropped, None)
         if 'SELECT datname FROM pg_database' in sql:
             keep = re.search(r"datname <> '([^']+)'", sql).group(1)
             return '\n'.join(name for name in self.databases if name.startswith('crm_pre_') and name != keep)
@@ -493,6 +510,8 @@ class FakeHost:
         self.step(f'copy {source} -> {target}')
         assert not self.running, 'live volumes are only replaced while the application is stopped'
         self.volumes[target] = self.volumes[source]
+        if f'corrupt {target}' in self.fail and '-pre-' in source:
+            self.volumes[target] += ' (tampered)'  # The copy back "succeeds" but the bytes are wrong.
 
     def compose(self, packages, project, *args, **options):
         self.step(args[0])
@@ -503,14 +522,16 @@ class FakeHost:
         self.rendered.append(instance['activation'])
 
     def start(self, packages, project, manifest, wait=180):
+        self.running = True  # A failing start may still have started some services: it is a partial start.
         self.step('start')
-        self.running = True
 
     def mutate(self, *args, timeout):
         if args[:2] == ('volume', 'create'):
             self.volumes.setdefault(args[-1], '')
 
     def docker(self, *args, **options):
+        if args[:1] == ('ps',) and any('com.docker.compose.service=' in str(arg) for arg in args):
+            return b'c0ffee' if self.running else b''
         if args[:2] == ('volume', 'ls'):
             return ' '.join(name for name in self.volumes if '-restore-' in name or '-pre-' in name).encode()
         return b''
@@ -529,9 +550,12 @@ class StagedRestoreTests(unittest.TestCase):
 
     def restore(self, host, **changes):
         command = {**self.COMMAND, 'args': {**self.COMMAND['args'], **changes}}
-        agent = SimpleNamespace(policy=lambda: {'packages': {'root': '/srv', 'archive_image': 'b@sha256:' + '0' * 64}},
-                                work_dir=Path(tempfile.mkdtemp()))
-        self.addCleanup(__import__('shutil').rmtree, agent.work_dir, True)
+        root = Path(tempfile.mkdtemp())
+        (root / 'crm-x').mkdir()
+        self.section = {'root': str(root), 'archive_image': 'b@sha256:' + '0' * 64}
+        agent = SimpleNamespace(policy=lambda: {'packages': self.section}, work_dir=root / 'work')
+        agent.work_dir.mkdir()
+        self.addCleanup(__import__('shutil').rmtree, root, True)
         return backup_agent.restore_action(agent, command, {})
 
     def test_a_verified_restore_swaps_and_comes_back_staged_with_outbound_off(self):
@@ -616,8 +640,93 @@ class StagedRestoreTests(unittest.TestCase):
 
     def test_a_rollback_rename_that_failed_ends_for_review(self):
         host = FakeHost(self, fail={'start', 'swap back'})
-        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'renaming the database back'):
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'renaming the original database back did not happen'):
             self.restore(host)
+
+    # Fail-closed rollback (Codex review): nothing starts unless the original data is proven back -------------
+
+    SWAP_FAILS = 'copy crm-x_documents-restore-abcdef12 -> crm-x_documents'
+
+    def assert_blocked(self, host, message):
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, message):
+            self.restore(host)
+        self.assertNotIn('start', host.events, 'nothing may start when the rollback is not proven')
+        self.assertFalse(host.running)
+        self.assertEqual('staged', host.rendered[-1], 'the configuration left on disk keeps outbound delivery off')
+        state = instances.recovery_state(self.section, 'crm-x')
+        self.assertEqual('blocked', state['state'])
+        self.assertIn('expected', state)
+        return state
+
+    def test_rename_back_aborted_keeps_both_databases_and_never_starts(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS, 'swap back'})
+        self.assert_blocked(host, 'renaming the original database back did not happen')
+        self.assertEqual({'public.customers': 30}, host.databases['crm'], 'the restored copy is still live, and stopped')
+        self.assertEqual({'public.customers': 25}, host.databases['crm_pre_abcdef12'], 'the original is kept')
+        self.assertIn('crm-x_documents-pre-abcdef12', host.volumes)
+        self.assertIn('crm-x_documents-restore-abcdef12', host.volumes, 'recovery volumes are kept')
+
+    def test_database_identity_mismatch_blocks_even_with_matching_names(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS, 'impostor'})
+        self.assert_blocked(host, 'is not the original')
+        self.assertTrue(any(name.startswith('crm_failed_') for name in host.databases), 'the restored copy is kept')
+
+    def test_volume_rollback_failure_blocks(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS, 'copy crm-x_documents-pre-abcdef12 -> crm-x_documents'})
+        self.assert_blocked(host, 'copying the documents volume back failed')
+        self.assertNotIn('swap back', host.events, 'nothing further is attempted once a step failed')
+        self.assertEqual({'crm', 'crm_pre_abcdef12'}, set(host.databases))
+
+    def test_volume_checksum_mismatch_blocks(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS, 'corrupt crm-x_documents'})
+        self.assert_blocked(host, 'documents volume differs from before the restore')
+
+    def test_partial_restart_is_stopped_verified_and_blocked(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS, 'start'})
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'restarting the application failed after the data was verified'):
+            self.restore(host)
+        started = host.events.index('start')
+        for check in ('identity crm', 'counts crm'):
+            self.assertLess(max(i for i, event in enumerate(host.events) if event == check), started,
+                            f'{check} must be verified before anything starts')
+        self.assertEqual(['start'], [event for event in host.events if event == 'start'], 'started once, never retried')
+        self.assertEqual('stop', host.events[-1], 'stopped again after the partial start')
+        self.assertFalse(host.running)
+        self.assertEqual('blocked', instances.recovery_state(self.section, 'crm-x')['state'])
+
+    def test_a_blocked_recovery_survives_a_restart_and_refuses_conflicting_actions(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS, 'swap back'})
+        self.assert_blocked(host, 'did not happen')
+        # Nothing in memory carries over: the file on disk is what an agent sees after a restart.
+        for action in ('start', 'restart', 'resume', 'go-live', 'upgrade', 'configure', 'route', 'restore-offsite',
+                       'backup-offsite', 'teardown', 'redeploy', 'job'):
+            with self.subTest(action), self.assertRaisesRegex(runtime.OutcomeUnknown, 'blocked for recovery'):
+                instances.guard_recovery(self.section, 'crm-x', action)
+        for action in ('logs', 'restore-test', 'health-check', 'dns-check'):
+            instances.guard_recovery(self.section, 'crm-x', action)
+        (Path(self.section['root']) / 'crm-x' / 'recovery.json').write_text('not json')
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'unreadable'):
+            instances.guard_recovery(self.section, 'crm-x', 'start')
+
+    def test_a_verified_rollback_restarts_only_after_identity_counts_and_checksums(self):
+        host = FakeHost(self, fail={self.SWAP_FAILS})
+        with self.assertRaisesRegex(ControlError, 'rolled back; the data is as it was before'):
+            self.restore(host)
+        started = host.events.index('start')
+        self.assertLess(host.events.index('swap back'), started)
+        self.assertLess(max(i for i, event in enumerate(host.events) if event == 'identity crm'), started)
+        self.assertLess(max(i for i, event in enumerate(host.events) if event == 'counts crm'), started)
+        self.assertIsNone(instances.recovery_state(self.section, 'crm-x'), 'a proven rollback clears the state')
+        self.assertEqual('active', host.rendered[-1])
+
+    def test_an_interrupted_restore_leaves_the_project_blocked(self):
+        host = FakeHost(self)
+        with patch.object(backup_agent, 'copy_volume', side_effect=KeyboardInterrupt):  # The agent dies mid-swap.
+            with self.assertRaises(KeyboardInterrupt):
+                self.restore(host)
+        self.assertEqual('in progress', instances.recovery_state(self.section, 'crm-x')['state'])
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'interrupted'):
+            instances.guard_recovery(self.section, 'crm-x', 'start')
 
     def test_outbound_that_cannot_be_confirmed_off_is_rolled_back(self):
         host = FakeHost(self)
@@ -660,3 +769,49 @@ class SchemaTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class UpgradeFailClosedTests(unittest.TestCase):
+    """An update that fails after its migration started must not restart the previous version on that database."""
+
+    def run_upgrade(self, migrate_fails=False, start_fails=False):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__('shutil').rmtree, root, True)
+        (root / 'crm-x').mkdir()
+        section = {'root': str(root), 'registries': ['localhost:5000/']}
+        current = {'name': 'reference-crm', 'version': '1.0.0', 'database': {'name': 'crm'}, 'services': {'web': {}},
+                   'branding': {}, 'modules': {}, 'public': {'roles': ['app']}}
+        events = []
+
+        def start(section, project, manifest, wait=180):
+            events.append(('start', manifest['version']))
+            if start_fails and manifest['version'] == '2.0.0':
+                raise ControlError('the new version did not become healthy')
+        patches = [patch('instances.load', return_value=(root / 'crm-x', current, {'profile': 'production', 'project': 'crm-x'}, {})),
+                   patch('package.validate', side_effect=lambda manifest: manifest),
+                   patch('package.digest', side_effect=lambda manifest: manifest['version']),
+                   patch('package.check_instance', side_effect=lambda manifest, instance: instance),
+                   patch('instances.ensure_images'), patch('instances.render_files'), patch('instances.compose'),
+                   patch('instances.run_job', side_effect=lambda *a, **k: {'ok': not migrate_fails}),
+                   patch('instances.start', side_effect=start), patch('instances.app_running', return_value=[]),
+                   patch('instances.remember'), patch('instances.fingerprint')]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        agent = SimpleNamespace(policy=lambda: {'packages': section})
+        command = {'project': 'crm-x', 'job': 'j' * 32, 'args': {'manifest': {**current, 'version': '2.0.0'}}}
+        return section, events, lambda: instances.upgrade(agent, command, {})
+
+    def test_failure_after_the_migration_blocks_instead_of_restarting_the_old_version(self):
+        section, events, run = self.run_upgrade(migrate_fails=True)
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'after its migration started'):
+            run()
+        self.assertEqual([], events, 'neither version is started')
+        self.assertEqual('blocked', instances.recovery_state(section, 'crm-x')['state'])
+
+    def test_unhealthy_new_version_after_migration_blocks(self):
+        section, events, run = self.run_upgrade(start_fails=True)
+        with self.assertRaises(runtime.OutcomeUnknown):
+            run()
+        self.assertEqual([('start', '2.0.0')], events, 'the previous version is never started on the migrated database')
+        self.assertEqual('blocked', instances.recovery_state(section, 'crm-x')['state'])

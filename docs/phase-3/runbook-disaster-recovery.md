@@ -87,6 +87,37 @@ that, the job ends as **needs review** and the previous copies are kept for you.
 The previous database (`<name>_pre_<job>`) and volumes (`<volume>-pre-<job>`) from the latest restore are kept
 for a manual rollback. The next restore replaces them, and removing the CRM removes them.
 
+## Blocked recovery
+
+A restore, or an update whose migration had started, that cannot prove the instance is back in a known state ends
+as **needs review** and leaves `recovery.json` in the project's directory on the server
+(`<packages root>/<project>/recovery.json`). Until that file is removed:
+
+- the application services stay stopped; only the database runs;
+- the configuration on disk has outbound delivery off and the activation staged;
+- every database copy and recovery volume is kept: the live name, `<db>_pre_<job>` (the original before the restore),
+  `<db>_failed_<job>` or `<db>_restore_<job>` (the restored copy), and the `-pre-` and `-restore-` volumes;
+- the agent refuses every action on the project except logs, DNS and health checks and isolated restore tests,
+  across restarts.
+
+`recovery.json` records which copies exist and what the original looked like before the swap: the database OID, every
+table's row count and every volume's digest.
+
+To resolve:
+
+1. Read `recovery.json` (`problems`, `cause`, `databases`, `volumes`, `expected`).
+2. Find the original database by identity, not by name. Run `SELECT oid, datname FROM pg_database;` as the database
+   user. The original has `expected.original_oid`. If it is not under the live name, rename the live database aside
+   and the original back in one transaction, with the application stopped.
+3. Compare each live volume's digest with `expected.digests`. Copy the `-pre-` volume back where it differs.
+4. Check the row counts against `expected.counts`. Do not continue until the database, its counts and every volume
+   match. If they cannot be made to match, restore from a recovery point instead.
+5. Remove `recovery.json`, acknowledge the job in Deploy, then go live (or resume) from Deploy.
+6. Drop the copies you no longer need. Deploy never drops them while a project is blocked.
+
+The backup acceptance (`ops/verify-backups.py`, "Fail-closed rollback") runs this procedure after each failure it
+injects.
+
 ## Scenario: the NAS is lost, or its backups are encrypted by ransomware
 
 - **Ransomware or a deleted repository:** restore the `repositories` folder (or one account's folder) from

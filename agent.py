@@ -395,6 +395,10 @@ class Agent:
             try:
                 policy = self.policy()
                 rule = permitted(policy, command['project'], command['action'])
+                if policy.get('packages') and command['action'] != 'provision':
+                    import instances
+                    # A blocked recovery survives restarts: only read-only actions reach the project until an operator clears it.
+                    instances.guard_recovery(policy['packages'], command['project'], command['action'])
                 if command['args'].get('recovery_point'):
                     import backup_agent
                     # A recovery point first; if it cannot be taken, the change does not happen.

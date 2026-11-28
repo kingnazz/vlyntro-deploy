@@ -45,6 +45,17 @@ or re-rendered form contains it (`ConnectionTests`, `test_a_rejected_provider_to
 | A failed update leaves the application down | The previous files are put back and started; otherwise the job needs review | Agent `upgrade` |
 | New agent actions on existing servers | Each server's root-owned policy must list them; the agent validates prefixes and the health address | `instances.check_section` |
 
+## Fail-closed recovery (independent review finding)
+
+| Threat | Control | Test |
+| --- | --- | --- |
+| A rollback restarts on the restored data after the rename back aborted | Nothing is rendered active or started until the original database OID, its row counts and every volume digest are verified | `test_rename_back_aborted_keeps_both_databases_and_never_starts`; real PostgreSQL case 1 |
+| A different database carries the original name and counts | Identity is the database OID, which a rename keeps and a copy never has | `test_database_identity_mismatch_blocks_even_with_matching_names`; case 2 (a copy with identical rows) |
+| A volume could not be put back, or came back different | The project blocks at the first failed copy or digest; nothing further runs | Cases 3 and 4 |
+| A restart partly succeeds | Whatever started is stopped again and shown stopped, then the project blocks | Case 5 |
+| An agent restart, a retry or another action runs over an unresolved recovery | `recovery.json` is written before anything live changes, and the agent refuses all but read-only actions while it exists | `test_a_blocked_recovery_survives_a_restart_and_refuses_conflicting_actions`; case 6 (restarted agent refuses a backup and a resume) |
+| An update restarts the old version on a migrated database | After the migration starts, a failure stops the application and blocks it instead | `UpgradeFailClosedTests` |
+
 ## Residual risks
 
 - **Cloudflare tokens can usually do more than create records.** Scope each token to one zone with DNS edit; Deploy

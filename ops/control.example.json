@@ -1,0 +1,18 @@
+{
+  "projects": {
+    "caddy": {"environment": "protected", "service": "caddy"},
+    "vlyntro-crm": {"environment": "protected", "service": "app"},
+    "summitcrm": {"environment": "protected", "service": "app"},
+    "sandbox-example": {
+      "environment": "development",
+      "service": "app",
+      "files": ["/opt/vlyntro/sandbox-example/compose.yaml"],
+      "compose_sha256": "REPLACE_WITH_RESOLVED_CONFIG_DIGEST",
+      "actions": ["start", "stop", "restart", "redeploy", "backup", "archive", "restore"],
+      "logs": false,
+      "database_service": "db",
+      "volumes": ["sandbox-example_uploads"],
+      "archive_image": "busybox@sha256:REPLACE_WITH_REVIEWED_LOCAL_IMAGE_DIGEST"
+    }
+  }
+}

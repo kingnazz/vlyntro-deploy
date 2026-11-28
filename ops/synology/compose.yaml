@@ -1,0 +1,28 @@
+# Container Manager project for the Synology NAS (Container Manager > Project > Create, path set to the
+# folder holding this file). See docs/phase-4/runbook-synology.md before starting it.
+name: vlyntro-backup
+services:
+  backup-server:
+    image: ${BACKUP_SERVER_IMAGE:?Set BACKUP_SERVER_IMAGE to the digest-pinned image from CI}
+    restart: unless-stopped
+    # Published on the NAS's Tailscale address only; the DSM firewall blocks every other source.
+    ports:
+      - "${TAILSCALE_IP:?Set TAILSCALE_IP to the NAS's Tailscale IPv4 address}:8000:8000"
+      - "${TAILSCALE_IP}:8001:8001"
+      - "${TAILSCALE_IP}:8002:8002"
+    volumes:
+      - ${BACKUP_SHARE:-/volume1/vlyntro-backups}/repositories:/data
+      - ${BACKUP_SHARE:-/volume1/vlyntro-backups}/config:/config
+      # The pinned controller key is read-only, outside the folder the server itself writes to.
+      - ${BACKUP_SHARE:-/volume1/vlyntro-backups}/trust:/trust:ro
+      - ${CERT_DIR:-/volume1/vlyntro-backups/tls}:/tls:ro
+    command: ["--config", "/config", "--data", "/data", "--tls-cert", "/tls/server.crt", "--tls-key", "/tls/server.key"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 256
+    logging:
+      options: {max-size: "10m", max-file: "3"}

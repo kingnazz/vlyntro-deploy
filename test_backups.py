@@ -20,6 +20,7 @@ import backups
 import lifecycle
 import notify
 import protocol
+import runtime
 import schema
 from control import ControlError
 from testkit import harness
@@ -461,13 +462,26 @@ class FakeHost:
 
     def psql(self, packages, project, database, sql, name='postgres', timeout=300):
         renames = re.findall(r'ALTER DATABASE "([^"]+)" RENAME TO "([^"]+)"', sql)
+        if sql.startswith('SELECT datname FROM pg_database WHERE datname IN ('):
+            self.step('list databases')
+            asked = re.findall(r"'([^']+)'", sql.split('IN (', 1)[1])
+            return '\n'.join(name for name in asked if name in self.databases)
         if renames:
-            self.step('swap database' if 'restore' in renames[1][0] or not any('failed' in b for _, b in renames) else 'swap back')
+            label = 'swap database' if 'restore' in renames[1][0] or not any('failed' in b for _, b in renames) else 'swap back'
+            # "<label> committed": the server commits, then the client fails (a dropped exec session, a timeout).
+            committed_then_lost = f'{label} committed' in self.fail
+            if not committed_then_lost:
+                self.step(label)
             assert not self.running, 'databases are only renamed while the application is stopped'
             staged = dict(self.databases)
             for old, new in renames:  # One transaction: all or nothing.
                 staged[new] = staged.pop(old)
             self.databases = staged
+            for dropped in re.findall(r'DROP DATABASE IF EXISTS "([^"]+)"', sql):
+                self.databases.pop(dropped, None)
+            if committed_then_lost:
+                self.step(f'{label} committed')
+            return ''
         for dropped in re.findall(r'DROP DATABASE IF EXISTS "([^"]+)"', sql):
             self.databases.pop(dropped, None)
         if 'SELECT datname FROM pg_database' in sql:
@@ -564,6 +578,46 @@ class StagedRestoreTests(unittest.TestCase):
                 self.assertTrue(host.running)
                 self.assertFalse([name for name in host.volumes if 'abcdef12' in name], 'no staging or aside copies are left')
                 self.assertFalse([name for name in host.databases if 'abcdef12' in name or 'failed' in name])
+
+    def test_a_swap_that_committed_before_psql_failed_is_rolled_back_and_proved(self):
+        """Release blocker: psql failing after the server committed the rename must not be read as 'not committed'."""
+        host = FakeHost(self, fail={'swap database committed'})
+        with self.assertRaisesRegex(ControlError, 'rolled back; the data is as it was before'):
+            self.restore(host)
+        self.assertIn('swap back', host.events, 'the committed swap is renamed back')
+        self.assertEqual(host.databases['crm'], {'public.customers': 25}, 'the live database is the original again')
+        self.assertFalse([name for name in host.databases if name != 'crm'], 'no staging, previous or failed copy is left')
+        self.assertEqual(host.rendered[-1], 'active')
+        self.assertTrue(host.running)
+
+    def test_a_swap_that_did_not_commit_is_rolled_back_without_renaming(self):
+        host = FakeHost(self, fail={'swap database'})
+        with self.assertRaisesRegex(ControlError, 'rolled back; the data is as it was before'):
+            self.restore(host)
+        self.assertNotIn('swap back', host.events)
+        self.assertEqual(host.databases, {'crm': {'public.customers': 25}})
+        self.assertTrue(host.running)
+
+    def test_a_swap_whose_outcome_cannot_be_read_stops_for_review_and_keeps_every_copy(self):
+        host = FakeHost(self, fail={'swap database committed', 'list databases'})
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'may or may not have committed'):
+            self.restore(host)
+        self.assertFalse(host.running, 'the application stays stopped until someone looks')
+        self.assertNotIn('swap back', host.events, 'nothing touches the databases')
+        self.assertEqual(host.databases, {'crm': {'public.customers': 30}, 'crm_pre_abcdef12': {'public.customers': 25}},
+                         'both copies are kept')
+        self.assertEqual(host.volumes['crm-x_documents'], 'contract v2', 'the live volume was not replaced')
+
+    def test_a_rollback_rename_that_committed_before_psql_failed_is_not_reported_as_unknown(self):
+        host = FakeHost(self, fail={'start', 'swap back committed'})
+        with self.assertRaisesRegex(ControlError, 'rolled back; the data is as it was before'):
+            self.restore(host)
+        self.assertEqual(host.databases['crm'], {'public.customers': 25})
+
+    def test_a_rollback_rename_that_failed_ends_for_review(self):
+        host = FakeHost(self, fail={'start', 'swap back'})
+        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'renaming the database back'):
+            self.restore(host)
 
     def test_outbound_that_cannot_be_confirmed_off_is_rolled_back(self):
         host = FakeHost(self)

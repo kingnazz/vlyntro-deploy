@@ -348,6 +348,27 @@ def outbound_suppressed(packages, project, manifest):
     return not singletons_running(packages, project, manifest)
 
 
+def rename_outcome(packages, project, database, before, after):
+    """Decide from pg_database whether a two-name rename transaction committed, never from the client's exit.
+
+    ``before`` are the names that exist only if it did not commit, ``after`` those that exist only if it did. psql
+    can fail after the server committed (the exec session dies, the client times out), so its error alone says
+    nothing. Returns 'committed', 'not committed' or 'unknown'.
+    """
+    names = sorted({*before, *after})
+    try:
+        found = set(psql(packages, project, database,
+                         'SELECT datname FROM pg_database WHERE datname IN (' + ', '.join(f"'{name}'" for name in names) + ');',
+                         timeout=60).split())
+    except ControlError:
+        return 'unknown'
+    if set(after) <= found and not (set(before) - set(after)) & found:
+        return 'committed'
+    if set(before) <= found and not (set(after) - set(before)) & found:
+        return 'not committed'
+    return 'unknown'
+
+
 def restore_action(agent, command, rule):
     """Replace an instance's data with a recovery point without risking the live copy.
 
@@ -410,10 +431,21 @@ def restore_action(agent, command, rule):
         before_digests.update({volume: volume_digest(packages, name) for volume, name in live_volumes.items()})
         instances.render_files(agent, packages, project, manifest, staged_instance, generated)
         if database:
-            psql(packages, project, database,
-                 f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{staging_name}') "
-                 f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{previous_name}\";\n"
-                 f"ALTER DATABASE \"{staging_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n")
+            try:
+                psql(packages, project, database,
+                     f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{staging_name}') "
+                     f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{previous_name}\";\n"
+                     f"ALTER DATABASE \"{staging_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n")
+            except ControlError as error:
+                outcome = rename_outcome(packages, project, database, [live_name, staging_name], [live_name, previous_name])
+                if outcome == 'committed':
+                    done['database'] = True  # The swap happened: the rollback must rename it back and prove the counts.
+                elif outcome == 'unknown':
+                    done['uncertain'] = True
+                    raise runtime.OutcomeUnknown(
+                        f'The database swap may or may not have committed ({error}). The application is stopped and every copy '
+                        f'is kept: {live_name}, {staging_name}, {previous_name}. Check which one is live before retrying.') from error
+                raise
             done['database'] = True
         for volume, name in live_volumes.items():
             runtime.mutate('volume', 'create', '--label', f'vlyntro.restore-of={project}', previous[volume], timeout=30)
@@ -426,6 +458,8 @@ def restore_action(agent, command, rule):
         if not outbound_suppressed(packages, project, manifest):
             raise ControlError('Outbound delivery could not be confirmed off after the restore')
     except Exception as error:
+        if done.get('uncertain'):
+            raise  # Nothing may touch the databases or restart the application until an operator has looked.
         try:
             rollback(agent, packages, project, manifest, instance, generated, database, live_name, previous_name, live_volumes,
                      previous, done, before_counts, before_digests, error)
@@ -479,7 +513,9 @@ def rollback(agent, packages, project, manifest, instance, generated, database, 
                  f"ALTER DATABASE \"{previous_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n"
                  f"DROP DATABASE IF EXISTS \"{live_name[:40]}_failed\" WITH (FORCE);\n")
         except ControlError:
-            problems.append('renaming the database back')
+            # Judged from pg_database: the client can fail after the rename committed.
+            if rename_outcome(packages, project, database, [live_name, previous_name], [live_name]) != 'committed':
+                problems.append('renaming the database back')
     if database and done['database']:
         try:
             if table_counts(packages, project, database, live_name) != before_counts:

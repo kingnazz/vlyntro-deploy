@@ -38,9 +38,12 @@ from control import ControlError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-AGENT_FILES = ('agent.py', 'backup_agent.py', 'collect_host.py', 'control.py', 'instances.py', 'package.py', 'protocol.py', 'relay.py',
-               'resources.py', 'runtime.py', 'vault.py')
-STEPS = ('packages', 'docker', 'accounts', 'proxy', 'agent', 'service', 'firewall', 'ssh')
+AGENT_FILES = ('agent.py', 'backup_agent.py', 'collect_host.py', 'control.py', 'instances.py', 'package.py', 'protocol.py', 'recovery.py',
+               'relay.py', 'resources.py', 'runtime.py', 'vault.py')
+STEPS = ('packages', 'docker', 'accounts', 'proxy', 'agent', 'service', 'firewall', 'ssh', 'hostkeys')
+# hostkeys runs only for servers bought through a provider: their first host key travelled in cloud-init user data,
+# which the provider's metadata service keeps readable on the server, so the bootstrap replaces it at the end.
+DEFAULT_STEPS = STEPS[:-1]
 FINGERPRINT = re.compile(r'SHA256:[A-Za-z0-9+/]{43}')
 ADDRESS = re.compile(r'[0-9a-fA-F:.]{3,45}')
 ROOT = Path(__file__).resolve().parent
@@ -94,10 +97,11 @@ def policy_for(server, settings):
     root = settings['root']
     backup = {'backup': settings['backup']} if settings.get('backup') else {}
     return {**backup, 'server': server, 'operations': True, 'shared_networks': ['vlyntro-proxy'], 'projects': {},
-            'packages': {'root': f'{root}/projects', 'prefixes': ['demo-', 'crm-'], 'registries': settings['registries'],
+            'packages': {'root': f'{root}/projects', 'prefixes': ['demo-', 'crm-', 'dev-', 'site-', 'app-'],
+                         'registries': settings['registries'],
                          'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'teardown',
                                      'transfer-out', 'transfer-in', 'dns-check', 'resources', 'logs',
-                                     'backup-offsite', 'restore-test', 'restore-offsite'],
+                                     'backup-offsite', 'restore-test', 'restore-offsite', 'configure', 'upgrade', 'health-check'],
                          'caddy': {'container': 'vlyntro-caddy', 'sites': f'{root}/caddy/sites'},
                          'archive_image': settings['archive_image'], 'max_projects': settings['max_projects']}}
 
@@ -246,6 +250,13 @@ if has ssh; then
   done
   echo VLYNTRO-SSH-VERIFIED
 fi
+if has hostkeys; then
+  step hostkeys
+  rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+  ssh-keygen -A
+  if command -v systemctl >/dev/null; then systemctl reload ssh 2>/dev/null || systemctl reload sshd; fi
+  echo VLYNTRO-HOSTKEYS-REPLACED
+fi
 echo VLYNTRO-BOOTSTRAP-OK
 '''
 
@@ -256,7 +267,7 @@ def settings(executor):
     saved = json.loads(row[0]) if row else {}
     return {'root': '/srv/vlyntro', 'registries': ['ghcr.io/kingnazz/'], 'archive_image': lifecycle_default_archive(),
             'caddy_image': CADDY_IMAGE, 'max_projects': 25, 'acme_email': 'ops@vlyntro.com',
-            'controller_url': 'https://agents.vlyntro.com', 'steps': list(STEPS), **saved}
+            'controller_url': 'https://agents.vlyntro.com', 'steps': list(DEFAULT_STEPS), **saved}
 
 
 def lifecycle_default_archive():
@@ -391,12 +402,14 @@ def bootstrap(executor, job):
     if backups.configured(executor):
         config = {**config, 'backup': backups.agent_section(executor)}  # Written into the root-owned policy.
     code = executor.fleet.issue_code(job['actor'], server)
-    text = script(server, code['code'], config, code['controller_fingerprint'], config['controller_url'], config['steps'])
+    steps = [step for step in config['steps'] if step != 'hostkeys'] + (['hostkeys'] if record['method'] == 'provider' else [])
+    text = script(server, code['code'], config, code['controller_fingerprint'], config['controller_url'], steps)
     stdout, stderr, finished = ssh_session(executor, server, record, text)
     steps = [line.split()[1] for line in stdout.splitlines() if line.startswith('VLYNTRO-STEP ')]
     removed = 'VLYNTRO-KEY-REMOVED' in stdout.splitlines()
-    verified = 'ssh' not in config['steps'] or 'VLYNTRO-SSH-VERIFIED' in stdout.splitlines()
-    ok = finished and removed and verified and 'VLYNTRO-BOOTSTRAP-OK' in stdout.splitlines()
+    verified = 'ssh' not in steps or 'VLYNTRO-SSH-VERIFIED' in stdout.splitlines()
+    replaced = 'hostkeys' not in steps or 'VLYNTRO-HOSTKEYS-REPLACED' in stdout.splitlines()
+    ok = finished and removed and verified and replaced and 'VLYNTRO-BOOTSTRAP-OK' in stdout.splitlines()
     with executor.store.connection(write=True) as db:
         db.execute('UPDATE onboarding SET steps=?, updated=? WHERE server=?', (json.dumps([{'completed': steps}]), now(), server))
         settle_key(executor, db, job['actor'], server, removed, 'bootstrapped' if ok else 'bootstrap failed', ', '.join(steps))
@@ -502,7 +515,7 @@ def save_settings(executor, actor, request):
             raise ControlError('Registries are image prefixes such as ghcr.io/kingnazz/')
     steps = request.get('steps')
     if isinstance(steps, str) and steps:
-        update['steps'] = [item for item in steps.split() if item in STEPS]
+        update['steps'] = [item for item in steps.split() if item in DEFAULT_STEPS]
     with executor.store.connection(write=True) as db:
         db.execute("INSERT OR REPLACE INTO settings VALUES ('onboarding', ?)", (json.dumps({**current, **update}),))
         lifecycle.audit(executor, db, actor, 'controller', 'onboarding', 'setting', 'updated', ', '.join(sorted(update)))

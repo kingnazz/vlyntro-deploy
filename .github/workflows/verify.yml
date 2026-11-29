@@ -116,6 +116,9 @@ jobs:
         run: docker build --quiet --tag vlyntro-deploy:ci .
       - name: Demo, sale, VPS bootstrap over SSH and promotion on disposable containers
         run: ops/docker-netns.sh "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-demo-to-production.py
+      - name: Deploy, update, roll back and archive applications on disposable containers
+        if: ${{ !cancelled() }}
+        run: ops/docker-netns.sh "$RUNNER_TEMP/deploy-venv/bin/python" ops/verify-applications.py
 
   backups:
     name: Backup and disaster recovery acceptance

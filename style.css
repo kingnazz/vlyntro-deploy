@@ -266,7 +266,7 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .wizard { display: grid; gap: 22px; max-width: 760px; }
 .app fieldset { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 18px 20px 20px; margin: 0; display: grid; gap: 14px; }
 .app legend { font-weight: 750; font-size: 16px; padding: 0 6px; letter-spacing: -.015em; }
-.app .field { display: grid; gap: 5px; min-width: 0; }
+.app .field { display: grid; gap: 5px; min-width: 0; align-content: start; }
 .app .field-label { font-size: 13px; font-weight: 700; }
 .app .hint { font-size: 12.5px; color: var(--muted); font-weight: 450; }
 .app input, .app select, .app textarea { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--field-line); border-radius: 10px; padding: 9px 11px; min-height: 42px; width: 100%; min-width: 0; }
@@ -524,13 +524,14 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
   .app .rail { position: static; z-index: 3; min-height: 0; flex-direction: row; align-items: center; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; border-right: 0; border-bottom: 1px solid var(--line); background: rgba(242, 236, 226, .96); }
   .app .rail-nav, .app .identity { display: none; }
   .app .page { padding: 22px 16px calc(96px + env(safe-area-inset-bottom)); }
-  .app .tabs { display: grid; grid-template-columns: repeat(4, 1fr); position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; background: rgba(255, 253, 249, .97); border-top: 1px solid var(--line); padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); }
+  .app .tabs { display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; background: rgba(255, 253, 249, .97); border-top: 1px solid var(--line); padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); }
   .app .tabs a { display: grid; justify-items: center; gap: 4px; padding: 6px 0; text-decoration: none; font-size: 11.5px; font-weight: 650; color: var(--muted); min-height: 44px; }
   .app .tabs a[aria-current] { color: var(--ink); font-weight: 780; }
   .app .tab-icon { width: 20px; height: 20px; border: 2px solid currentColor; border-radius: 6px; position: relative; }
   .app .tabs a[aria-current] .tab-icon { background: var(--here); border-color: var(--ink); }
   .app .tab-customers { border-radius: 50%; }
   .app .tab-servers { border-radius: 3px; height: 16px; margin-top: 2px; }
+  .app .tab-applications { border-radius: 4px; box-shadow: inset 0 -6px 0 -4px currentColor; }
   .app .tab-more { border: 0; }
   .app .tab-more::before { content: ""; position: absolute; left: 2px; right: 2px; top: 4px; height: 2px; background: currentColor; box-shadow: 0 5px 0 currentColor, 0 10px 0 currentColor; }
   .app .tabs a[aria-current] .tab-more { background: none; }
@@ -561,3 +562,79 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
   .app .stop-current .stop-body { padding: 14px; }
 }
 @media (prefers-reduced-motion: reduce) { .app * { transition: none !important; } }
+
+/* ===================================================================
+   Phase 5: adding servers, purchases, providers and hosting figures.
+   =================================================================== */
+.app .hero .actions { margin-top: 18px; }
+.app .choices-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.app .choice-card { display: grid; gap: 6px; align-content: start; padding: 20px 22px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--card); text-decoration: none; transition: border-color .15s ease, transform .15s ease; touch-action: manipulation; }
+.app .choice-card strong { font-size: 17px; letter-spacing: -.015em; }
+.app .choice-card span { color: var(--muted); }
+@media (hover: hover) { .app a.choice-card:hover { border-color: var(--line-strong); } }
+.app a.choice-card:active { transform: scale(.99); }
+.app .choice-card.is-disabled { background: none; border-style: dashed; }
+.app .plans { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
+.app .plans legend { font-size: 13px; font-weight: 700; padding: 0; margin-bottom: 6px; }
+.app .plan-option { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--paper); cursor: pointer; touch-action: manipulation; }
+.app .plan-option:has(input:checked) { border-color: var(--ink); background: var(--card); }
+.app .plan-option input { width: 20px; min-height: 20px; height: 20px; accent-color: var(--ink); margin: 0; }
+.app .plan-body { display: grid; gap: 1px; min-width: 0; }
+.app .plan-body span { font-size: 13px; color: var(--muted); }
+.app .plan-price { font-weight: 760; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.app .plan-price small { display: inline; font-weight: 600; color: var(--muted); margin-left: 2px; }
+.app .filter-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 0 0 18px; }
+.app .filter-form .field { min-width: 200px; }
+.app .notice-warning { background: var(--warn-tint); color: #5c3d06; font-weight: 600; }
+.app .notice-warning p { color: inherit; margin: 0; }
+.app .connections { list-style: none; padding: 0; margin: 0 0 12px; border-top: 1px solid var(--line); }
+.app .connection { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; padding: 14px 4px; border-bottom: 1px solid var(--line); align-items: center; }
+.app .connection > div:first-child { display: grid; gap: 2px; }
+.app .connection-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
+.app .connection-actions details { flex: 0 1 auto; }
+.app .connection-actions details[open] { flex-basis: 100%; }
+.app .figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.app .figure { display: grid; gap: 2px; padding: 14px 0; border-top: 1px solid var(--line); }
+.app .figure-label { font-size: 12.5px; font-weight: 700; color: var(--muted); }
+.app .figure strong { font-size: 24px; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.app .overdue { color: var(--bad); font-weight: 700; }
+.app details > summary { cursor: pointer; font-weight: 700; color: var(--coral-ink); padding: 10px 0; min-height: 44px; }
+.app .panel h3 { font-size: 15px; font-weight: 750; margin: 18px 0 8px; }
+@media (prefers-reduced-motion: reduce) { .app .choice-card { transition: none; } }
+@media (max-width: 760px) {
+  .app .choices-grid, .app .figures { grid-template-columns: 1fr; }
+  .app .plan-option { grid-template-columns: auto minmax(0, 1fr); }
+  .app .plan-price { grid-column: 2; }
+}
+.app .plain-list a { display: grid; gap: 2px; text-decoration: none; }
+.app .plain-list a span { color: var(--muted); font-size: 13.5px; }
+.app .list-head { font-size: 20px; letter-spacing: -.025em; font-weight: 740; margin: 0 0 12px; }
+.app details.band > summary { font-size: 15px; }
+.app .apps { list-style: none; padding: 0; margin: 0 0 8px; border-top: 1px solid var(--line); }
+.app .app-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto; gap: 6px 18px; align-items: center;
+  padding: 14px 4px; border-bottom: 1px solid var(--line); }
+.app .app-name { display: grid; gap: 2px; text-decoration: none; min-width: 0; }
+.app .app-name span { color: var(--muted); font-size: 13.5px; overflow-wrap: anywhere; }
+.app .app-meta { color: var(--muted); font-size: 13.5px; }
+.app .app-state { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.app .deploy-steps { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 10px; }
+.app .deploy-steps .step { display: grid; grid-template-columns: 14px minmax(0, 9rem) auto minmax(0, 1fr); gap: 4px 12px; align-items: center; justify-items: start; }
+.app .deploy-steps .step .mark { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line-strong); background: var(--card); }
+.app .deploy-steps .step.done .mark { background: var(--good); border-color: var(--good); }
+.app .deploy-steps .step.current .mark { background: var(--here); border-color: var(--ink); }
+.app .deploy-steps .step .name { font-weight: 700; }
+.app .deploy-steps .muted { font-size: 13.5px; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .app .app-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .app .app-meta { grid-column: 1; grid-row: 2; }
+  .app .app-state { grid-column: 2; grid-row: 1 / span 2; }
+  .app .deploy-steps .step { grid-template-columns: 14px minmax(0, 1fr) auto; }
+  .app .deploy-steps .muted { grid-column: 2 / -1; }
+}
+.app .plain-list > li > div { display: grid; gap: 2px; min-width: 0; }
+.app .jump { list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.app .jump a { color: var(--coral-ink); font-weight: 650; text-underline-offset: .18em; display: inline-block; padding: 8px 0; }
+.app .choices-grid + .muted { margin-top: 16px; }
+.app .facts-band { border-block: 1px solid var(--line); padding: 14px 0; margin: 0 0 8px; }

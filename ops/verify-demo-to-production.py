@@ -55,7 +55,8 @@ def docker_socket():
 
 # Fixed names these acceptance tests create. A cancelled CI job is killed before its cleanup runs, and the worker's
 # daemon outlives the job, so the next run first removes whatever an interrupted run left behind.
-TEST_PROJECTS = ('demo-northwind-glass', 'crm-northwind-glass', 'vlyntro-caddy', 'crm-alpha', 'crm-beta')
+TEST_PROJECTS = ('demo-northwind-glass', 'crm-northwind-glass', 'vlyntro-caddy', 'crm-alpha', 'crm-beta', 'dev-alpha-copy',
+                 'site-harbor', 'dev-northwind', 'dev-northwind-copy')
 TEST_CONTAINERS = ('vlyntro-e2e-', 'vlyntro-nas-', 'vlyntro-restore-test-', 'vlyntro-restic-', 'vlyntro-test-registry')
 TEST_NETWORKS = ('vlyntro-edge-', 'vlyntro-backup-')
 
@@ -68,6 +69,9 @@ def sweep_previous_runs():
     if ids:
         sh('docker', 'rm', '-f', '-v', *sorted(ids), check=False)
     volumes = {item for flags in projects for item in sh('docker', 'volume', 'ls', '-q', *flags).split()}
+    # Copies a restore keeps beside a test project (previous data, or staged data an uncertain swap left for review).
+    volumes |= {item for project in TEST_PROJECTS
+                for item in sh('docker', 'volume', 'ls', '-q', '--filter', f'label=vlyntro.restore-of={project}').split()}
     if volumes:
         sh('docker', 'volume', 'rm', '-f', *sorted(volumes), check=False)
     networks = {item for flags in projects for item in sh('docker', 'network', 'ls', '-q', *flags).split()}

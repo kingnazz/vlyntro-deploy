@@ -1,0 +1,20 @@
+{
+  "schema": "vlyntro.package/v1",
+  "category": "website",
+  "name": "vlyntro-website",
+  "title": "Vlyntro website",
+  "version": "1.0.0",
+  "description": "Template for a customer website: one static or server-rendered web service, no database. The site's own CI builds the image and publishes this file with its digest.",
+  "source": {"repository": "kingnazz/customer-website", "revision": "0000000000000000000000000000000000000000"},
+  "images": {"site": "ghcr.io/kingnazz/customer-website@sha256:0000000000000000000000000000000000000000000000000000000000000000"},
+  "public": {"service": "web", "roles": ["site"], "primary": "site"},
+  "services": {
+    "web": {"image": "site", "port": 8080, "health": "/health", "read_only": true, "tmpfs": ["/tmp"],
+            "resources": {"demo": {"mem_limit": "96m", "cpus": 0.25, "pids_limit": 64},
+                          "production": {"mem_limit": "192m", "cpus": 0.5, "pids_limit": 128}}}
+  },
+  "env": {"CONTACT_FORM_ENDPOINT": {"supply": true, "label": "Contact form endpoint", "profiles": ["production"]}},
+  "branding": {"company": {"label": "Company name"}, "color": {"label": "Brand colour", "type": "color"}},
+  "modules": {},
+  "login": {"mode": "gate"}
+}

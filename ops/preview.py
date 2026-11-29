@@ -52,8 +52,9 @@ def policy(base, server, packaged):
     data = {'server': server, 'operations': True, 'projects': {}}
     if packaged:
         data['packages'] = {'root': f'/srv/vlyntro/projects', 'registries': ['ghcr.io/kingnazz/'],
+                            'prefixes': ['demo-', 'crm-', 'dev-', 'site-', 'app-'],
                             'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'transfer-out',
-                                        'transfer-in', 'dns-check', 'resources', 'logs'],
+                                        'transfer-in', 'dns-check', 'resources', 'logs', 'configure', 'upgrade', 'health-check'],
                             'caddy': {'container': 'vlyntro-caddy', 'sites': '/srv/vlyntro/caddy/sites'},
                             'archive_image': 'busybox' + DIGEST, 'max_projects': 25}
     path = base / f'{server}-policy.json'
@@ -138,7 +139,76 @@ def seed(service, base, request):
         for kind, company in (('proposal.accepted', 'Northwind Glass'), ('invoice.paid', 'Northwind Glass'), ('proposal.sent', 'Cedar Ridge Builders')):
             db.execute("INSERT INTO crm_events VALUES (?,?,?,?,'{}','applied')", ('evt_' + secrets.token_hex(6), int(time.time()) - 7200, kind, ids[company]))
     seed_backups(service)
+    seed_infrastructure(service, request, ids)
     return server
+
+
+def seed_infrastructure(service, request, ids):
+    """Mock provider accounts (nothing leaves this process), a purchase awaiting approval, and hosting figures."""
+    import provider_mocks
+    mocks = {key: factory() for key, factory in provider_mocks.MOCKS.items()}
+    service.provider_transport = lambda provider: mocks[provider]
+    hetzner = request('provider-connect', provider='hetzner', label='Hetzner main project', token=provider_mocks.TOKEN)['connection']
+    ssd = request('provider-connect', provider='ssdnodes', label='SSD Nodes account', token=provider_mocks.TOKEN)['connection']
+    request('spending-settings', monthly_limit='60', server_limit='20')
+    request('provision-quote', connection=hetzner, host='cedar-ridge-prod', label='Cedar Ridge production', region='hil', plan='cx32',
+            image='ubuntu-24.04', environment='production', customer=ids['Cedar Ridge Builders'])
+    request('server-link', host='vlyntro-core-01', connection=ssd, remote_id='1234')
+    request('server-profile', host='vlyntro-core-01', monthly_cost='29.00', currency='USD', **{'class': 'shared'})
+    request('server-profile', host='northwind-vps', owner='customer', customer=ids['Northwind Glass'], monthly_cost='19.00', currency='USD',
+            renewal=time.strftime('%Y-%m-%d', time.gmtime(time.time() + 12 * 86400)), **{'class': 'production'})
+    request('server-profile', host='vlyntro-dev', monthly_cost='12.00', currency='USD', **{'class': 'development'})
+    for company, revenue in (('Northwind Glass', '249.00'), ('Pine & Pixel', '149.00'), ('Harbor Point Dental', '0.00')):
+        request('customer-account', customer=ids[company], monthly_revenue=revenue, currency='USD')
+    seed_applications(service, request, ids)
+
+
+def seed_applications(service, request, ids):
+    """A website from a GitHub repository (stand-in, nothing leaves this process), one live and one being deployed."""
+    import base64
+    import applications
+    site = json.loads((ROOT / 'ops/reference-site/vlyntro-package.template.json').read_text().replace('SITE_VERSION', '1.1.0').replace(
+        'SOURCE_REVISION', '2' * 40).replace('IMAGE_DIGEST', 'ghcr.io/kingnazz/reference-site' + DIGEST))
+    older = {**site, 'version': '1.0.0', 'source': {**site['source'], 'revision': '1' * 40}}
+
+    def stand_in(method, url, token, body=None):
+        if '/commits/' in url:
+            return 200, {'sha': '1' * 40}
+        if '/contents/' in url:
+            return 200, {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(json.dumps(older).encode()).decode()}
+        if url.endswith('/zones?name=apps.vlyntro.test'):
+            return 200, {'success': True, 'result': [{'id': 'a' * 32, 'name': 'apps.vlyntro.test', 'status': 'active'}]}
+        return 404, {}
+    service.service_transport = lambda name: stand_in
+    request('source-connect', owner='kingnazz', repo='reference-site')
+    request('template-register', manifest=json.dumps(site))
+    request('zone-connect', zone='apps.vlyntro.test', token='c' * 40)
+    live = request('app-deploy', template='reference-site', version='1.0.0', slug='harbor', customer=ids['Harbor Point Dental'],
+                   environment='production', server='vlyntro-core-01', domain='harbor.apps.vlyntro.test', size='small')
+    dev = request('app-deploy', template='reference-crm', slug='northwind', customer=ids['Northwind Glass'], environment='development',
+                  server='vlyntro-core-01', domain='crm-dev.northwind.example', backups='off')
+    at = int(time.time())
+    with service.store.connection(write=True) as db:
+        for instance, status in ((live['instance'], 'active'), (dev['instance'], 'active')):
+            job = db.execute('SELECT job FROM instances WHERE id=?', (instance,)).fetchone()[0]
+            db.execute("UPDATE jobs SET status='succeeded', detail='Installed' WHERE id=?", (job,))
+            db.execute('UPDATE instances SET status=? WHERE id=?', (status, instance))
+        steps = [{'key': 'provision', 'status': 'done', 'detail': 'site-harbor is running Reference website 1.0.0', 'at': at - 3000},
+                 {'key': 'dns', 'status': 'done', 'detail': 'harbor.apps.vlyntro.test: record created', 'at': at - 2900},
+                 {'key': 'https', 'status': 'done', 'detail': 'harbor.apps.vlyntro.test: healthy', 'at': at - 2800},
+                 {'key': 'backups', 'status': 'done', 'detail': 'Backed up every 24 hours', 'at': at - 2700}]
+        db.execute("UPDATE deployments SET status='succeeded', steps=?, created=?, updated=? WHERE instance=?",
+                   (json.dumps(steps), at - 3600, at - 2700, live['instance']))
+        steps = [{'key': 'provision', 'status': 'done', 'detail': 'dev-northwind is running Reference CRM 1.0.0', 'at': at - 300},
+                 {'key': 'dns', 'status': 'running', 'detail': 'Create this record: crm-dev.northwind.example A 192.0.2.41', 'at': at - 60},
+                 {'key': 'https', 'status': 'pending', 'detail': ''}, {'key': 'backups', 'status': 'pending', 'detail': ''}]
+        db.execute("UPDATE deployments SET steps=? WHERE instance=?", (json.dumps(steps), dev['instance']))
+        for kind, detail, offset in (('configure', 'Set SITE_NOTICE', 1800), ('go-live', 'Email, background jobs and webhooks enabled', 1500)):
+            applications.history(db, live['instance'], kind, OPERATOR, detail, secrets.token_hex(16))
+            db.execute("UPDATE deployments SET status='succeeded', created=?, updated=?, steps=? WHERE instance=? AND kind=?",
+                       (at - offset, at - offset, json.dumps([{'key': 'run', 'status': 'done', 'detail': detail}]), live['instance'], kind))
+        spec = json.loads(db.execute('SELECT spec FROM instances WHERE id=?', (live['instance'],)).fetchone()[0])
+        db.execute('UPDATE instances SET spec=? WHERE id=?', (json.dumps({**spec, 'secrets_set': ['SITE_NOTICE']}), live['instance']))
 
 
 def seed_backups(service):

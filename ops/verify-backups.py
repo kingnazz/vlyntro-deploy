@@ -12,11 +12,13 @@ self-backup and restore; full recovery onto a new server with credential rotatio
 customer server can neither read another customer's backups nor delete its own recovery points.
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -46,6 +48,7 @@ import instances  # noqa: E402
 import lifecycle  # noqa: E402
 import package  # noqa: E402
 import protocol  # noqa: E402
+import recovery  # noqa: E402
 import runtime  # noqa: E402
 from control import ControlError  # noqa: E402
 
@@ -138,6 +141,419 @@ def web_exec(project, *command):
     return sh('docker', 'exec', '-u', '0', container, *command)
 
 
+def database_names(project, pattern):
+    return sorted(filter(None, psql(project, f"SELECT datname FROM pg_database WHERE datname LIKE '{pattern}'").split()))
+
+
+def count_in(project, database):
+    container = sh('docker', 'ps', '-q', '--filter', f'label=com.docker.compose.project={project}', '--filter',
+                   'label=com.docker.compose.service=db')
+    return int(sh('docker', 'exec', container, 'psql', '-U', 'crm', '-d', database, '-A', '-t', '-c', 'SELECT count(*) FROM customers'))
+
+
+def uncertain_commit(service, queue, job_done, instance_status, data_point, rows_before):
+    """Release blocker: a database rename that PostgreSQL committed while psql reported failure.
+
+    The agent's own psql calls run unchanged against the real database; only the SQL text gains a trailing statement
+    that makes psql fail (or time out) after COMMIT, which is exactly what a dropped exec session or a client timeout
+    does. Each case first proves on the real server that the rename did commit.
+    """
+    real = backup_agent.psql
+    swap = lambda sql: 'RENAME TO' in sql and '_restore_' in sql
+    swap_back = lambda sql: 'RENAME TO' in sql and '_failed' in sql
+    restore = lambda project, server: queue('backup-restore', server=server, project=project, snapshot=data_point if project == 'crm-alpha'
+                                            else backups.recovery_points(service, server, project)[0]['snapshot'],
+                                            confirmation=f'RESTORE {project}@{server}')
+
+    step('Uncertain commit A: the swap commits on real PostgreSQL, then psql exits with an error')
+    seen = {}
+
+    def exit_after_commit(packages, project, database, sql, name='postgres', timeout=300):
+        if swap(sql) and project == 'crm-alpha' and 'error' not in seen:
+            seen['previous'], seen['staging'] = (re.search(r'RENAME TO "(crm_pre_[a-f0-9]+)"', sql).group(1),
+                                                 re.search(r'"(crm_restore_[a-f0-9]+)" RENAME', sql).group(1))
+            try:
+                real(packages, project, database, sql + 'SELECT 1/0;\n', name, timeout)
+            except ControlError as error:
+                seen['error'] = str(error)
+                seen['after'] = database_names('crm-alpha', 'crm%')
+                raise
+            raise AssertionError('psql should have failed after the commit')
+        return real(packages, project, database, sql, name, timeout)
+    with patch.object(backup_agent, 'psql', exit_after_commit):
+        failed = job_done(restore('crm-alpha', 'alpha-vps'))
+    assert seen['previous'] in seen['after'] and seen['staging'] not in seen['after'], ('the rename must really have committed', seen)
+    assert failed['status'] == 'failed' and 'rolled back' in failed['detail'], failed
+    wait('application back after the rollback', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+    assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before, 'the live database must be the original again'
+    assert web_exec('crm-alpha', 'cat', '/srv/documents/amendment-002.txt') == 'amendment'
+    assert instance_status('crm-alpha') == 'active'
+    assert not [name for name in database_names('crm-alpha', 'crm%') if '_restore_' in name or '_failed' in name], 'no stray databases'
+    print(f'   psql failed ({seen["error"]}) after PostgreSQL had committed the swap (databases then: {", ".join(seen["after"])}); '
+          f'Deploy read pg_database, renamed back and proved {rows_before} rows; the CRM stays live')
+
+    step('Uncertain commit B: the rollback rename commits, then the client times out')
+    timed = {}
+
+    def time_out_after_commit(packages, project, database, sql, name='postgres', timeout=300):
+        if swap_back(sql) and project == 'crm-alpha' and 'error' not in timed:
+            timed['previous'] = re.search(r'"(crm_pre_[a-f0-9]+)" RENAME TO "crm"', sql).group(1)
+            try:
+                real(packages, project, database, sql + 'SELECT pg_sleep(30);\n', name, 10)
+            except ControlError as error:
+                timed['error'] = str(error)
+                timed['after'] = database_names('crm-alpha', 'crm%')
+                raise
+            raise AssertionError('psql should have timed out after the commit')
+        return real(packages, project, database, sql, name, timeout)
+    with patch.object(backup_agent, 'psql', time_out_after_commit), patch.object(backup_agent, 'outbound_suppressed', return_value=False):
+        failed = job_done(restore('crm-alpha', 'alpha-vps'))
+    assert timed['previous'] not in timed['after'] and 'crm' in timed['after'], ('the rollback rename must really have committed', timed)
+    assert failed['status'] == 'failed' and 'rolled back' in failed['detail'], failed
+    wait('application back after the rollback', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+    assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before
+    assert instance_status('crm-alpha') == 'active'
+    print(f'   the rollback’s rename committed and the client timed out ({timed["error"]}); judged from pg_database it was '
+          'reported as rolled back, not as an unknown outcome')
+
+    step('Uncertain commit C: the swap commits and the database cannot be read afterwards')
+    psql('crm-beta', "INSERT INTO customers (name, email) SELECT 'After the point ' || n, 'a' || n || '@beta.example' "
+                     "FROM generate_series(1, 3) AS n")
+    beta_before = int(psql('crm-beta', 'SELECT count(*) FROM customers'))
+    db_container = sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=crm-beta', '--filter',
+                      'label=com.docker.compose.service=db')
+    lost = {}
+
+    def lose_the_database(packages, project, database, sql, name='postgres', timeout=300):
+        if swap(sql) and project == 'crm-beta' and 'stopped' not in lost:
+            try:
+                real(packages, project, database, sql + 'SELECT 1/0;\n', name, timeout)
+            except ControlError:
+                lost['stopped'] = True
+                sh('docker', 'stop', '--time', '5', db_container)  # Nothing can read pg_database now.
+                raise
+        return real(packages, project, database, sql, name, timeout)
+    with patch.object(backup_agent, 'psql', lose_the_database):
+        review = job_done(queue('backup-restore', server='beta-vps', project='crm-beta',
+                                snapshot=backups.recovery_points(service, 'beta-vps', 'crm-beta')[-1]['snapshot'],
+                                confirmation='RESTORE crm-beta@beta-vps'))
+    assert review['status'] == 'needs review' and 'may or may not have committed' in review['detail'], review
+    assert not sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=crm-beta', '--filter',
+                  'label=com.docker.compose.service=web'), 'the application stays stopped'
+    sh('docker', 'start', db_container)
+    wait('beta database back', lambda: sh('docker', 'exec', db_container, 'psql', '-U', 'crm', '-d', 'crm', '-A', '-t', '-c', 'SELECT 1',
+                                          check=False) == '1', 60)
+    kept = database_names('crm-beta', 'crm%')
+    previous = next(name for name in kept if name.startswith('crm_pre_'))
+    assert count_in('crm-beta', previous) == beta_before, 'the previous data is kept untouched'
+    assert count_in('crm-beta', 'crm') < beta_before, 'the restored copy is the one under the live name'
+    service.store.acknowledge(review['id'], OP)
+    # The operator's clean-up after review; on a shared CI daemon a kept copy would otherwise outlive the run.
+    kept_volumes = sh('docker', 'volume', 'ls', '-q', '--filter', 'label=vlyntro.restore-of=crm-beta').split()
+    assert any('-restore-' in name for name in kept_volumes), ('the staged copy is kept for review', kept_volumes)
+    sh('docker', 'volume', 'rm', '-f', *kept_volumes)
+    print(f'   needs review with the CRM stopped; both copies kept ({", ".join(kept)}); the previous database still holds '
+          f'its {beta_before} rows for the operator to choose from')
+
+
+def admin_sql(project, statement):
+    container = sh('docker', 'ps', '-q', '--filter', f'label=com.docker.compose.project={project}', '--filter',
+                   'label=com.docker.compose.service=db')
+    return sh('docker', 'exec', container, 'psql', '-X', '-U', 'crm', '-d', 'postgres', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c', statement)
+
+
+def psql_db(project, database, statement):
+    container = sh('docker', 'ps', '-q', '--filter', f'label=com.docker.compose.project={project}', '--filter',
+                   'label=com.docker.compose.service=db')
+    return sh('docker', 'exec', container, 'psql', '-U', 'crm', '-d', database, '-A', '-t', '-c', statement)
+
+
+def running_services(project):
+    return sorted(sh('docker', 'ps', '--filter', f'label=com.docker.compose.project={project}', '--format',
+                     '{{.Label "com.docker.compose.service"}}').split())
+
+
+def fail_closed_rollback(service, queue, job_done, instance_status, data_point, rows_before, agents, restart_agent):
+    """Codex review: a rollback that cannot prove the original data is back must never start the application.
+
+    Every case runs a real restore of crm-alpha against real PostgreSQL and real Docker volumes; only the failure
+    is injected. The application must stay stopped, both database copies and the recovery volumes must remain, the
+    project must stay blocked (also after an agent restart), and instances.start must never run before verification.
+    """
+    packages = lambda: agents['alpha-vps'].agent.policy()['packages']
+    real_copy, real_start, real_gate, real_psql = backup_agent.copy_volume, instances.start, recovery.gate, backup_agent.psql
+    events = []
+
+    def record_start(section, project, manifest, wait=180):
+        events.append(('start', project))
+        return real_start(section, project, manifest, wait)
+
+    def record_gate(target, checks):
+        verified = real_gate(target, checks)  # Raises when evidence is missing or wrong; only passes are recorded.
+        events.append(('verified', target))
+        return verified
+
+    def swap_fails(packages_, source, target):
+        """The trigger: copying a restored volume into place fails, after the database swap committed."""
+        if '-restore-' in source:
+            raise ControlError('injected: copying the restored volume into place failed')
+        return real_copy(packages_, source, target)
+
+    def restore(extra):
+        events.clear()
+        with patch.object(instances, 'start', record_start), patch.object(recovery, 'gate', record_gate), \
+                patch.multiple(backup_agent, **extra):
+            return job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
+                                  confirmation='RESTORE crm-alpha@alpha-vps'))
+
+    def assert_blocked(job, message):
+        assert job['status'] == 'needs review' and message in job['detail'], job
+        assert not [e for e in events if e[0] == 'start'], ('instances.start must not run', events)
+        assert running_services('crm-alpha') == ['db'], ('only the database may run', running_services('crm-alpha'))
+        state = instances.recovery_state(packages(), 'crm-alpha')
+        assert state and state['phase'] == 'blocked', state
+        assert sh('docker', 'volume', 'ls', '-q', '--filter', 'label=vlyntro.restore-of=crm-alpha'), 'recovery volumes kept'
+        return state
+
+    def operator_recover(job, state):
+        """What the runbook asks of an operator: find the original database by identity, put the original volumes back,
+        verify, clear the block, acknowledge the job and go live again."""
+        volumes_ = state['volumes']
+        expected = state.get('baseline')
+        if expected is None:
+            # Blocked before the original was measured (a lost stop response): the record's phase shows the swap never
+            # began, so the operator confirms the data by hand; here, against the counts this test knows.
+            assert state.get('cause') and 'baseline' not in state, state
+            assert psql_db('crm-alpha', 'crm', 'SELECT count(*) FROM customers') == rows_before
+            (instances.project_dir(packages(), 'crm-alpha') / recovery.MARKER).unlink()
+            try:
+                service.store.acknowledge(job['id'], OP)
+            except ControlError:
+                pass
+            relive = secrets.token_hex(16)
+            service.store.enqueue(OP, 'alpha-vps', 'crm-alpha', 'go-live', {}, 'Go live after review', relive)
+            assert job_done(relive)['status'] == 'succeeded'
+            wait('crm-alpha back', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+            return
+        names = dict(line.split('|') for line in admin_sql('crm-alpha', 'SELECT oid, datname FROM pg_database').splitlines())
+        original = names[expected['original_oid']]
+        if original != 'crm':
+            admin_sql('crm-alpha', "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('crm', "
+                                   f"'{original}') AND pid <> pg_backend_pid()")
+            admin_sql('crm-alpha', f'ALTER DATABASE "crm" RENAME TO "crm_review_{job["id"][:8]}"')
+            admin_sql('crm-alpha', f'ALTER DATABASE "{original}" RENAME TO "crm"')
+        manifest = instances.load(packages(), 'crm-alpha')[1]
+        for volume, live in volumes_['live'].items():
+            if backup_agent.volume_digest(packages(), live) != expected['digests'][volume]:
+                real_copy(packages(), volumes_['previous'][volume], live)
+        current = dict(line.split('|') for line in admin_sql('crm-alpha', 'SELECT datname, oid FROM pg_database').splitlines())
+        assert current['crm'] == expected['original_oid'], 'the original database is back under its name'
+        assert backup_agent.table_counts(packages(), 'crm-alpha', manifest['database'], 'crm') == expected['counts']
+        assert all(backup_agent.volume_digest(packages(), live) == expected['digests'][volume] for volume, live in volumes_['live'].items())
+        (instances.project_dir(packages(), 'crm-alpha') / recovery.MARKER).unlink()
+        try:
+            service.store.acknowledge(job['id'], OP)
+        except ControlError:
+            pass  # Already acknowledged.
+        relive = secrets.token_hex(16)
+        service.store.enqueue(OP, 'alpha-vps', 'crm-alpha', 'go-live', {}, 'Go live after review', relive)
+        assert job_done(relive)['status'] == 'succeeded'
+        wait('crm-alpha back', lambda: psql('crm-alpha', 'SELECT 1') == '1', 120)
+        assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before
+        for name in admin_sql('crm-alpha', "SELECT datname FROM pg_database WHERE datname LIKE 'crm\\_review\\_%' "
+                                           "OR datname LIKE 'crm\\_failed\\_%' OR datname LIKE 'crm\\_restore\\_%'").split():
+            admin_sql('crm-alpha', f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        stale = [name for name in sh('docker', 'volume', 'ls', '-q', '--filter', 'label=vlyntro.restore-of=crm-alpha').split()
+                 if '-restore-' in name]
+        if stale:
+            sh('docker', 'volume', 'rm', '-f', *stale)
+
+    step('Lost responses 0 (Codex): the application stop takes effect, its response is lost')
+
+    def stop_lost(section, project, *args, **options):
+        result = real_compose(section, project, *args, **options)
+        if args[0] == 'stop' and project == 'crm-alpha' and not lost.get('stop'):
+            lost['stop'] = True
+            raise ControlError('injected: the stop completed but its response was lost')
+        return result
+    lost, real_compose = {}, instances.compose
+    events.clear()
+    with patch.object(instances, 'compose', stop_lost), patch.object(instances, 'start', record_start):
+        job = job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
+                             confirmation='RESTORE crm-alpha@alpha-vps'))
+    assert job['status'] == 'needs review' and 'no verified record of the original state' in job['detail'], job
+    assert 'Confirmed stopped: web, worker' in job['detail'], job['detail']
+    assert not [e for e in events if e[0] == 'start'], events
+    assert running_services('crm-alpha') == ['db'], running_services('crm-alpha')
+    env = (instances.project_dir(packages(), 'crm-alpha') / 'app.env').read_text()
+    assert "VLYNTRO_OUTBOUND='disabled'" in env, 'the configuration left on disk keeps outbound delivery off'
+    state = instances.recovery_state(packages(), 'crm-alpha')
+    assert state['phase'] == 'blocked' and 'baseline' not in state, state
+    print('   the stop completed and its response was lost: nothing started, outbound off on disk, "Confirmed stopped: web, '
+          'worker", blocked (no verified baseline existed)')
+    operator_recover(job, state)
+
+    step('Lost responses: copying the restored volume in, the restored start, rendering')
+
+    def lost_after(function, when):
+        def wrapper(*args, **kwargs):
+            result = function(*args, **kwargs)
+            if when(*args) and not lost.get(function.__name__):
+                lost[function.__name__] = True
+                raise ControlError(f'injected: {function.__name__} completed but its response was lost')
+            return result
+        return wrapper
+    for label, extra in (('copy of the restored volume into place', {'copy_volume': lost_after(real_copy, lambda p, src, dst: '-restore-' in src)}),
+                         ('the restored application start', {'start': None}),
+                         ('rendering the staged configuration', {'render': None})):
+        lost.clear()
+        events.clear()
+        start_patch = (patch.object(instances, 'start', lost_after(record_start, lambda *a: True)) if label.startswith('the restored')
+                       else patch.object(instances, 'start', record_start))
+        render_patch = (patch.object(instances, 'render_files', lost_after(instances.render_files, lambda *a: a[4].get('activation') == 'staged'))
+                        if label.startswith('rendering') else patch.object(instances, 'render_files', instances.render_files))
+        with start_patch, render_patch, patch.object(recovery, 'gate', record_gate), \
+                (patch.object(backup_agent, 'copy_volume', extra['copy_volume']) if 'copy_volume' in extra else contextlib.nullcontext()):
+            job = job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
+                                 confirmation='RESTORE crm-alpha@alpha-vps'))
+        assert job['status'] == 'failed' and 'rolled back' in job['detail'], (label, job)
+        assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before, label
+        assert instance_status('crm-alpha') == 'active' and instances.recovery_state(packages(), 'crm-alpha') is None, label
+        print(f'   {label}: it happened, the response was lost; Deploy observed the result, rolled back, verified the '
+              f'original ({rows_before} rows) through the gate and started it')
+
+    step('Fail-closed rollback 1: the rename back is aborted by PostgreSQL')
+
+    def abort_rename_back(packages_, project, database, sql, name='postgres', timeout=300):
+        if 'RENAME TO' in sql and '_failed_' in sql:
+            sql = sql.replace('BEGIN;\n', 'BEGIN;\nSELECT 1/0;\n', 1)  # A real error inside the transaction: it aborts.
+        return real_psql(packages_, project, database, sql, name, timeout)
+    job = restore({'copy_volume': swap_fails, 'psql': abort_rename_back})
+    state = assert_blocked(job, 'renaming the original database back did not happen')
+    live_rows, previous = int(psql('crm-alpha', 'SELECT count(*) FROM customers')), state['databases']['previous']
+    kept_rows = count_in('crm-alpha', previous)
+    assert live_rows != int(rows_before) and kept_rows == int(rows_before), (live_rows, kept_rows, rows_before)
+    # The controller-level review is acknowledged now: from here only the agent's own persisted block protects the CRM.
+    service.store.acknowledge(job['id'], OP)
+    print(f'   PostgreSQL aborted the rename back; the restored database ({live_rows} customer rows) stays under the live name '
+          f'and the original ({kept_rows} customer rows) under {previous}; nothing started; blocked')
+
+    step('Fail-closed rollback 6: the block survives an agent restart')
+    restart_agent('alpha-vps')
+    attempt = job_done(queue('backup-now', server='alpha-vps', project='crm-alpha'))
+    assert attempt['status'] == 'needs review' and 'blocked for recovery' in attempt['detail'], attempt
+    service.store.acknowledge(attempt['id'], OP)
+    resumed = secrets.token_hex(16)
+    service.store.enqueue(OP, 'alpha-vps', 'crm-alpha', 'resume', {}, 'Resume attempt while blocked', resumed)
+    refused = job_done(resumed)
+    assert refused['status'] == 'needs review' and 'blocked for recovery' in refused['detail'], refused
+    service.store.acknowledge(resumed, OP)
+    assert running_services('crm-alpha') == ['db'], running_services('crm-alpha')
+    print('   a restarted agent refused a backup and a resume of the blocked project; only the database runs')
+    operator_recover(job, state)
+
+    step('Fail-closed rollback 2: the database under the original name is not the original')
+
+    def impostor(packages_, project, database, sql, name='postgres', timeout=300):
+        if 'RENAME TO' in sql and '_failed_' in sql:
+            previous_ = re.search(r'"(crm_pre_[a-f0-9]+)" RENAME TO "crm"', sql).group(1)
+            # Same name, same rows, different database: a copy made from the original.
+            real_psql(packages_, project, database, f'ALTER DATABASE "{previous_}" RENAME TO "{previous_}_moved";\n'
+                                                    f'CREATE DATABASE "{previous_}" TEMPLATE "{previous_}_moved";\n', name, timeout)
+        return real_psql(packages_, project, database, sql, name, timeout)
+    job = restore({'copy_volume': swap_fails, 'psql': impostor})
+    state = assert_blocked(job, 'is not the original')
+    assert psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before, 'same row counts: only identity tells them apart'
+    assert not [e for e in events if e == ('verified', 'the original data')], ('the gate never passed', events)
+    print(f'   a copy of the original with the same name and the same {rows_before} rows was refused by identity; nothing started')
+    operator_recover(job, state)
+
+    step('Fail-closed rollback 3: copying a volume back fails')
+
+    def swap_partial(packages_, source, target):
+        """The trigger for a copy back: the restored volume is partly copied into place (the live volume changed),
+        then the copy fails."""
+        if '-restore-' in source:
+            backup_agent.helper(packages_, [(target, '/v', 'rw')], 'echo partly-copied > /v/partial.txt')
+            raise ControlError('injected: copying the restored volume into place failed part way')
+        return real_copy(packages_, source, target)
+
+    def copy_back_fails(packages_, source, target):
+        if '-pre-' in source:
+            raise ControlError('injected: copying the original volume back failed')
+        return swap_partial(packages_, source, target)
+    job = restore({'copy_volume': copy_back_fails})
+    state = assert_blocked(job, 'copying the documents volume back failed')
+    print('   the volume copy back failed; the database was left as it was, nothing started; blocked')
+    operator_recover(job, state)
+
+    step('Fail-closed rollback 4: a volume comes back with different bytes')
+
+    def copy_back_corrupt(packages_, source, target):
+        result = swap_partial(packages_, source, target)
+        if '-pre-' in source:
+            backup_agent.helper(packages_, [(target, '/v', 'rw')], 'echo tampered > /v/unexpected.txt')
+        return result
+    job = restore({'copy_volume': copy_back_corrupt})
+    state = assert_blocked(job, 'documents volume differs from before the restore')
+    print('   the checksum of the copied-back volume did not match; nothing started; blocked')
+    operator_recover(job, state)
+
+    step('Fail-closed rollback 5: the restart after a verified rollback only partly succeeds')
+
+    def partial_start(section, project, manifest, wait=180):
+        events.append(('start', project))
+        instances.compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', 'db', 'web', timeout=180)
+        raise ControlError('injected: the worker did not start')
+    events.clear()
+    with patch.object(instances, 'start', partial_start), patch.object(recovery, 'gate', record_gate), \
+            patch.object(backup_agent, 'copy_volume', swap_fails):
+        job = job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
+                             confirmation='RESTORE crm-alpha@alpha-vps'))
+    assert job['status'] == 'needs review' and 'restarting the application failed after the data was verified' in job['detail'], job
+    assert events[-1] == ('start', 'crm-alpha') and events[:-1] and all(e == ('verified', 'the original data') for e in events[:-1]), \
+        ('the gate passed, and was re-checked, strictly before the one start', events)
+    assert running_services('crm-alpha') == ['db'], ('the partly started web service was stopped again', running_services('crm-alpha'))
+    state = instances.recovery_state(packages(), 'crm-alpha')
+    assert state['phase'] == 'blocked' and psql('crm-alpha', 'SELECT count(*) FROM customers') == rows_before
+    print('   identity, rows and checksums were verified before the start; web came up, the worker failed, and web was '
+          'stopped again; blocked with the original data in place')
+    operator_recover(job, state)
+    assert instance_status('crm-alpha') == 'active'
+    print(f'   after each case the operator procedure (identify the original by its OID, verify, clear, go live) brought '
+          f'crm-alpha back with its {rows_before} customer rows')
+
+
+def development_copy(service, request, customers, base):
+    """Phase 5: a development copy from the latest recovery point, on the same server, without production secrets."""
+    step('Development copy of a live CRM from its latest recovery point')
+    latest = backups.recovery_points(service, 'alpha-vps', 'crm-alpha')[0]
+    expected = int(json.loads(latest['manifest'] or '{}').get('rows') or 0) or None
+    made = request('app-clone', instance=customers['crm-alpha'], slug='alpha-copy')
+    status = lambda: request('app', instance=made['instance'])['app']['status']
+    wait('development copy provisioned', lambda: status() in ('active', 'failed'), 600, 2)
+    assert status() == 'active', request('app', instance=made['instance'])
+    rows = int(psql('dev-alpha-copy', 'SELECT count(*) FROM customers'))
+    source_rows = int(psql('crm-alpha', 'SELECT count(*) FROM customers'))
+    assert rows == source_rows and (expected is None or rows <= expected), (rows, source_rows, expected)
+    copy_dir = base / 'alpha-vps' / 'projects' / 'dev-alpha-copy'
+    assert not (copy_dir / 'supplied.json').exists(), 'production-supplied values are never copied'
+    assert 'OUTBOUND_TEST_URL' not in (copy_dir / 'app.env').read_text()
+    web = sh('docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=dev-alpha-copy', '--filter',
+             'label=com.docker.compose.service=web')
+    env = json.loads(sh('docker', 'inspect', '--format', '{{json .Config.Env}}', web))
+    assert 'VLYNTRO_OUTBOUND=disabled' in env, 'outbound delivery is off in a development copy'
+    egress = subprocess.run(['docker', 'exec', web, 'python3', '-c', "import urllib.request;urllib.request.urlopen('http://1.1.1.1',timeout=4)"],
+                            capture_output=True)
+    assert egress.returncode != 0, 'a development copy has no internet egress'
+    with service.store.connection() as db:
+        assert not db.execute("SELECT 1 FROM jobs WHERE action='backup-adopt' AND project LIKE '%dev-alpha-copy%'").fetchone()
+        assert db.execute("SELECT server, status FROM backup_repositories WHERE project='crm-alpha'").fetchone()[:] == ('alpha-vps', 'active')
+        assert not db.execute("SELECT 1 FROM backup_repositories WHERE project='dev-alpha-copy'").fetchone()
+    print(f'   dev-alpha-copy runs beside crm-alpha with its {rows} customer rows from recovery point {latest["snapshot"][:8]}; '
+          'no production secrets, outbound off, no egress; crm-alpha keeps its own backups')
+
+
 def main(base):
     runtime.DOCKER_SOCKET = 'unix://' + phase3.docker_socket()
     phase3.trace_docker()
@@ -206,7 +622,8 @@ def scenario(run, base):
         policy.write_text(json.dumps({'server': host, 'operations': True, 'projects': {}, 'packages': {
             'root': str(root / 'projects'), 'registries': [f'{phase3.REGISTRY}/'], 'archive_image': built['busybox'],
             'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'teardown', 'transfer-out', 'transfer-in',
-                        'dns-check', 'logs', 'resources', 'backup-offsite', 'restore-test', 'restore-offsite'], 'max_projects': 5},
+                        'dns-check', 'logs', 'resources', 'backup-offsite', 'restore-test', 'restore-offsite'], 'max_projects': 5,
+            'prefixes': ['demo-', 'crm-', 'dev-']},
             'backup': {'restic_image': built['restic'], 'endpoints': [f'http://{nas_ip}:8000'], 'network': NETWORK}}))
         policy.chmod(0o644)
         (root / 'work').mkdir()
@@ -375,6 +792,23 @@ def scenario(run, base):
     assert not sh('docker', 'volume', 'ls', '-q', '--filter', 'name=-restore-'), 'No staged copies are left'
     print(f'   a restore failing after the swap rolled back on real Docker and PostgreSQL: {rows_before} rows and a document added '
           'after the recovery point are exactly as before, and the CRM stays live')
+
+    uncertain_commit(service, queue, job_done, instance_status, data_point, rows_before)
+
+    def restart_agent(host):
+        """Stop the agent's loop and start a new Agent on the same state directory, as a service restart would."""
+        old = agents[host]
+        old.halt.set()
+        time.sleep(4)  # One poll interval: the old loop finishes the command it holds, if any.
+        fresh = agent_module.Agent(agent_module.State(old.root / 'state'), old.root / 'policy.json',
+                                   agent_module.UnixTransport(str(agent_socket)), check_owner=False, work_dir=old.root / 'work')
+        halt = threading.Event()
+        threading.Thread(target=fresh.run, args=(halt,), kwargs={'telemetry_every': 3, 'poll_every': 1}, daemon=True).start()
+        run.cleanup.append(halt.set)
+        agents[host] = SimpleNamespace(agent=fresh, halt=halt, root=old.root)
+        return fresh
+    fail_closed_rollback(service, queue, job_done, instance_status, data_point, rows_before, agents, restart_agent)
+    development_copy(service, request, customers, base)
 
     step('Retention by explicit IDs, unexpected snapshots, secondary copy')
     request('backup-policy', server='alpha-vps', project='crm-alpha', keep_last=1, keep_daily=1, keep_weekly=0, keep_monthly=0,

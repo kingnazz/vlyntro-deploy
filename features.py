@@ -183,7 +183,10 @@ def _modules():
     import promotion
     import backups
     import resources
-    return [resources, lifecycle, promotion, onboarding, backups]  # backups last: it wraps other modules' job builds
+    import infrastructure
+    import applications
+    # backups last among the Phase 3-4 modules: it wraps other modules' job builds.
+    return [resources, lifecycle, promotion, onboarding, backups, infrastructure, applications]
 
 
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')

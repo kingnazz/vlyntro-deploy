@@ -210,6 +210,61 @@ PHASE_6 = [
 ]
 
 
+PHASE_7 = [
+    # Phase 5: provider connections (tokens sealed to the controller), provisioning intents, server profiles and
+    # customer accounts. Money is stored as decimal strings in the provider's currency.
+    '''CREATE TABLE IF NOT EXISTS provider_connections (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL, secret TEXT NOT NULL, status TEXT NOT NULL,
+        checked INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '', catalog TEXT NOT NULL DEFAULT '{}',
+        catalog_at INTEGER NOT NULL DEFAULT 0, discovered TEXT NOT NULL DEFAULT '[]', actor TEXT NOT NULL, created INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS provisions (
+        id TEXT PRIMARY KEY, connection TEXT NOT NULL, provider TEXT NOT NULL, host TEXT NOT NULL, name TEXT NOT NULL,
+        label TEXT NOT NULL, region TEXT NOT NULL, plan TEXT NOT NULL, image TEXT NOT NULL, price TEXT NOT NULL,
+        currency TEXT NOT NULL, environment TEXT NOT NULL, customer TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+        actor TEXT NOT NULL, approved_by TEXT NOT NULL DEFAULT '', approved_at INTEGER NOT NULL DEFAULT 0,
+        remote_id TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '',
+        ssh_key_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '',
+        created INTEGER NOT NULL, updated INTEGER NOT NULL
+    )''',
+    # One live intent per server ID and per provider name; a failed or cancelled one can be quoted again.
+    "CREATE UNIQUE INDEX IF NOT EXISTS provision_host ON provisions(host) WHERE status NOT IN ('failed', 'cancelled')",
+    "CREATE UNIQUE INDEX IF NOT EXISTS provision_name ON provisions(connection, name) WHERE status NOT IN ('failed', 'cancelled')",
+    '''CREATE TABLE IF NOT EXISTS server_profiles (
+        host TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT 'vlyntro', customer TEXT NOT NULL DEFAULT '',
+        class TEXT NOT NULL DEFAULT 'shared', monthly_cost TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL DEFAULT '',
+        renewal TEXT NOT NULL DEFAULT '', connection TEXT NOT NULL DEFAULT '', remote_id TEXT NOT NULL DEFAULT '',
+        maintenance INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS customer_accounts (
+        customer TEXT PRIMARY KEY, monthly_revenue TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL DEFAULT '',
+        renewal TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL
+    )''',
+]
+
+
+PHASE_8 = [
+    # Phase 5 stages 6-7: packages from GitHub, Cloudflare zones and the history of every application change.
+    '''CREATE TABLE IF NOT EXISTS package_sources (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, repo TEXT NOT NULL, ref TEXT NOT NULL, path TEXT NOT NULL,
+        secret TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+        version TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE (owner, repo, path)
+    )''',
+    '''CREATE TABLE IF NOT EXISTS dns_zones (
+        id TEXT PRIMARY KEY, zone TEXT NOT NULL UNIQUE, zone_id TEXT NOT NULL, secret TEXT NOT NULL, status TEXT NOT NULL,
+        checked INTEGER NOT NULL DEFAULT 0, actor TEXT NOT NULL, created INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS deployments (
+        id TEXT PRIMARY KEY, instance TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, steps TEXT NOT NULL DEFAULT '[]',
+        detail TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL, job TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL,
+        updated INTEGER NOT NULL
+    )''',
+    'CREATE INDEX IF NOT EXISTS instance_deployments ON deployments(instance, created)',
+    'CREATE INDEX IF NOT EXISTS deployment_jobs ON deployments(job)',
+]
+
+
 def _apply(db, statements):
     for statement in statements:
         if 'ADD COLUMN' in statement:
@@ -251,6 +306,12 @@ def migrate(db):
     if db.execute('PRAGMA user_version').fetchone()[0] < 6:
         _apply(db, PHASE_6)
         db.execute('PRAGMA user_version=6')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 7:
+        _apply(db, PHASE_7)
+        db.execute('PRAGMA user_version=7')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 8:
+        _apply(db, PHASE_8)
+        db.execute('PRAGMA user_version=8')
 
 
 def verify_chain(db):

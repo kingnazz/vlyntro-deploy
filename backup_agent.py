@@ -23,6 +23,7 @@ from pathlib import Path
 
 import instances
 import package
+import recovery
 import runtime
 from control import ControlError
 
@@ -397,44 +398,90 @@ def restore_action(agent, command, rule):
             raise
     targets = {volume: volume_digest(packages, name) for volume, name in staged.items()}
 
-    # 2. Swap with rollback. Production comes back staged; a demo's outbound is always off and it cannot go live.
+    # 2. Swap. Production comes back staged; a demo's outbound is always off and it cannot go live.
+    # Every step below persists its intent first (recovery.persist). Any error, including a lost response, goes to
+    # reconcile(), which decides from observed state only. The application starts only through recovery.start(), with
+    # a token from recovery.gate(); see recovery.py for the invariants and docs/phase-5/recovery.md for the states.
     app = list(manifest['services'])
-    done = {'database': False, 'volumes': []}
-    before_counts, before_digests = {}, {}
     after = instance if instance['profile'] == 'demo' else {**instance, 'outbound': 'disabled', 'activation': 'staged'}
     staged_instance = package.check_instance(manifest, after)
+    failed_name = f'{live_name[:40]}_failed_{tag}' if database else None
+    record = {'action': 'restore', 'phase': 'prepared', 'job': command['job'], 'snapshot': snapshot,
+              'databases': {'live': live_name, 'restored': staging_name, 'previous': previous_name, 'failed': failed_name} if database else {},
+              'volumes': {'live': live_volumes, 'restored': staged, 'previous': previous}}
+    state = {'record': record, 'baseline': None}
+
+    def mark(phase, **extra):
+        state['record'] = {**state['record'], 'phase': phase, **extra}
+        recovery.persist(packages, project, state['record'])
+
     try:
+        recovery.persist(packages, project, record)
+    except ControlError as error:
+        # Nothing disruptive has happened. A record written despite the error is removed, and that is verified.
+        if recovery.read(packages, project) is not None:
+            try:
+                recovery._remove(recovery._directory(packages, project) / recovery.MARKER)
+            except OSError as remove:
+                raise runtime.OutcomeUnknown(f'The restore did not start, but its recovery record could not be removed ({remove}); '
+                                             'the CRM keeps running and the project stays blocked until an operator clears it.') from error
+        discard(staged.values(), [staging_name] if database else [])
+        raise ControlError(f'The restore did not start: {error}. Nothing was changed.') from error
+
+    names = lambda: database_names(packages, project, database)
+    stopped = lambda: not recovery.observe_services(project, manifest)['running']
+
+    def rendered_as(target):
+        def matches():
+            seen = recovery.read_rendered(packages, project)
+            ok = seen['activation'] == target.get('activation', 'active') and seen['outbound'] == target.get('outbound', 'disabled')
+            switch = manifest.get('outbound') or {}
+            if switch:
+                value = switch.get(target.get('outbound', 'disabled'), target.get('outbound', 'disabled'))
+                ok = ok and f"{switch['env']}='{value}'" in seen['env'].splitlines()
+            return ok
+        return matches
+
+    try:
+        mark('stopping')
         instances.compose(packages, project, 'stop', '--timeout', '20', *app, timeout=180)
-        # Measured once nothing writes any more, so the rollback can prove it put back exactly this.
-        before_counts = table_counts(packages, project, database, live_name) if database else {}
-        before_digests.update({volume: volume_digest(packages, name) for volume, name in live_volumes.items()})
-        instances.render_files(agent, packages, project, manifest, staged_instance, generated)
+        if not stopped():
+            raise ControlError('the application is still running after the stop')
+        # Measured once nothing writes any more: the evidence any later rollback is verified against.
+        baseline = {'counts': table_counts(packages, project, database, live_name) if database else {},
+                    'digests': {volume: volume_digest(packages, name) for volume, name in live_volumes.items()}}
         if database:
+            found = names()
+            baseline.update(original_oid=found[live_name], restored_oid=found[staging_name])
+        mark('measured', baseline=baseline)
+        state['baseline'] = baseline
+        if database:
+            mark('renaming')
             psql(packages, project, database,
                  f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{staging_name}') "
                  f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{previous_name}\";\n"
                  f"ALTER DATABASE \"{staging_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n")
-            done['database'] = True
         for volume, name in live_volumes.items():
+            mark('copying', volume=volume)
             runtime.mutate('volume', 'create', '--label', f'vlyntro.restore-of={project}', previous[volume], timeout=30)
             copy_volume(packages, name, previous[volume])
-            done['volumes'].append(volume)
             copy_volume(packages, staged[volume], name)
-            if volume_digest(packages, name) != targets[volume]:
-                raise ControlError(f'The restored {volume} volume does not match the recovery point')
-        instances.start(packages, project, manifest)
-        if not outbound_suppressed(packages, project, manifest):
-            raise ControlError('Outbound delivery could not be confirmed off after the restore')
-    except Exception as error:
-        try:
-            rollback(agent, packages, project, manifest, instance, generated, database, live_name, previous_name, live_volumes,
-                     previous, done, before_counts, before_digests, error)
-        except runtime.OutcomeUnknown:
-            discard(staged.values())  # The previous copies stay: they may be what an operator restores from.
-            raise
-        except ControlError:
-            discard([*staged.values(), *previous.values()], [] if done['database'] else [staging_name] if database else [])
-            raise
+        mark('starting restored')
+        checks = [('the application is stopped', stopped)]
+        if database:
+            checks += [('the database under the live name is the restored copy', lambda: names().get(live_name) == baseline['restored_oid']),
+                       ('the restored row counts', lambda: table_counts(packages, project, database, live_name) == restored)]
+        checks += [(f'the restored {volume} volume', lambda volume=volume, name=name: volume_digest(packages, name) == targets[volume])
+                   for volume, name in live_volumes.items()]
+        recovery.start(recovery.gate('the restored data', checks),
+                       render=lambda: instances.render_files(agent, packages, project, manifest, staged_instance, generated),
+                       rendered_matches=rendered_as(staged_instance),
+                       start_services=lambda: instances.start(packages, project, manifest),
+                       after=lambda: outbound_suppressed(packages, project, manifest))
+    except Exception as error:  # noqa: BLE001 - every failure, of any kind, is reconciled from observed state.
+        reconcile(agent, packages, project, manifest, instance, staged_instance, generated, database, live_name, previous_name,
+                  failed_name, live_volumes, previous, staged, state, mark, names, stopped, rendered_as, error, discard)
+    recovery.finish(packages, project, state['record'], 'restored')
     instances.remember(agent, project, manifest, staged_instance, instances.fingerprint(packages, project, manifest))
     # Keep this restore's previous copies for rollback; drop the staged copies and older restores' leftovers.
     old = [name for name in runtime.docker('volume', 'ls', '--quiet', '--filter', f'label=vlyntro.restore-of={project}',
@@ -454,47 +501,100 @@ def restore_action(agent, command, rule):
                       + f'Previous data kept: {kept or "none"}'}
 
 
-def rollback(agent, packages, project, manifest, instance, generated, database, live_name, previous_name, live_volumes, previous,
-             done, before_counts, before_digests, error):
-    """Put the live data back exactly as it was before the swap, check it, and restart with the original activation."""
-    problems = []
+def database_names(packages, project, database):
+    """{name: oid} for every database on the instance's server. Unobservable if it cannot be listed."""
+    try:
+        output = psql(packages, project, database, "SELECT datname || '|' || oid FROM pg_database;", timeout=60)
+    except ControlError as error:
+        raise recovery.Unobservable(f'the databases could not be listed ({error})') from error
+    return dict(line.split('|', 1) for line in output.splitlines() if '|' in line)
+
+
+def reconcile(agent, packages, project, manifest, instance, staged_instance, generated, database, live_name, previous_name,
+              failed_name, live_volumes, previous, staged, state, mark, names, stopped, rendered_as, error, discard):
+    """After any failure: establish the original state from observation, verify it through the gate, and only then
+    start it through recovery.start. Every path that cannot prove that ends in recovery.block. Always raises."""
+    def fail(reason):
+        recovery.block(packages, project, manifest, state['record'], [reason], error,
+                       stop_services=lambda: instances.compose(packages, project, 'stop', '--timeout', '20', *manifest['services'], timeout=180),
+                       render_safe=lambda: instances.render_files(agent, packages, project, manifest, staged_instance, generated))
+
+    try:
+        mark('reconciling', cause=str(error)[:300])
+    except ControlError:
+        pass  # The earlier record, in whatever phase, still blocks the project.
     try:
         instances.compose(packages, project, 'stop', '--timeout', '20', *manifest['services'], timeout=180)
     except ControlError:
-        problems.append('stopping the application')
-    for volume in done['volumes']:
-        try:
-            if volume not in before_digests:
-                raise ControlError('no digest from before the restore')
-            copy_volume(packages, previous[volume], live_volumes[volume])
-            if volume_digest(packages, live_volumes[volume]) != before_digests[volume]:
-                problems.append(f'{volume} volume differs from before the restore')
-        except ControlError:
-            problems.append(f'copying the {volume} volume back')
-    if done['database']:
-        try:
-            psql(packages, project, database,
-                 f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{previous_name}') "
-                 f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{live_name[:40]}_failed\";\n"
-                 f"ALTER DATABASE \"{previous_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n"
-                 f"DROP DATABASE IF EXISTS \"{live_name[:40]}_failed\" WITH (FORCE);\n")
-        except ControlError:
-            problems.append('renaming the database back')
-    if database and done['database']:
-        try:
-            if table_counts(packages, project, database, live_name) != before_counts:
-                problems.append('the database differs from before the restore')
-        except ControlError:
-            problems.append('checking the database')
+        pass  # Not trusted either way: the state is observed next.
     try:
-        instances.render_files(agent, packages, project, manifest, instance, generated)
-        instances.start(packages, project, manifest)
-    except ControlError:
-        problems.append('restarting the application')
-    if problems:
-        raise runtime.OutcomeUnknown(f'The restore failed ({error}) and the rollback could not be confirmed: '
-                                     + '; '.join(problems) + '. Inspect the instance before retrying.')
-    raise ControlError(f'The restore failed and was rolled back; the data is as it was before. Cause: {error}')
+        if not stopped():
+            fail('the application is still running')
+    except recovery.Unobservable as unknown:
+        fail(f'the application state could not be determined ({unknown})')
+    baseline = state['baseline']
+    if baseline is None:
+        fail('no verified record of the original state was taken before the failure, so it cannot be proven')
+    if database:
+        for attempt in (1, 2):
+            try:
+                found = names()
+            except recovery.Unobservable as unknown:
+                fail(f'{unknown}, so the database swap may or may not have committed')
+            where = next((name for name, oid in found.items() if oid == baseline['original_oid']), None)
+            if where == live_name:
+                break
+            if attempt == 2 and where == previous_name:
+                fail('renaming the original database back did not happen')
+            if where != previous_name or found.get(live_name) != baseline['restored_oid']:
+                fail(f'the database named {live_name} is not the original; the original (OID {baseline["original_oid"]}) is '
+                     + (f'under {where}' if where else 'missing'))
+            try:
+                mark('renaming back')
+                psql(packages, project, database,
+                     f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('{live_name}', '{previous_name}') "
+                     f"AND pid <> pg_backend_pid();\nBEGIN;\nALTER DATABASE \"{live_name}\" RENAME TO \"{failed_name}\";\n"
+                     f"ALTER DATABASE \"{previous_name}\" RENAME TO \"{live_name}\";\nCOMMIT;\n")
+            except ControlError:
+                pass  # Whether it happened is observed on the next pass, never assumed.
+    for volume, live in live_volumes.items():
+        try:
+            if volume_digest(packages, live) == baseline['digests'][volume]:
+                continue
+            if volume_digest(packages, previous[volume]) != baseline['digests'][volume]:
+                fail(f'neither the live {volume} volume nor its kept copy matches the original')
+        except ControlError as unknown:
+            fail(f'the {volume} volume could not be checked ({unknown})')
+        try:
+            mark('copying back', volume=volume)
+            copy_volume(packages, previous[volume], live)
+        except ControlError as copy:
+            fail(f'copying the {volume} volume back failed ({copy})')
+        try:
+            if volume_digest(packages, live) != baseline['digests'][volume]:
+                fail(f'the {volume} volume differs from before the restore after copying it back')
+        except ControlError as unknown:
+            fail(f'the {volume} volume could not be checked after copying it back ({unknown})')
+    checks = [('the application is stopped', stopped)]
+    if database:
+        checks += [(f'the database named {live_name} is the original (by OID)', lambda: names().get(live_name) == baseline['original_oid']),
+                   ('the original row counts', lambda: table_counts(packages, project, database, live_name) == baseline['counts'])]
+    checks += [(f'the {volume} volume matches its digest from before the restore', lambda volume=volume, live=live:
+                volume_digest(packages, live) == baseline['digests'][volume]) for volume, live in live_volumes.items()]
+    try:
+        verified = recovery.gate('the original data', checks)
+    except recovery.Blocked as unproven:
+        fail(str(unproven))
+    try:
+        mark('starting original')
+        recovery.start(verified, render=lambda: instances.render_files(agent, packages, project, manifest, instance, generated),
+                       rendered_matches=rendered_as(instance), start_services=lambda: instances.start(packages, project, manifest))
+    except (recovery.StartFailed, ControlError) as start:
+        fail(f'restarting the application failed after the data was verified ({start})')
+    recovery.finish(packages, project, state['record'], 'reverted')
+    discard([*staged.values(), *previous.values()], [failed_name, f'{live_name[:40]}_restore_{failed_name[-8:]}'] if database else [])
+    raise ControlError(f'The restore failed and was rolled back; the data is as it was before (identity, row counts and '
+                       f'checksums verified). Cause: {error}')
 
 
 def wait_for_database(container, user, name, attempts=90):
@@ -607,4 +707,5 @@ def restore_into_new(agent, command, packages, project, manifest, field='restore
 ACTIONS = {'backup-offsite': backup_action, 'restore-offsite': restore_action, 'restore-test': restore_test_action}
 # Actions that first take a recovery point when the controller attaches repository credentials to them.
 PRE_ACTION_KINDS = {'go-live': 'pre-deploy', 'resources': 'pre-deploy', 'route': 'pre-deploy', 'job': 'pre-migration',
+                    'upgrade': 'pre-deploy', 'configure': 'pre-deploy',
                     'transfer-in': 'pre-migration', 'teardown': 'pre-delete', 'restore-offsite': 'pre-restore'}

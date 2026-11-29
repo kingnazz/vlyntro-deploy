@@ -4,6 +4,9 @@ Private control panel for taking custom CRMs from a branded demo to the
 customer's own production server, and managing them afterwards across any
 number of Linux servers.
 
+**Phase 5:** the [plan](docs/phase-5/plan.md) (verified provider capabilities, spending approval, stages and status) and the
+[security notes](docs/phase-5/security-review.md).
+
 **Phase 3:** start with the [architecture](docs/phase-3/architecture.md), the
 [package contract](docs/phase-3/package-contract.md), the
 [deployment](docs/phase-3/runbook-deployment.md) and
@@ -110,8 +113,8 @@ Docker (runner label `vlyntro-deploy-mac-studio-linux-arm64`). There is no GitHu
 - **Jobs, in order.**
   1. The unit suite, the Compose preview check and the Access check.
   2. The Phase 2 Compose operations rehearsal.
-  3. The Demo-to-Production acceptance.
-  4. The backup and disaster recovery acceptance.
+  3. The Demo-to-Production acceptance, then the application acceptance (`ops/verify-applications.py`).
+  4. The backup and disaster recovery acceptance, including the uncertain-commit restore cases and development copies.
 
   The acceptance jobs run one after another on the worker's daemon. Each still runs when an earlier one fails.
 - **Rootless Docker.** `ops/docker-netns.sh` runs them inside the rootless daemon's user and network namespaces,

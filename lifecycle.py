@@ -140,7 +140,14 @@ def set_stage(executor, actor, request):
 
 # Demos -----------------------------------------------------------------------
 
+def in_maintenance(executor, server):
+    import infrastructure
+    return infrastructure.in_maintenance(executor, server)
+
+
 def capable(executor, server, project):
+    if in_maintenance(executor, server):
+        raise ControlError('The server is in maintenance. Take it out of maintenance to deploy to it.')
     capabilities = executor.fleet.capabilities(server)
     rows = [row for row in executor.fleet.servers() if row['host'] == server]
     if not rows or rows[0]['presence'] != 'online':
@@ -158,7 +165,8 @@ def choose_server(executor, preferred=''):
     candidates = []
     for row in executor.fleet.servers():
         capabilities = executor.fleet.capabilities(row['host'])
-        if row['presence'] != 'online' or not capabilities.get('packages') or not capabilities.get('proxy'):
+        if row['presence'] != 'online' or not capabilities.get('packages') or not capabilities.get('proxy') \
+                or in_maintenance(executor, row['host']):
             continue
         snapshot = executor.fleet.snapshot(row['host'])[0] or {}
         resources = snapshot.get('resources', {})

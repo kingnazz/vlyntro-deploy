@@ -12,6 +12,7 @@ self-backup and restore; full recovery onto a new server with credential rotatio
 customer server can neither read another customer's backups nor delete its own recovery points.
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import importlib.util
@@ -412,7 +413,7 @@ def fail_closed_rollback(service, queue, job_done, instance_status, data_point, 
         render_patch = (patch.object(instances, 'render_files', lost_after(instances.render_files, lambda *a: a[4].get('activation') == 'staged'))
                         if label.startswith('rendering') else patch.object(instances, 'render_files', instances.render_files))
         with start_patch, render_patch, patch.object(recovery, 'gate', record_gate), \
-                patch.multiple(backup_agent, **{key: value for key, value in extra.items() if key == 'copy_volume'}):
+                (patch.object(backup_agent, 'copy_volume', extra['copy_volume']) if 'copy_volume' in extra else contextlib.nullcontext()):
             job = job_done(queue('backup-restore', server='alpha-vps', project='crm-alpha', snapshot=data_point,
                                  confirmation='RESTORE crm-alpha@alpha-vps'))
         assert job['status'] == 'failed' and 'rolled back' in job['detail'], (label, job)

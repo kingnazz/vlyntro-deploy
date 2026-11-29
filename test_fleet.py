@@ -245,7 +245,9 @@ class GatewayTests(unittest.TestCase):
         self.url = f'http://127.0.0.1:{self.server.server_port}'
 
     def assertion(self, **claims):
-        base = {'aud': ['a' * 64], 'iss': 'https://test-team.cloudflareaccess.com', 'exp': NOW + 60, 'iat': NOW,
+        issued_at = int(time.time())
+        base = {'aud': ['a' * 64], 'iss': 'https://test-team.cloudflareaccess.com',
+                'exp': issued_at + 60, 'iat': issued_at,
                 'common_name': 'agentclient.access', 'type': 'app'}
         return jwt.encode({**base, **claims}, self.key, algorithm='RS256', headers={'kid': 'k'})
 

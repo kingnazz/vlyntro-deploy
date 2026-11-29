@@ -38,8 +38,8 @@ from control import ControlError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-AGENT_FILES = ('agent.py', 'backup_agent.py', 'collect_host.py', 'control.py', 'instances.py', 'package.py', 'protocol.py', 'relay.py',
-               'resources.py', 'runtime.py', 'vault.py')
+AGENT_FILES = ('agent.py', 'backup_agent.py', 'collect_host.py', 'control.py', 'instances.py', 'package.py', 'protocol.py', 'recovery.py',
+               'relay.py', 'resources.py', 'runtime.py', 'vault.py')
 STEPS = ('packages', 'docker', 'accounts', 'proxy', 'agent', 'service', 'firewall', 'ssh', 'hostkeys')
 # hostkeys runs only for servers bought through a provider: their first host key travelled in cloud-init user data,
 # which the provider's metadata service keeps readable on the server, so the bootstrap replaces it at the end.

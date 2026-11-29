@@ -67,52 +67,16 @@ def check_section(policy):
         raise ValueError('packages.max_projects must be 1-200')
 
 
-# Recovery state ------------------------------------------------------------------------------------------
-#
-# A restore or update that cannot prove the instance is back to a known state leaves recovery.json beside the
-# project's files. While it exists, only read-only actions run on the project: nothing starts it, changes it or
-# restores over it, whatever the controller sends and however often the agent restarts. Clearing it is an operator
-# decision after inspection (docs/phase-3/runbook-disaster-recovery.md, "Blocked recovery"): remove the file once the live data is confirmed.
-
-RECOVERY_FILE = 'recovery.json'
-READ_ONLY_ACTIONS = frozenset({'logs', 'dns-check', 'health-check', 'restore-test'})
-
+# Recovery state: kept in recovery.py, the one module that decides whether a project may start during recovery.
 
 def recovery_state(section, project):
-    path = project_dir(section, project) / RECOVERY_FILE
-    if not path.exists():
-        return None
-    try:
-        value = json.loads(path.read_text())
-        return value if isinstance(value, dict) else {'state': 'blocked', 'reason': 'unreadable recovery state'}
-    except (OSError, ValueError):
-        return {'state': 'blocked', 'reason': 'unreadable recovery state'}
-
-
-def set_recovery(section, project, value):
-    """Persist durably (written, flushed and renamed into place) before the caller changes anything live."""
-    directory = project_dir(section, project)
-    temporary = directory / (RECOVERY_FILE + '.tmp')
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump({**value, 'updated': int(time.time())}, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, directory / RECOVERY_FILE)
-
-
-def clear_recovery(section, project):
-    (project_dir(section, project) / RECOVERY_FILE).unlink(missing_ok=True)
+    import recovery
+    return recovery.read(section, project)
 
 
 def guard_recovery(section, project, action):
-    """Refuse anything but read-only actions on a project whose recovery is unresolved or was interrupted."""
-    state = recovery_state(section, project) if section else None
-    if state and action not in READ_ONLY_ACTIONS:
-        reason = state.get('reason') or ('a restore or update was interrupted' if state.get('state') == 'in progress' else 'unresolved')
-        raise runtime.OutcomeUnknown(
-            f'{project} is blocked for recovery ({reason}). Its services stay stopped and every copy is kept. Inspect it, '
-            f'then remove {RECOVERY_FILE} from its project directory on the server once the live data is confirmed.')
+    import recovery
+    recovery.guard(section, project, action)
 
 
 def app_running(section, project, manifest):
@@ -694,50 +658,108 @@ def upgrade(agent, command, rule):
     kept['modules'] = [key for key in instance.get('modules', []) if key in manifest['modules']]
     kept['hostnames'] = {role: host for role, host in instance.get('hostnames', {}).items() if role in manifest['public']['roles']}
     updated = package.check_instance(manifest, kept)
-    previous = {name: (directory / name).read_text() for name in ('package.json', 'instance.json', 'generated.json', 'compose.yaml')
-                if (directory / name).exists()}
-    migrating = False
+    import hashlib
+    import recovery
+    names = ('package.json', 'instance.json', 'generated.json', 'compose.yaml', 'app.env')
+    previous = {name: (directory / name).read_text() for name in names if (directory / name).exists()}
+    digests = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in previous.items()}
+    record = {'action': 'upgrade', 'phase': 'prepared', 'job': command['job'], 'from': current['version'], 'to': manifest['version'],
+              'files': digests}
+    state = {'record': record, 'migration': False}
+
+    def mark(phase):
+        state['record'] = {**state['record'], 'phase': phase, 'migration': state['migration']}
+        recovery.persist(section, project, state['record'])
+
     try:
+        recovery.persist(section, project, record)
+    except ControlError as error:
+        if recovery.read(section, project) is not None:
+            try:
+                recovery._remove(directory / recovery.MARKER)
+            except OSError as remove:
+                raise runtime.OutcomeUnknown(f'The update did not start, but its recovery record could not be removed ({remove}); '
+                                             'the application keeps running and the project stays blocked.') from error
+        raise ControlError(f'The update did not start: {error}. Nothing was changed.') from error
+    try:
+        mark('rendering')
         render_files(agent, section, project, manifest, updated, generated)
         if manifest.get('database') and not command['args'].get('rollback'):
+            state['migration'] = True  # Recorded before the database is touched: from here it may have the new schema.
+            mark('migrating')
             compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '120', 'db',
                     timeout=180)
-            migrating = True  # From here the database may already have the new schema.
             migrated = run_job(section, project, manifest, updated, generated, 'migrate')
             if migrated is not None and migrated.get('ok') is not True:
                 raise ControlError('The migration reported a failure')
+        mark('starting new')
         start(section, project, manifest)
-    except ControlError as error:
-        for name, text in previous.items():
-            write(directory / name, text, 0o600 if name == 'generated.json' else 0o640)
-        if migrating:
-            # The previous version must not run on a database it may no longer match. Fail closed.
-            problems = []
-            try:
-                stop_application(section, project, current)
-            except ControlError as stop:
-                problems.append(f'the application could not be shown stopped ({stop})')
-            set_recovery(section, project, {'state': 'blocked', 'action': 'upgrade', 'job': command['job'],
-                                            'from': current['version'], 'to': manifest['version'],
-                                            'reason': f'the update to {manifest["version"]} failed after its migration started',
-                                            'problems': problems, 'cause': str(error)[:300]})
-            raise runtime.OutcomeUnknown(f'The update failed after its migration started ({error}). The application is stopped and '
-                                         'blocked: restore the pre-update recovery point, or finish the update, before restarting.') from error
-        try:
-            start(section, project, current)
-        except ControlError as restart:
-            try:
-                stop_application(section, project, current)
-            except ControlError:
-                pass
-            set_recovery(section, project, {'state': 'blocked', 'action': 'upgrade', 'job': command['job'],
-                                            'reason': f'the previous version {current["version"]} did not start again', 'cause': str(restart)[:300]})
-            raise runtime.OutcomeUnknown(f'The update failed ({error}) and the previous version did not start again ({restart}). '
-                                         'The application is stopped and blocked.') from error
-        raise ControlError(f'The update failed before any migration and {current["version"]} is running again: {error}') from error
+    except Exception as error:  # noqa: BLE001 - every failure is reconciled from observed state.
+        reconcile_upgrade(agent, section, project, directory, current, instance, generated, previous, digests, state, mark, error)
+    recovery.finish(section, project, state['record'], 'updated')
     remember(agent, project, manifest, updated, fingerprint(section, project, manifest))
     return {'package': f'{manifest["name"]}@{manifest["version"]}', 'previous': f'{current["name"]}@{current["version"]}',
             'detail': f'{"Rolled back" if command["args"].get("rollback") else "Updated"} from {current["version"]} to {manifest["version"]}'}
+
+
+def reconcile_upgrade(agent, section, project, directory, current, instance, generated, previous, digests, state, mark, error):
+    """After a failed update: the previous version starts again only through the recovery gate, and only if no migration
+    started and its configuration files are back byte for byte. Otherwise the project ends blocked. Always raises."""
+    import hashlib
+    import recovery
+    safe = instance if instance['profile'] == 'demo' else {**instance, 'outbound': 'disabled', 'activation': 'staged'}
+
+    def restore_files():
+        for name, text in previous.items():
+            write(directory / name, text, 0o600 if name in ('generated.json', 'app.env') else 0o640)
+
+    def fail(reason):
+        recovery.block(section, project, current, state['record'], [reason], error,
+                       stop_services=lambda: compose(section, project, 'stop', '--timeout', '20', *current['services'], timeout=180),
+                       render_safe=lambda: (restore_files(), render_files(agent, section, project, current, safe, generated)))
+
+    try:
+        mark('reconciling')
+    except ControlError:
+        pass
+    try:
+        compose(section, project, 'stop', '--timeout', '20', *current['services'], timeout=180)
+    except ControlError:
+        pass  # Observed next, never assumed.
+    stopped = lambda: not recovery.observe_services(project, current)['running']
+    try:
+        if not stopped():
+            fail('the application is still running')
+    except recovery.Unobservable as unknown:
+        fail(f'the application state could not be determined ({unknown})')
+    if state['migration']:
+        fail(f'the update to {state["record"]["to"]} failed after its migration started, so the database may no longer match '
+             f'{current["version"]}; restore the pre-update recovery point or finish the update')
+    try:
+        restore_files()
+    except OSError as write_error:
+        fail(f'the previous configuration could not be written back ({write_error})')
+
+    def files_match():
+        try:
+            return all(hashlib.sha256((directory / name).read_text().encode()).hexdigest() == digest for name, digest in digests.items())
+        except OSError as read_error:
+            raise recovery.Unobservable(f'the configuration could not be read back ({read_error})') from read_error
+    checks = [('the application is stopped', stopped), (f'the {current["version"]} configuration files', files_match),
+              ('no migration ran (from the persisted record)', lambda: state['migration'] is False and bool(digests))]
+    try:
+        verified = recovery.gate(f'version {current["version"]}', checks)
+    except recovery.Blocked as unproven:
+        fail(str(unproven))
+    try:
+        mark('starting previous')
+        recovery.start(verified, render=restore_files, rendered_matches=files_match,
+                       start_services=lambda: start(section, project, current))
+    except (recovery.StartFailed, ControlError) as failed:
+        fail(f'the previous version {current["version"]} did not start again ({failed})')
+    recovery.finish(section, project, state['record'], 'reverted')
+    raise ControlError(f'The update failed before any migration and {current["version"]} is running again, its configuration '
+                       f'verified: {error}')
 
 
 def health_check(agent, command, rule):

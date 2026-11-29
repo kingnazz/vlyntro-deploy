@@ -100,17 +100,21 @@ as **needs review** and leaves `recovery.json` in the project's directory on the
 - the agent refuses every action on the project except logs, DNS and health checks and isolated restore tests,
   across restarts.
 
-`recovery.json` records which copies exist and what the original looked like before the swap: the database OID, every
-table's row count and every volume's digest.
+`recovery.json` records its `phase`, which copies exist, and, once measured, what the original looked like before the swap
+(`baseline`): the database OID, every table's row count and every volume's digest. Verified outcomes are appended to
+`recovery-history.jsonl` before the record is removed. See [recovery safety](../phase-5/recovery.md).
 
 To resolve:
 
-1. Read `recovery.json` (`problems`, `cause`, `databases`, `volumes`, `expected`).
+1. Read `recovery.json` (`phase`, `reason`, `cause`, `services`, `databases`, `volumes`, `baseline`). `services` lists what was
+   confirmed stopped; if it is missing, the state of the services could not be determined: check them first.
+   Without a `baseline`, the application was stopped before the original could be measured and the swap never began;
+   confirm the data by hand before continuing.
 2. Find the original database by identity, not by name. Run `SELECT oid, datname FROM pg_database;` as the database
-   user. The original has `expected.original_oid`. If it is not under the live name, rename the live database aside
+   user. The original has `baseline.original_oid`. If it is not under the live name, rename the live database aside
    and the original back in one transaction, with the application stopped.
-3. Compare each live volume's digest with `expected.digests`. Copy the `-pre-` volume back where it differs.
-4. Check the row counts against `expected.counts`. Do not continue until the database, its counts and every volume
+3. Compare each live volume's digest with `baseline.digests`. Copy the `-pre-` volume back where it differs.
+4. Check the row counts against `baseline.counts`. Do not continue until the database, its counts and every volume
    match. If they cannot be made to match, restore from a recovery point instead.
 5. Remove `recovery.json`, acknowledge the job in Deploy, then go live (or resume) from Deploy.
 6. Drop the copies you no longer need. Deploy never drops them while a project is blocked.

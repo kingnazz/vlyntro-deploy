@@ -470,10 +470,18 @@ def fail_closed_rollback(service, queue, job_done, instance_status, data_point, 
 
     step('Fail-closed rollback 3: copying a volume back fails')
 
+    def swap_partial(packages_, source, target):
+        """The trigger for a copy back: the restored volume is partly copied into place (the live volume changed),
+        then the copy fails."""
+        if '-restore-' in source:
+            backup_agent.helper(packages_, [(target, '/v', 'rw')], 'echo partly-copied > /v/partial.txt')
+            raise ControlError('injected: copying the restored volume into place failed part way')
+        return real_copy(packages_, source, target)
+
     def copy_back_fails(packages_, source, target):
         if '-pre-' in source:
             raise ControlError('injected: copying the original volume back failed')
-        return swap_fails(packages_, source, target)
+        return swap_partial(packages_, source, target)
     job = restore({'copy_volume': copy_back_fails})
     state = assert_blocked(job, 'copying the documents volume back failed')
     print('   the volume copy back failed; the database was left as it was, nothing started; blocked')
@@ -482,7 +490,7 @@ def fail_closed_rollback(service, queue, job_done, instance_status, data_point, 
     step('Fail-closed rollback 4: a volume comes back with different bytes')
 
     def copy_back_corrupt(packages_, source, target):
-        result = swap_fails(packages_, source, target)
+        result = swap_partial(packages_, source, target)
         if '-pre-' in source:
             backup_agent.helper(packages_, [(target, '/v', 'rw')], 'echo tampered > /v/unexpected.txt')
         return result

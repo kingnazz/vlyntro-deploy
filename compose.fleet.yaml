@@ -19,7 +19,8 @@ services:
       ACCESS_AUDIENCE: "${ACCESS_AUDIENCE:?Set the dashboard application AUD}"
       ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
       ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
-      PUBLIC_ORIGIN: https://deploy.vlyntro.com
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-https://deploy.vlyntro.com}"
+      DEPLOYED_AT: "${DEPLOYED_AT:-}"
       CONTROL_SOCKET: /control/worker.sock
     volumes:
       - dashboard-data:/app/data

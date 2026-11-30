@@ -2,6 +2,7 @@
 import datetime as dt
 import itertools
 import json
+import os
 import time
 
 import charts
@@ -181,6 +182,14 @@ def layout(title, active, body, notice='', identity='', mode='read-only', refres
     meta = '<meta http-equiv="refresh" content="15">' if refresh else ''
     title = f'Error: {title}' if failed else title
     who = f'<p class="identity">{esc(identity)}<span>{esc(mode)}</span></p>' if identity else ''
+    version = os.getenv('DEPLOY_VERSION')
+    revision = os.getenv('DEPLOY_REVISION')
+    deployed = os.getenv('DEPLOYED_AT')
+    release = ''
+    if version and revision:
+        timestamp = f'<time datetime="{esc(deployed)}">{esc(deployed)}</time>' if deployed else 'Unrecorded'
+        release = (f'<footer class="release-details"><span>Version {esc(version)}</span>'
+                   f'<span>Commit <code>{esc(revision)}</code></span><span>Deployed {timestamp}</span></footer>')
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light"><meta name="theme-color" content="#f2ece2">{meta}
@@ -190,7 +199,7 @@ def layout(title, active, body, notice='', identity='', mode='read-only', refres
 <header class="rail"><a class="brand" href="/"><img src="/brand.svg" width="34" height="34" alt="">
 <span class="brand-name">vlyntro<span aria-hidden="true">.</span><strong>Deploy</strong></span></a>
 <nav class="rail-nav" aria-label="Sections">{nav}</nav>{who}</header>
-<main id="main" class="page">{banner}{body}</main>
+<main id="main" class="page">{banner}{body}{release}</main>
 <nav class="tabs" aria-label="Sections">{tabs}</nav></body></html>'''
 
 

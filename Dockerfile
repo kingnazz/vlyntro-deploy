@@ -13,6 +13,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py style.css brand.svg manrope.woff2 FONT-LICENSE.txt ./
 RUN rm -f test_*.py testkit.py provider_mocks.py && install -d -m 0700 -o 10001 -g 10001 /app/data /state /control && chown -R 10001:10001 /app
 USER 10001:10001
+ARG DEPLOY_VERSION
+ARG DEPLOY_REVISION
+LABEL org.opencontainers.image.source="https://github.com/kingnazz/vlyntro-deploy" \
+      org.opencontainers.image.version="${DEPLOY_VERSION}" \
+      org.opencontainers.image.revision="${DEPLOY_REVISION}"
 ENV BIND_HOST=0.0.0.0 PORT=8080 DB_PATH=/app/data/deploy.db PYTHONDONTWRITEBYTECODE=1
+ENV DEPLOY_VERSION=${DEPLOY_VERSION} DEPLOY_REVISION=${DEPLOY_REVISION}
 EXPOSE 8080
 CMD ["python", "app.py"]

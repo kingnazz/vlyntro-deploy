@@ -1,0 +1,62 @@
+name: Build Linux AMD64 images
+
+on:
+  push:
+    branches: [codex/phase-5-rollout]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  images:
+    if: >-
+      github.repository == 'kingnazz/vlyntro-deploy' &&
+      github.actor == 'kingnazz' && github.triggering_actor == 'kingnazz' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/phase-5-rollout')
+    runs-on: vlyntro-deploy-mac-studio-linux-arm64
+    timeout-minutes: 25
+    steps:
+      - name: Verify the isolated worker
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_KIND" = self-hosted
+          test "$RUNNER_OS" = Linux && test "$RUNNER_ARCH" = ARM64
+          docker info --format '{{json .SecurityOptions}}' | grep -q rootless
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build and publish by commit
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="phase-5.${GITHUB_RUN_NUMBER}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          for component in vlyntro-deploy vlyntro-backup-server; do
+            dockerfile=Dockerfile
+            if [[ "$component" == vlyntro-backup-server ]]; then
+              dockerfile=ops/synology/Dockerfile
+            fi
+            image="ghcr.io/kingnazz/$component"
+            metadata="$RUNNER_TEMP/$component.json"
+            docker buildx build --platform linux/amd64 --file "$dockerfile" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$version" \
+              --build-arg "DEPLOY_VERSION=$version" --build-arg "DEPLOY_REVISION=$GITHUB_SHA" \
+              --tag "$image:$GITHUB_SHA" --metadata-file "$metadata" --push .
+            digest=$(jq -er '."containerimage.digest"' "$metadata")
+            docker buildx imagetools inspect "$image@$digest" --raw |
+              jq -e '.manifests | any(.platform.os == "linux" and .platform.architecture == "amd64")'
+            printf '%s@%s\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          done
+          printf '\nVersion %s · commit %s\n' "$version" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

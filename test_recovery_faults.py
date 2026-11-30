@@ -500,6 +500,8 @@ class UpgradeWorld(World):
             raise OSError(f'injected: file write response lost ({fault})')
 
     def run_job(self, section, project, manifest, instance, generated, name, login=None, extra=None):
+        if self.running():
+            raise Violation('application containers were still running when the migration started')
         mode = self.hit('migrate')
         if mode == 'before':
             raise ControlError('injected: migration did not run')
@@ -524,6 +526,7 @@ class UpgradeWorld(World):
                 raise Violation(f'I1: previous version started on schema {self.schema} / {self.config_version()} ({self.faults})')
             self.starts.append('previous')
         else:
+            self.services = {name: self.services.get(name, 'created') for name in manifest['services']}
             self.starts.append('new')
         if mode == 'before':
             raise ControlError('injected: start failed before taking effect')
@@ -535,7 +538,7 @@ class UpgradeWorld(World):
             raise ControlError(f'injected: start response lost ({mode})')
 
 
-def run_upgrade(test, fault=None):
+def run_upgrade(test, fault=None, updated_services=None):
     root = Path(tempfile.mkdtemp())
     test.addCleanup(__import__('shutil').rmtree, root, True)
     (root / 'crm-x').mkdir()
@@ -545,7 +548,8 @@ def run_upgrade(test, fault=None):
     patches = [patch.multiple(instances, load=lambda section_, project: (root / 'crm-x', CURRENT, dict(INSTANCE), {}),
                               ensure_images=lambda *a: None, render_files=world.render, compose=world.compose, run_job=world.run_job,
                               start=world.start, write=world.write, remember=lambda *a: None, fingerprint=lambda *a: 'f'),
-               patch.multiple(recovery, _write=world.marker_write, _remove=world.marker_remove, gate=world.gate),
+               patch.multiple(recovery, _write=world.marker_write, _remove=world.marker_remove, gate=world.gate,
+                              stop_services=lambda project, manifest: world.compose(section, project, 'stop', *manifest['services'])),
                patch.multiple(runtime, docker=world.docker),
                patch('package.validate', lambda manifest: manifest), patch('package.digest', lambda manifest: manifest['version']),
                patch('package.check_instance', lambda manifest, instance: instance)]
@@ -553,7 +557,10 @@ def run_upgrade(test, fault=None):
         item.start()
     try:
         agent = SimpleNamespace(policy=lambda: {'packages': section})
-        command = {'project': 'crm-x', 'job': 'j' * 32, 'args': {'manifest': {**CURRENT, 'version': '2.0.0'}}}
+        manifest = {**CURRENT, 'version': '2.0.0'}
+        if updated_services:
+            manifest['services'] = updated_services
+        command = {'project': 'crm-x', 'job': 'j' * 32, 'args': {'manifest': manifest}}
         try:
             instances.upgrade(agent, command, {})
             outcome = ('updated', '')
@@ -606,3 +613,17 @@ class UpgradeFaultMatrix(unittest.TestCase):
             self.assertEqual('blocked', world.outcome[0], world.outcome)
             self.assertNotIn('previous', world.starts)
             self.assertIn('after its migration started', world.outcome[1])
+
+    def test_lost_start_stops_services_added_by_the_update(self):
+        world = run_upgrade(self, ('start', 'lost', 1), {**CURRENT['services'], 'scheduler': {}})
+        self.assertEqual('blocked', world.outcome[0])
+        self.assertEqual([], world.running())
+        self.assertIn('Confirmed stopped: scheduler, web, worker', world.outcome[1])
+
+    def test_stop_uses_project_labels_and_container_ids_without_compose_files(self):
+        manifest = {'services': ['web', 'scheduler', 'job-migrate']}
+        output = b'a\tweb\texited\nb\tscheduler\trunning\nc\tdb\trunning\nd\tjob-migrate\trunning\n'
+        with patch('runtime.docker', return_value=output) as listing, patch('runtime.mutate') as mutate:
+            recovery.stop_services('crm-x', manifest)
+        self.assertIn('label=com.docker.compose.project=crm-x', listing.call_args.args)
+        mutate.assert_called_once_with('stop', '--time', '20', 'b', 'd', timeout=180)

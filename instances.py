@@ -660,7 +660,7 @@ def upgrade(agent, command, rule):
     updated = package.check_instance(manifest, kept)
     import hashlib
     import recovery
-    names = ('package.json', 'instance.json', 'generated.json', 'compose.yaml', 'app.env')
+    names = ('package.json', 'instance.json', 'generated.json', 'compose.yaml', 'compose.resources.yaml', 'app.env', 'db.env')
     previous = {name: (directory / name).read_text() for name in names if (directory / name).exists()}
     digests = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in previous.items()}
     record = {'action': 'upgrade', 'phase': 'prepared', 'job': command['job'], 'from': current['version'], 'to': manifest['version'],
@@ -682,6 +682,10 @@ def upgrade(agent, command, rule):
                                              'the application keeps running and the project stays blocked.') from error
         raise ControlError(f'The update did not start: {error}. Nothing was changed.') from error
     try:
+        mark('stopping')
+        compose(section, project, 'stop', '--timeout', '20', *current['services'], timeout=180)
+        if recovery.observe_services(project, current)['running']:
+            raise ControlError('the application is still running before the update')
         mark('rendering')
         render_files(agent, section, project, manifest, updated, generated)
         if manifest.get('database') and not command['args'].get('rollback'):
@@ -695,27 +699,34 @@ def upgrade(agent, command, rule):
         mark('starting new')
         start(section, project, manifest)
     except Exception as error:  # noqa: BLE001 - every failure is reconciled from observed state.
-        reconcile_upgrade(agent, section, project, directory, current, instance, generated, previous, digests, state, mark, error)
+        reconcile_upgrade(agent, section, project, directory, current, manifest, instance, generated, previous, digests,
+                          state, mark, error)
     recovery.finish(section, project, state['record'], 'updated')
     remember(agent, project, manifest, updated, fingerprint(section, project, manifest))
     return {'package': f'{manifest["name"]}@{manifest["version"]}', 'previous': f'{current["name"]}@{current["version"]}',
             'detail': f'{"Rolled back" if command["args"].get("rollback") else "Updated"} from {current["version"]} to {manifest["version"]}'}
 
 
-def reconcile_upgrade(agent, section, project, directory, current, instance, generated, previous, digests, state, mark, error):
+def reconcile_upgrade(agent, section, project, directory, current, attempted, instance, generated, previous, digests, state, mark, error):
     """After a failed update: the previous version starts again only through the recovery gate, and only if no migration
     started and its configuration files are back byte for byte. Otherwise the project ends blocked. Always raises."""
     import hashlib
     import recovery
     safe = instance if instance['profile'] == 'demo' else {**instance, 'outbound': 'disabled', 'activation': 'staged'}
+    services = set(current['services']) | set(attempted['services'])
+    if 'migrate' in attempted.get('jobs', {}):
+        services.add('job-migrate')
+    observed = {'services': sorted(services)}
+
+    def stop():
+        recovery.stop_services(project, observed)
 
     def restore_files():
         for name, text in previous.items():
-            write(directory / name, text, 0o600 if name in ('generated.json', 'app.env') else 0o640)
+            write(directory / name, text, 0o600 if name in ('generated.json', 'app.env', 'db.env') else 0o640)
 
     def fail(reason):
-        recovery.block(section, project, current, state['record'], [reason], error,
-                       stop_services=lambda: compose(section, project, 'stop', '--timeout', '20', *current['services'], timeout=180),
+        recovery.block(section, project, observed, state['record'], [reason], error, stop_services=stop,
                        render_safe=lambda: (restore_files(), render_files(agent, section, project, current, safe, generated)))
 
     try:
@@ -723,10 +734,10 @@ def reconcile_upgrade(agent, section, project, directory, current, instance, gen
     except ControlError:
         pass
     try:
-        compose(section, project, 'stop', '--timeout', '20', *current['services'], timeout=180)
+        stop()
     except ControlError:
         pass  # Observed next, never assumed.
-    stopped = lambda: not recovery.observe_services(project, current)['running']
+    stopped = lambda: not recovery.observe_services(project, observed)['running']
     try:
         if not stopped():
             fail('the application is still running')

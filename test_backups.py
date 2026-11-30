@@ -814,6 +814,7 @@ class UpgradeFailClosedTests(unittest.TestCase):
                    patch('instances.ensure_images'), patch('instances.render_files'), patch('instances.compose'),
                    patch('instances.run_job', side_effect=lambda *a, **k: {'ok': not migrate_fails}),
                    patch('instances.start', side_effect=start), patch('instances.app_running', return_value=[]),
+                   patch('recovery.stop_services'),
                    patch('recovery.observe_services', return_value={'running': [], 'stopped': ['web']}),
                    patch('instances.remember'), patch('instances.fingerprint')]
         for item in patches:

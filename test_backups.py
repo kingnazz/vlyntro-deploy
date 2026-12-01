@@ -724,9 +724,13 @@ class StagedRestoreTests(unittest.TestCase):
                 instances.guard_recovery(self.section, 'crm-x', action)
         for action in ('logs', 'restore-test', 'health-check', 'dns-check'):
             instances.guard_recovery(self.section, 'crm-x', action)
-        (Path(self.section['root']) / 'crm-x' / 'recovery.json').write_text('not json')
-        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'unreadable'):
-            instances.guard_recovery(self.section, 'crm-x', 'start')
+        marker = Path(self.section['root']) / 'crm-x' / 'recovery.json'
+        for content in ('not json', '{}', '{"phase":null}'):
+            with self.subTest(content):
+                marker.write_text(content)
+                with self.assertRaisesRegex(runtime.OutcomeUnknown, 'unreadable'):
+                    instances.guard_recovery(self.section, 'crm-x', 'start')
+                instances.guard_recovery(self.section, 'crm-x', 'logs')
 
     def test_a_verified_rollback_restarts_only_after_identity_counts_and_checksums(self):
         host = FakeHost(self, fail={self.SWAP_FAILS})
@@ -814,6 +818,7 @@ class UpgradeFailClosedTests(unittest.TestCase):
                    patch('instances.ensure_images'), patch('instances.render_files'), patch('instances.compose'),
                    patch('instances.run_job', side_effect=lambda *a, **k: {'ok': not migrate_fails}),
                    patch('instances.start', side_effect=start), patch('instances.app_running', return_value=[]),
+                   patch('recovery.stop_services'),
                    patch('recovery.observe_services', return_value={'running': [], 'stopped': ['web']}),
                    patch('instances.remember'), patch('instances.fingerprint')]
         for item in patches:

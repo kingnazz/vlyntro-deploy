@@ -65,13 +65,15 @@ A marker left in any other phase, for example after the agent itself died, block
 stateDiagram-v2
     [*] --> Prepared: persist marker with the previous configuration's digests
     Prepared --> Refused: marker write fails and is shown absent
-    Prepared --> Rendering: persist, write the new version's configuration
+    Prepared --> Stopping: persist, stop the original services and verify they stopped
+    Stopping --> Rendering: persist, write the new version's configuration
     Rendering --> Migrating: persist "migration started", migrate (database packages)
     Rendering --> StartingNew: no database, or a rollback by digest
     Migrating --> StartingNew: persist
     StartingNew --> Updated: started
     Updated --> [*]: finish("updated")
-    Rendering --> Reconciling: any error
+    Stopping --> Reconciling: any error
+    Rendering --> Reconciling
     Migrating --> Reconciling
     StartingNew --> Reconciling
     Reconciling --> Blocked: not observed stopped
@@ -82,6 +84,9 @@ stateDiagram-v2
     StartingPrevious --> Reverted: started
     Reverted --> [*]: finish("reverted")
 ```
+
+Update reconciliation stops both versions' application services and any unfinished migration container by their Docker
+project and service labels. It can do this after the Compose file has changed. The database container stays up.
 
 ## Clearing a block
 

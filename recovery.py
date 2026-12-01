@@ -88,12 +88,14 @@ def _remove(path):
 def read(section, project):
     path = _directory(section, project) / MARKER
     try:
-        if not path.exists():
-            return None
         value = json.loads(path.read_text())
-        return value if isinstance(value, dict) else {'phase': 'blocked', 'reason': 'unreadable recovery state'}
+        if isinstance(value, dict) and isinstance(value.get('phase'), str) and value['phase']:
+            return value
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
-        return {'phase': 'blocked', 'reason': 'unreadable recovery state'}
+        pass
+    return {'phase': 'blocked', 'reason': 'unreadable recovery state'}
 
 
 def persist(section, project, record):
@@ -136,7 +138,7 @@ def finish(section, project, record, outcome):
 def guard(section, project, action):
     """Refuse every non-read-only action while any recovery record exists, whatever its phase."""
     state = read(section, project) if section else None
-    if state and action not in READ_ONLY_ACTIONS:
+    if state is not None and action not in READ_ONLY_ACTIONS:
         reason = state.get('reason') or (f'a {state.get("action", "recovery")} did not finish (phase {state.get("phase", "unknown")})')
         raise runtime.OutcomeUnknown(
             f'{project} is blocked for recovery ({reason}). Its application stays stopped and every copy is kept. Inspect it, '
@@ -154,11 +156,25 @@ def observe_services(project, manifest):
         raise Unobservable(f'the containers could not be listed ({error})') from error
     states = {}
     for line in output.splitlines():
-        if '\t' in line:
-            name, state = line.split('\t', 1)
-            states.setdefault(name, []).append(state.strip())
+        name, separator, state = line.partition('\t')
+        if not separator or not state.strip():
+            raise Unobservable('the container listing could not be read')
+        states.setdefault(name, []).append(state.strip())
     running = sorted(name for name in manifest['services'] if any(state not in ('exited', 'created', 'dead') for state in states.get(name, [])))
     return {'running': running, 'stopped': sorted(set(manifest['services']) - set(running))}
+
+
+def stop_services(project, manifest):
+    """Stop matching containers by project and service even when the Compose file changed or is unreadable."""
+    output = runtime.docker('ps', '--all', '--no-trunc', '--filter', f'label=com.docker.compose.project={project}',
+                            '--format', '{{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}', timeout=30).decode()
+    try:
+        containers = [container for container, service, state in (row.split('\t', 2) for row in output.splitlines())
+                      if service in manifest['services'] and state not in ('exited', 'created', 'dead')]
+    except ValueError as error:
+        raise Unobservable('the container listing could not be read') from error
+    if containers:
+        runtime.mutate('stop', '--time', '20', *containers, timeout=180)
 
 
 def read_rendered(section, project):
@@ -183,9 +199,7 @@ def gate(target, checks):
         try:
             if check() is not True:
                 problems.append(f'{description} does not hold')
-        except Unobservable as error:
-            problems.append(f'{description} could not be verified ({error})')
-        except ControlError as error:
+        except Exception as error:  # A failed verifier cannot provide proof.
             problems.append(f'{description} could not be verified ({error})')
     if problems:
         raise Blocked('; '.join(problems))

@@ -1,0 +1,50 @@
+name: Build disposable Linux AMD64 CRM fixtures
+
+on:
+  push:
+    branches: [codex/phase-5-artifact-transfer]
+    paths: [.github/workflows/crm-acceptance-fixtures.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase5-disposable-crm
+  cancel-in-progress: true
+
+jobs:
+  images:
+    if: github.repository == 'kingnazz/vlyntro-deploy' && github.actor == 'kingnazz' && github.triggering_actor == 'kingnazz'
+    runs-on: vlyntro-deploy-mac-studio-linux-arm64
+    timeout-minutes: 15
+    steps:
+      - name: Verify the dedicated rootless runner
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_KIND" = self-hosted && test "$RUNNER_ARCH" = ARM64
+          docker info --format '{{json .SecurityOptions}}' | grep -q rootless
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build the existing reference CRM at two fixture image revisions
+        run: |
+          set -euo pipefail
+          out="$HOME/phase5-crm-fixtures"
+          install -d -m 0700 "$out"
+          database=$(docker buildx imagetools inspect postgres:17-alpine --format '{{json .Manifest}}' | jq -er '.digest')
+          printf 'docker.io/library/postgres:17-alpine@%s\n' "$database" > "$out/postgres.ref"
+          for version in 1.0.0 1.0.1; do
+            tag="phase5-reference-crm:$version"
+            docker buildx build --platform linux/amd64 --load --tag "$tag" \
+              --build-arg "BASE=postgres:17-alpine@$database" \
+              --label "org.opencontainers.image.version=$version" ops/reference-crm
+            docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$tag" > "$out/$version.identity"
+            grep -q 'linux/amd64$' "$out/$version.identity"
+            docker save "$tag" | gzip -1 > "$out/$version.tar.gz"
+          done
+          cd "$out"
+          sha256sum *.tar.gz *.identity postgres.ref > SHA256SUMS
+          cat SHA256SUMS

@@ -3,6 +3,7 @@ name: Export the verified Phase 5 image for Seattle
 on:
   push:
     branches: [codex/phase-5-artifact-transfer]
+    paths: [.github/workflows/staging-export.yml]
 
 permissions:
   packages: read
@@ -17,8 +18,9 @@ jobs:
     runs-on: vlyntro-deploy-mac-studio-linux-arm64
     timeout-minutes: 12
     env:
-      DEPLOY: ghcr.io/kingnazz/vlyntro-deploy@sha256:45403b0469c513d0c030130243aa608ff8c74e5ab0488bcbc5b733946e7047c8
-      BACKUP: ghcr.io/kingnazz/vlyntro-backup-server@sha256:93c15ab0d99e48ea4eda57720ccbda1ac47799337f2c7f5bdfa00b0a61594e6a
+      DEPLOY: ghcr.io/kingnazz/vlyntro-deploy@sha256:59b0d902f457afece37187b890f44910209de0f90182a0ebf068709cdb3d2598
+      BACKUP: ghcr.io/kingnazz/vlyntro-backup-server@sha256:5244444e789bd80123d5b0a5cb9b442e6b73142090c3948be5fe0152ffe314cb
+      REVISION: 1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b
     steps:
       - name: Export the private release
         env:
@@ -32,22 +34,18 @@ jobs:
           export DOCKER_CONFIG="$(mktemp -d)"
           trap 'docker logout ghcr.io >/dev/null; rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          cd "$RUNNER_TEMP"
-          mkdir -p phase5-images
-          cd phase5-images
+          umask 077
+          archive="$HOME/phase5-main-$REVISION"
+          mkdir -p "$archive"
+          cd "$archive"
           for component in DEPLOY BACKUP; do
             image="${!component}"
             docker pull --platform linux/amd64 "$image"
-            tag="vlyntro-phase5-${component,,}:41f049d"
+            tag="vlyntro-phase5-${component,,}:$REVISION"
             docker tag "$image" "$tag"
             docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag" > "${component,,}.identity"
-            grep -Eq '^sha256:[a-f0-9]{64} linux/amd64 41f049d33d6bd90c0d204e22b623546dc0378ba3$' "${component,,}.identity"
+            grep -Eq "^sha256:[a-f0-9]{64} linux/amd64 $REVISION$" "${component,,}.identity"
             docker save "$tag" | gzip -1 > "${component,,}.tar.gz"
           done
           sha256sum ./*.tar.gz ./*.identity > SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: phase5-linux-amd64
-          path: ${{ runner.temp }}/phase5-images/
-          retention-days: 3
-          compression-level: 0
+          cat SHA256SUMS

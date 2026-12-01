@@ -89,11 +89,13 @@ def read(section, project):
     path = _directory(section, project) / MARKER
     try:
         value = json.loads(path.read_text())
-        return value if isinstance(value, dict) else {'phase': 'blocked', 'reason': 'unreadable recovery state'}
+        if isinstance(value, dict) and isinstance(value.get('phase'), str) and value['phase']:
+            return value
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return {'phase': 'blocked', 'reason': 'unreadable recovery state'}
+        pass
+    return {'phase': 'blocked', 'reason': 'unreadable recovery state'}
 
 
 def persist(section, project, record):
@@ -136,7 +138,7 @@ def finish(section, project, record, outcome):
 def guard(section, project, action):
     """Refuse every non-read-only action while any recovery record exists, whatever its phase."""
     state = read(section, project) if section else None
-    if state and action not in READ_ONLY_ACTIONS:
+    if state is not None and action not in READ_ONLY_ACTIONS:
         reason = state.get('reason') or (f'a {state.get("action", "recovery")} did not finish (phase {state.get("phase", "unknown")})')
         raise runtime.OutcomeUnknown(
             f'{project} is blocked for recovery ({reason}). Its application stays stopped and every copy is kept. Inspect it, '

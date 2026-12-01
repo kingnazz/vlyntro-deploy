@@ -724,9 +724,13 @@ class StagedRestoreTests(unittest.TestCase):
                 instances.guard_recovery(self.section, 'crm-x', action)
         for action in ('logs', 'restore-test', 'health-check', 'dns-check'):
             instances.guard_recovery(self.section, 'crm-x', action)
-        (Path(self.section['root']) / 'crm-x' / 'recovery.json').write_text('not json')
-        with self.assertRaisesRegex(runtime.OutcomeUnknown, 'unreadable'):
-            instances.guard_recovery(self.section, 'crm-x', 'start')
+        marker = Path(self.section['root']) / 'crm-x' / 'recovery.json'
+        for content in ('not json', '{}', '{"phase":null}'):
+            with self.subTest(content):
+                marker.write_text(content)
+                with self.assertRaisesRegex(runtime.OutcomeUnknown, 'unreadable'):
+                    instances.guard_recovery(self.section, 'crm-x', 'start')
+                instances.guard_recovery(self.section, 'crm-x', 'logs')
 
     def test_a_verified_rollback_restarts_only_after_identity_counts_and_checksums(self):
         host = FakeHost(self, fail={self.SWAP_FAILS})

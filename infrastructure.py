@@ -292,7 +292,8 @@ def quote(executor, actor, request):
         with executor.store.connection() as db:
             retry = db.execute("SELECT 1 FROM provisions WHERE host=? AND status IN ('failed', 'cancelled')", (host,)).fetchone()
         # Only the pending registration left by an earlier purchase that bought nothing can be reused.
-        if not retry or registered['status'] == 'enrolled':
+        if (not retry or registered['status'] == 'enrolled'
+                or registered['attachment_mode'] != fleet_module.COMPOSE_ATTACHMENT):
             raise ControlError(f'{host} is already registered. Choose another server ID.')
     if any(item.get('name') == host for item in json.loads(row['discovered'] or '[]')):
         raise ControlError(f'A server named {host} already exists in this provider account. Register it instead of buying another.')
@@ -613,6 +614,9 @@ def link(executor, actor, request):
     if found.get('renewal_date') and DATE.fullmatch(found['renewal_date']):
         values['renewal'] = found['renewal_date']
     with executor.store.connection(write=True) as db:
+        target = db.execute('SELECT attachment_mode FROM servers WHERE host=?', (host,)).fetchone()
+        if target is None or target['attachment_mode'] != fleet_module.COMPOSE_ATTACHMENT:
+            raise ControlError('Provider linking is unavailable for native ArcArchive attachments.')
         other = db.execute('SELECT host FROM server_profiles WHERE connection=? AND remote_id=? AND host!=?',
                            (row['id'], remote_id, host)).fetchone()
         if other:
@@ -631,6 +635,7 @@ def production_running(executor, host):
 def check_power(executor, server, project):
     if server != 'controller':
         raise ControlError('Power operations run on the controller')
+    onboarding.compose_host(executor, project)
     found = profile(executor, project)
     if not found['connection'] or not found['remote_id']:
         raise ControlError('Link this server to its provider first')
@@ -644,6 +649,7 @@ def check_power(executor, server, project):
 
 def power_job(operation):
     def run(executor, job):
+        onboarding.compose_host(executor, job['project'])
         found = profile(executor, job['project'])
         row = connection(executor, found['connection'])
         try:

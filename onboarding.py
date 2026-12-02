@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import fleet
 import lifecycle
 import protocol
 import vault
@@ -284,10 +285,19 @@ def row(executor, server):
     return data
 
 
+def compose_host(executor, server):
+    registered = next((item for item in executor.fleet.servers() if item['host'] == server), None)
+    if registered is None:
+        raise ControlError('Register the server before onboarding it.')
+    if registered.get('attachment_mode', fleet.COMPOSE_ATTACHMENT) != fleet.COMPOSE_ATTACHMENT:
+        raise ControlError('Standard Deploy onboarding cannot run on a native ArcArchive attachment.')
+    return registered
+
+
 def begin(executor, actor, request):
     server = lifecycle.text(request, 'server', 63)
-    registered = next((item for item in executor.fleet.servers() if item['host'] == server), None)
-    if registered is None or registered['status'] == 'enrolled':
+    registered = compose_host(executor, server)
+    if registered['status'] == 'enrolled':
         raise ControlError('Onboard a registered server that has not enrolled yet')
     with executor.store.connection() as db:
         previous = db.execute('SELECT status FROM onboarding WHERE server=?', (server,)).fetchone()
@@ -305,8 +315,8 @@ def begin(executor, actor, request):
 
 def scan(executor, actor, request):
     server = lifecycle.text(request, 'server', 63)
+    registered = compose_host(executor, server)
     record = row(executor, server)
-    registered = next(item for item in executor.fleet.servers() if item['host'] == server)
     address, port = registered.get('address', ''), int(lifecycle.text(request, 'port', 5) or 22)
     if not ADDRESS.fullmatch(address or '') or not 1 <= port <= 65535:
         raise ControlError('Record the server’s public IP address first')
@@ -324,6 +334,7 @@ def scan(executor, actor, request):
 
 def trust(executor, actor, request):
     server = lifecycle.text(request, 'server', 63)
+    compose_host(executor, server)
     record = row(executor, server)
     chosen = lifecycle.text(request, 'fingerprint', 60)
     candidates = (record['steps'] or [{}])[0].get('candidates', {})
@@ -340,6 +351,7 @@ def trust(executor, actor, request):
 def check(executor, server, project):
     if server != 'controller':
         raise ControlError('Bootstrap runs on the controller')
+    compose_host(executor, project)
     record = row(executor, project)
     if not record['private_key']:
         raise ControlError('The bootstrap key was already used. Start onboarding again to issue a new one.')
@@ -353,7 +365,7 @@ def ssh_session(executor, server, record, text, timeout=1800):
     Returns (stdout, stderr, finished). Output written before a timeout is kept: it says which steps ran and
     whether the key was already removed.
     """
-    registered = next(item for item in executor.fleet.servers() if item['host'] == server)
+    registered = compose_host(executor, server)
     pinned = json.loads(record['host_key'])
     private, _ = vault.open_bytes(base64.b64decode(record['private_key']), executor.fleet.identity.box,
                                   context={'onboarding': server})
@@ -430,6 +442,7 @@ def cleanup_script(server):
 def check_cleanup(executor, server, project):
     if server != 'controller':
         raise ControlError('Key removal runs on the controller')
+    compose_host(executor, project)
     record = row(executor, project)
     if record['status'] != 'cleanup required' or not record['private_key'] or not record['host_key']:
         raise ControlError('There is no bootstrap key waiting to be removed from this server')

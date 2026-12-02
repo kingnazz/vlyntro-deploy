@@ -20,7 +20,7 @@ FORMS = {
     'review': ({'server', 'project', 'action'}, set(), 4096),
     'confirm': ({'id', 'confirmation'}, set(), 4096),
     'acknowledge': ({'id'}, set(), 4096),
-    'register': ({'host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose'}, set(), 4096),
+    'register': ({'host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose', 'attachment_mode'}, set(), 4096),
     'server-update': ({'host', 'address', 'hostname', 'label', 'provider', 'location', 'purpose'}, set(), 4096),
     'enroll-code': ({'server'}, set(), 4096),
     'template-register': ({'manifest'}, set(), 160 * 1024),
@@ -199,8 +199,9 @@ def _page(handler, path, query, values):
         waiting = bool(record and record['status'] == 'bootstrapped' and detail['server']['presence'] == 'awaiting first report')
         infrastructure = view(handler, 'infrastructure')
         item = next((entry for entry in infrastructure['servers'] if entry['host'] == parts[1]), None)
-        manage = pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
-                                               token, operator)
+        manage = ('' if detail['server'].get('attachment_mode') == 'arcarchive-native' else
+                  pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
+                                                token, operator))
         return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + manage, waiting
     return None
 
@@ -247,7 +248,8 @@ def destination(route, fields, result):
         anchor = f'#stage-{stage}' if stage else '#stages'
         return f'/promotions/{fields["plan"]}?ok={urllib.parse.quote(key)}{anchor}'
     if route == 'register':
-        return f'/servers/{fields["host"]}?ok=registered'
+        event = 'native-registered' if fields.get('attachment_mode') == 'arcarchive-native' else 'registered'
+        return f'/servers/{fields["host"]}?ok={event}'
     if route == 'provision-quote':
         return f'/servers/purchases/{result["provision"]}?ok=quoted'
     if route in ('provision-approve', 'provision-check', 'provision-cancel'):

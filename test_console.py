@@ -208,6 +208,33 @@ class ConsoleTests(unittest.TestCase):
         self.assertNotIn('Fetch host key', server)
         self.assertIn('Ownership and cost', server)
 
+    def test_native_arcarchive_registration_is_operator_only_and_never_bootstraps(self):
+        registration = {'host': 'archive-pilot', 'label': 'Archive pilot', 'environment': 'isolated',
+                        'address': '93.184.216.34', 'attachment_mode': 'arcarchive-native',
+                        'back': '/servers/new/existing'}
+        self.assertNotIn('ArcArchive appliance (register only)', self.fetch('/servers/new/existing', VIEW)[1])
+        self.assertIn('ArcArchive appliance (register only)', self.fetch('/servers/new/existing')[1])
+        self.assertEqual(self.fetch('/control/register', VIEW,
+            data={**registration, 'csrf': self.csrf(VIEW)})[0], 403)
+        with patch('onboarding.keypair') as keypair, patch('onboarding.ssh_session') as ssh:
+            status, _, headers = self.fetch('/control/register', data={**registration, 'csrf': self.csrf()})
+            self.assertEqual(status, 303)
+            self.assertIn('native-registered', headers['Location'])
+            content = self.fetch(headers['Location'])[1]
+            self.assertIn('Registered only.', content)
+            self.assertNotIn('Review bootstrap', content)
+            self.assertNotIn('Create bootstrap key', content)
+            for route, fields in (
+                ('onboard-begin', {'server': 'archive-pilot'}),
+                ('enroll-code', {'server': 'archive-pilot'}),
+                ('review', {'server': 'controller', 'project': 'archive-pilot', 'action': 'bootstrap'}),
+            ):
+                with self.subTest(route=route):
+                    self.assertEqual(self.fetch('/control/' + route, data={**fields,
+                        'csrf': self.csrf(), 'back': '/servers/archive-pilot'})[0], 409)
+            keypair.assert_not_called()
+            ssh.assert_not_called()
+
     def test_navigation_has_the_eight_sections(self):
         body = self.fetch('/')[1]
         rail = body.split('<nav class="rail-nav"', 1)[1].split('</nav>', 1)[0]

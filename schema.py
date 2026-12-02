@@ -40,6 +40,8 @@ PHASE_3 = [
     "ALTER TABLE servers ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE servers ADD COLUMN location TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE servers ADD COLUMN purpose TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE servers ADD COLUMN attachment_mode TEXT NOT NULL DEFAULT 'compose' "
+    "CHECK (attachment_mode IN ('compose', 'arcarchive-native'))",
     "ALTER TABLE servers ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
     "ALTER TABLE servers ADD COLUMN sign_key TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE servers ADD COLUMN box_key TEXT NOT NULL DEFAULT ''",

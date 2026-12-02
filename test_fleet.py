@@ -86,6 +86,39 @@ class FleetTests(unittest.TestCase):
         self.assertIn('client-northwind', detail['isolation'])
         self.assertNotIn('services', detail['snapshot'])
 
+    def test_arcarchive_reserves_a_dedicated_address_and_rejects_standard_enrollment(self):
+        self.h.request('register', host='archive-pilot', label='Archive pilot', environment='isolated',
+                       address='93.184.216.34', attachment_mode='arcarchive-native')
+        row = self.h.request('server', VIEW, server='archive-pilot')['server']
+        self.assertEqual((row['attachment_mode'], row['presence']), ('arcarchive-native', 'registered only'))
+        with self.assertRaisesRegex(ControlError, 'cannot share an address'):
+            self.h.request('register', host='compose-alias', label='Compose alias', environment='isolated',
+                           address='::ffff:93.184.216.34')
+        self.h.request('register', host='standard', label='Standard', environment='isolated',
+                       address='93.184.216.35')
+        with self.assertRaisesRegex(ControlError, 'cannot share an address'):
+            self.h.request('register', host='second-archive', label='Second', environment='isolated',
+                           address='93.184.216.35', attachment_mode='arcarchive-native')
+        with self.assertRaisesRegex(ControlError, 'address is fixed'):
+            self.h.request('server-update', host='archive-pilot', address='93.184.216.36')
+        with self.assertRaisesRegex(ControlError, 'cannot enroll'):
+            self.h.request('enroll-code', server='archive-pilot')
+        with self.assertRaisesRegex(ControlError, 'cannot share an address'):
+            self.h.request('server-update', host='standard', address='93.184.216.34')
+        self.assertEqual(self.h.request('enroll-code', server='standard')['server'], 'standard')
+
+    def test_arcarchive_registration_refuses_nonisolated_or_nonpublic_hosts(self):
+        for mode, environment, ip in (
+            ('arcarchive-native', 'production', '93.184.216.34'),
+            ('arcarchive-native', 'isolated', ''),
+            ('arcarchive-native', 'isolated', '10.0.0.2'),
+            ('arcarchive-native', 'isolated', '2606:4700:4700::1111'),
+            ('anything', 'isolated', '93.184.216.34'),
+        ):
+            with self.subTest(mode=mode, environment=environment, ip=ip), self.assertRaises(ControlError):
+                self.h.request('register', host='archive-pilot', label='Archive pilot',
+                               environment=environment, address=ip, attachment_mode=mode)
+
     def test_enrollment_code_is_single_use_and_controller_key_is_pinned(self):
         self.h.request('register', host='arcsales-01', label='ArcSales', environment='production')
         code = self.h.request('enroll-code', server='arcsales-01')

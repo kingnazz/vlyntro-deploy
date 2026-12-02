@@ -183,8 +183,8 @@ class Store:
 
     def migration(self, actor, source, destination):
         with self.connection(write=True) as db:
-            target = db.execute('SELECT environment FROM servers WHERE host=?', (destination,)).fetchone()
-            if not target or target[0] != 'isolated':
+            target = db.execute('SELECT environment, attachment_mode FROM servers WHERE host=?', (destination,)).fetchone()
+            if not target or target[0] != 'isolated' or target[1] != 'compose':
                 raise ControlError('Register an isolated destination to prepare a rehearsal')
             if db.execute('SELECT count(*) FROM migrations').fetchone()[0] >= 100:
                 raise ControlError('Migration plan registry is full')
@@ -285,9 +285,12 @@ class Executor:
             return self.store.acknowledge(value('id'), actor)
         if route == 'register':
             if self.fleet is None:
+                if value('attachment_mode') not in ('', 'compose'):
+                    raise ControlError('Native ArcArchive registration requires fleet mode.')
                 return self.store.register(actor, value('host').strip(), value('label').strip(), value('environment'))
             return self.fleet.register(actor, {key: value(key) for key in
-                                               ('host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose')})
+                                               ('host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose',
+                                                'attachment_mode')})
         if route == 'migration' and not value('source_server'):
             if not NAME.fullmatch(project) or project not in self.local_rules():
                 raise ControlError('Review the source Compose project on the host before saving a migration plan')

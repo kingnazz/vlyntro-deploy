@@ -7,6 +7,12 @@ and must stop if it finds an existing archive, application, or listener on 80/44
 
 ## What works now
 
+A Deploy Operator can open **Servers → Add a server → Connect a server you already have**, select
+**ArcArchive appliance (register only)** and **Isolated test**, and enter the fresh VPS's public IPv4 address.
+Deploy reserves that address apart from other registry entries and records the attachment as **Registered only**.
+It does not connect, issue keys or verify the server. Standard Compose onboarding, agent enrollment, and
+provider power controls cannot act on the native attachment. Existing server registrations remain Compose.
+
 The read-only CLI checks an operator-pinned release tarball digest, validates the archive layout and exact inner
 checksum coverage without extracting or running it, then evaluates host observations against prerequisites.
 A passing result says **isolated rehearsal preflight passed**, never **installed** or **customer ready**.
@@ -31,9 +37,9 @@ associated with the verified host. Multi-address/dual-stack mode is intentionall
 
 ## What the authenticated Deploy integration must add
 
-1. An **ArcArchive appliance** choice for a manually attached VPS, restricted to authenticated Deploy Operators.
-   Reuse the existing per-host one-time key, independent host-key confirmation, audit, and typed job approval.
-   Bind the approval to the exact customer/host, DNS name, pinned artifact digest and preflight result.
+1. Complete native onboarding from the registered ArcArchive VPS. Reuse per-host one-time-key generation,
+   independent host-key confirmation, audit, and typed job approval through native-specific routes.
+   Bind approval to the exact customer/host, DNS name, pinned artifact digest and preflight result.
 2. A distinct ArcArchive bootstrap job, not the existing Compose bootstrap: no arbitrary commands, references or
    URLs. Allow only immutable, approved release IDs resolved through the controller's own artifact catalog.
    Collect host facts directly over pinned SSH and recheck freshness/existing data immediately before an install
@@ -48,16 +54,15 @@ associated with the verified host. Multi-address/dual-stack mode is intentionall
    and a tested independent restore from real immutable backup storage. An API success or green CI is
    insufficient. Test the entire dashboard flow against a disposable Ubuntu x86_64 VPS before customer use.
 
-This phase does not attach or modify a VPS, provision infrastructure, add dashboard endpoints, or touch the
-working lab.
+This phase records an isolated attachment intent in Deploy without connecting to or modifying the VPS,
+provisioning infrastructure, or touching the working lab.
 
 ### Implementation points for the next PR
 
-- Reserve a native host mode (separate from Compose) in the server registry and onboarding record, enforced
-  in the controller, not only in the page. The current `fleet.Fleet.register` fields do not encode that boundary.
-  Reuse `onboarding.begin`, `scan`, and `trust` only after binding the pin to the registered address and port.
-  Make the existing normal `onboarding.check` refuse native hosts; reject ArcArchive operations on
-  any previously enrolled Compose host. Recheck host mode, identity, owner and target before executing a job.
+- Carry the registered native host mode into a new native-specific onboarding record/route. Do not use the
+  now-fenced standard `onboarding.begin`, `scan` and `trust` routes on native targets; reuse their primitives
+  after binding the pin to the registered address and port. Reject ArcArchive operations on previously
+  enrolled Compose hosts. Recheck mode, identity, owner and target before executing a job.
 - Put the Operator entry on `console.page`'s registered server detail and `pages.onboarding_panel`;
   use bounded `console.FORMS` and `app.Handler.fleet_post` (Cloudflare Access, Origin, CSRF and Operator role).
   Register controller-only routes/jobs through `onboarding.install`; the queue path is

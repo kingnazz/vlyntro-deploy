@@ -23,7 +23,7 @@ TONES = {
     'provisioning': 'progress', 'queued': 'progress', 'dispatched': 'progress', 'in progress': 'progress', 'onboarding': 'progress',
     'awaiting first report': 'progress', 'awaiting server': 'progress', 'confirm host key': 'warning', 'ready to bootstrap': 'progress',
     'pending': 'neutral', 'skipped': 'neutral', 'suspended': 'neutral', 'retired': 'neutral', 'interrupted': 'neutral',
-    'offline': 'critical', 'failed': 'critical', 'revoked': 'critical', 'unhealthy': 'critical', 'bootstrap failed': 'critical', 'cleanup required': 'critical',
+    'registered only': 'warning', 'offline': 'critical', 'failed': 'critical', 'revoked': 'critical', 'unhealthy': 'critical', 'bootstrap failed': 'critical', 'cleanup required': 'critical',
     'rolled back': 'warning', 'expired': 'warning', 'lost': 'neutral', 'churned': 'neutral', 'prospect': 'neutral',
     'demo': 'progress', 'proposal': 'progress', 'paused': 'neutral',
     'protected': 'good', 'passed': 'good', 'failing': 'critical', 'overdue': 'warning', 'setting up': 'progress',
@@ -33,6 +33,7 @@ OK_MESSAGES = {
     'demo': 'Demo requested. It is usually ready within a minute; this page updates on its own.',
     'customer': 'Customer added.', 'queued': 'Queued. The server picks it up within a few seconds.',
     'registered': 'Server registered. Start onboarding below.', 'template': 'Template registered.',
+    'native-registered': 'ArcArchive VPS registered only. No connection or installation was attempted.',
     'saved': 'Saved.', 'promotion': 'Promotion started. Readiness checks passed.', 'extended': 'Demo extended.',
     'rolled back': 'Rollback queued: production pauses and the demo resumes.',
     'counted': 'Counted. Review what would move, then approve the selection.',
@@ -669,6 +670,11 @@ def onboarding_panel(server, record, settings, fingerprint, token, operator):
     if not operator:
         return ''
     back = f'/servers/{server["host"]}'
+    if server.get('attachment_mode') == 'arcarchive-native':
+        return ('<section class="panel panel-accent"><h2>ArcArchive native appliance</h2>'
+                '<p><strong>Registered only.</strong> Host identity, installation and customer readiness are not verified.</p>'
+                '<p>The standard Deploy agent and Compose bootstrap are unavailable for this attachment. '
+                'An approved native installer job is not available yet.</p></section>')
     if record is None:
         return f'''<section class="panel panel-accent"><h2>Onboard this server</h2>
           <ol class="steps"><li>Create a one-time bootstrap key and paste it into the provider’s SSH key field when you order the VPS.</li>

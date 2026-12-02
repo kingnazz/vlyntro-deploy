@@ -100,10 +100,12 @@ def existing_server(token, operator, values=None):
       {field('Location', 'location', value('location', ''), hint='For example Seattle')}</div>
       <div class="grid-2">{select('Environment', 'environment', [('production', 'Production'), ('staging', 'Demo'), ('development', 'Development'), ('isolated', 'Isolated test')], value('environment', ''))}
       {field('Public IP address', 'address', value('address', ''), hint='Add it later if the provider has not sent it yet', ident=True, attrs='inputmode="decimal"')}</div>
+      {select('Attachment type', 'attachment_mode', [('compose', 'Standard Deploy applications'), ('arcarchive-native', 'ArcArchive appliance (register only)')], value('attachment_mode', 'compose'))}
+      <p class="muted">For ArcArchive, choose Isolated test and enter the public IPv4 address of a fresh dedicated VPS. Registration does not connect over SSH or install anything.</p>
       {field('Purpose', 'purpose', value('purpose', ''), hint='For example: dedicated CRM for Northwind Glass')}
       <div class="actions">{button('Continue')}</div>'''
     return f'''<section class="hero"><p class="crumb"><a href="/servers/new">Add a server</a></p><h1>Connect an existing server</h1>
-      <p class="lede">Registering grants nothing by itself. The next page gives you a one-time key and walks you through the setup.</p></section>
+      <p class="lede">Standard attachment offers one-time-key onboarding. ArcArchive attachment only records an isolated VPS for later native setup.</p></section>
       <section class="panel">{form("register", token, {}, controls, "/servers/new/existing", "stack")}</section>'''
 
 

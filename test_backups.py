@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -777,13 +778,13 @@ class StagedRestoreTests(unittest.TestCase):
 
 
 class SchemaTests(unittest.TestCase):
-    def test_phase_three_database_upgrades_to_version_four(self):
+    def test_schema_upgrade_is_idempotent_and_preserves_backup_tables(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'control.db'
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 schema.migrate(db)
                 schema.migrate(db)
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 8)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 9)
                 for table in ('provider_connections', 'provisions', 'server_profiles', 'customer_accounts', 'package_sources', 'dns_zones', 'deployments'):
                     self.assertTrue(db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone(), table)
                 columns = {row[1] for row in db.execute('PRAGMA table_info(backups)')}

@@ -18,6 +18,7 @@ from control import ControlError
 
 SCHEMA = 'vlyntro.package/v1'
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?')
+REPOSITORY_PACKAGE = re.compile(r'repo-[0-9a-f]{24}')
 KEY = re.compile(r'[a-z][a-z0-9_-]{0,31}')
 ENV_NAME = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 PATH = re.compile(r'/[A-Za-z0-9._/-]{0,200}')

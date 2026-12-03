@@ -383,7 +383,7 @@ def deploy_repository(executor, actor, request):
 
 def deploy(executor, actor, request, *, repository=None):
     name, version = text(request, 'template', 40, True), text(request, 'version', 40)
-    if name.startswith('repo-') and not repository:
+    if package.REPOSITORY_PACKAGE.fullmatch(name) and not repository:
         raise ControlError('Review the GitHub release through the repository deployment wizard')
     manifest = repository[1]['manifest'] if repository else lifecycle.template(executor, name, version)
     environment = text(request, 'environment', 20) or 'production'
@@ -980,8 +980,10 @@ def check_health(executor, actor, request):
 # Views ------------------------------------------------------------------------------------------------------
 
 def summarize(row):
+    spec = json.loads(row['spec'])
     return {key: row[key] for key in ('id', 'customer', 'server', 'project', 'kind', 'template', 'version', 'status', 'created', 'updated')} | {
-        'hostnames': json.loads(row['hostnames']), 'category': json.loads(row['spec']).get('category', 'crm')}
+        'hostnames': json.loads(row['hostnames']), 'category': spec.get('category', 'crm'),
+        'name': row['project'].removeprefix('dev-') if spec.get('repository') else ''}
 
 
 def apps_view(executor, actor, operator, request):

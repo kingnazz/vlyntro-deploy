@@ -444,7 +444,14 @@ def provision(agent, command, rule):
         # Recovery: the original secrets come back first, so encrypted application data stays readable.
         import backup_agent
         restored, _ = backup_agent.fetch_meta(agent, command)
-    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if instance.get('repository_stage') else {}))
+    repository_stage = instance.get('repository_stage', False)
+    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if repository_stage else {}))
+    network = None
+    if repository_stage:
+        # Check ownership before writing project files so failure cannot tear down a foreign network or route.
+        if (Path(section['caddy']['sites']) / f'{project}.caddy').exists():
+            raise ControlError('A Caddy route already uses this project name')
+        network = edge(section, project, instance['profile'], repository_stage=True)
     directory.mkdir(mode=0o750, parents=True)
     generated = dict(restored.get('generated.json') or {})
     if args.get('clone'):
@@ -454,8 +461,7 @@ def provision(agent, command, rule):
     supplied = supplied or dict(restored.get('supplied.json') or {})
     try:
         render_files(agent, section, project, manifest, instance, generated, supplied)
-        network = (edge(section, project, instance['profile'], repository_stage=True) if instance.get('repository_stage')
-                   else edge(section, project, instance['profile']))
+        network = network or edge(section, project, instance['profile'])
         if instance['profile'] == 'demo' and not internal(network):
             raise ControlError('Demo edge network unexpectedly allows egress')
         approved = fingerprint(section, project, manifest)

@@ -25,7 +25,7 @@ def app_list(data, operator, other=''):
     apps = data.get('apps', [])
     labels = data.get('servers', {})
     action = '<div class="actions"><a class="button button-primary" href="/applications/new">Deploy an application</a></div>' if operator else ''
-    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app["company"])}</strong>
+    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app.get("name") or app["company"])}</strong>
         <span>{esc(CATEGORY.get(app["category"], "Application"))} · {esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))}</span></a>
         <span class="app-meta">{esc(domain(app) or "No domain")} · {esc(labels.get(app["server"], app["server"]))}</span>
         <span class="app-state">{status(app["status"])}{health_word(app["health"])}</span></li>''' for app in apps)
@@ -44,8 +44,6 @@ def choose_template(data):
     groups = {}
     latest = {}
     for item in data.get('templates', []):
-        if item['name'].startswith('repo-'):
-            continue
         latest.setdefault(item['name'], item)  # Newest first.
     for item in latest.values():
         groups.setdefault(item['category'], []).append(item)
@@ -67,7 +65,7 @@ def wizard(data, customers, servers, provisions, query, token, values=None, oper
     value = values.get
     chosen = value('template') or query.get('template', [''])[0][:40]
     intro = '<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>Deploy an application</h1>'
-    item = next((entry for entry in data.get('templates', []) if entry['name'] == chosen and not chosen.startswith('repo-')), None)
+    item = next((entry for entry in data.get('templates', []) if entry['name'] == chosen), None)
     if item is None:
         github = ('<div class="actions"><a class="button button-primary" href="/applications/new?source=github">'
                   'Deploy from GitHub</a></div>') if operator else ''
@@ -182,6 +180,7 @@ def steps_list(deployment):
 def app_page(data, token, operator):
     app = data['app']
     host = domain(app)
+    name = app['project'].removeprefix('dev-') if data.get('repository') else app['company']
     back = f'/applications/{app["id"]}'
     running = next((item for item in data['deployments'] if item['kind'] == 'deploy' and item['status'] == 'running'), None)
     failed = next((item for item in data['deployments'][:1] if item['status'] in ('failed', 'needs review')), None)
@@ -206,7 +205,7 @@ def app_page(data, token, operator):
     history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
                       f'<td>{status(STEP_TONES.get(item["status"], item["status"]), item["status"].capitalize())}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
                       for item in data['deployments'])
-    return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(app["company"])}</h1>
+    return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(name)}</h1>
       <p class="lede">{esc(data["title"])} · {link}</p></section>{progress}
       <dl class="facts facts-band">{dl}</dl>{domains_section(data)}{controls}
       <section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>'''

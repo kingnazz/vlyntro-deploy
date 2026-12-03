@@ -5,12 +5,14 @@ import importlib.util
 import io
 import json
 import os
+import unittest
 import urllib.parse
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 import applications
+import instances
 import pages_apps
 import repositories
 import testkit
@@ -271,3 +273,13 @@ class RepositoryTests(Base):
         self.assertEqual(0, self.cloudflare.writes)
         with self.h.executor.store.connection() as db:
             self.assertEqual('', db.execute('SELECT record FROM application_dns').fetchone()[0])
+
+
+class RepositoryAgentTests(unittest.TestCase):
+    def test_foreign_edge_member_blocks_before_any_docker_change(self):
+        project = 'dev-reference'
+        inspection = [b'true', b'{"foreign":{"Name":"dev-other-web-1"}}', project.encode(), b'true']
+        with patch('runtime.docker', side_effect=inspection), patch('runtime.mutate') as mutate:
+            with self.assertRaisesRegex(ControlError, 'not isolated'):
+                instances.edge({'caddy': {'container': 'proxy'}}, project, 'demo', repository_stage=True)
+        mutate.assert_not_called()

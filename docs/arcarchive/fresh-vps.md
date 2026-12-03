@@ -73,3 +73,34 @@ provisioning infrastructure, or touching the working lab.
 - Extend `test_console.py` for Viewer rejection and Operator/CSRF forms, `test_provisioning.py` for host pinning
   and key cleanup, and add an end-to-end path on a dedicated disposable Ubuntu x86_64 VPS. The Mac Studio ARM64
   CI can run Python/contract checks, but cannot stand in for native x86_64 appliance or Windows acceptance.
+
+## Operator intake and handoff
+
+The native attachment detail page now lets an Operator save a planned company, customer administrator
+email, archive DNS hostname, intended local or Microsoft Entra sign-in, contracted capacity, and ordered
+disk, CPU, RAM and Ubuntu version. Ordered values are planning facts, not measured VPS facts or proof of
+ownership, freshness, disk headroom, DNS resolution, or login. Use decimal GB for capacity and disk
+(1 TB = 1,000 GB; a future job can render an exact integer such as `15000GB` for `ARC_CAPACITY`);
+RAM is recorded separately in GiB. Updates are versioned, preserve the **Registered only** state, and
+never trigger jobs. Viewer pages only show a generic setup-details indicator, not customer details.
+Do not enter passwords, private keys, bootstrap credentials, recovery codes or tokens in intake.
+
+The intended flow is: buy the VPS manually → save the operator intake → independently verify DNS and the
+SSH host fingerprint → approve a time-limited root job to run bounded approved OS security updates and
+the fixed appliance installer from a signed, pinned artifact → verify trusted HTTPS, actual capacity and
+headroom, authorized access, and offsite backup and recovery → invite the verified owner once.
+
+A future native job should render the reviewed settings for the existing idempotent `install.sh` phases,
+not expose shell or per-customer commands. Bind consent to the intake revision, verified VPS identity,
+DNS target, artifact digest and exact operation. Root access must expire with the one-time bootstrap and
+its removal must be verified. At steady state, separate scoped operator identities handle routine support,
+with audited, time-limited elevation where needed. A permanent shared root key is not a support model.
+The central fleet should show availability, running revision, capacity/usage and backup protection,
+with audit-logged, per-appliance support actions. Customer branding, accounts and content belong to the
+appliance; fleet access must not reveal archive data by default.
+
+There is no invitation implementation in this PR. The 0.2.1 pilot supports local enrollment through
+`local-setup --email` using a separately entered one-time code, not an emailed magic link. A new
+invite flow must verify the intended recipient and readiness first, be idempotent with an expiring
+single-use invitation, and never place raw codes or tokens in intake, fleet records or logs.
+Microsoft Entra setup and verified sign-in are separate from local-account activation.

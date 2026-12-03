@@ -185,8 +185,9 @@ def _modules():
     import resources
     import infrastructure
     import applications
+    import arcarchive_intake
     # backups last among the Phase 3-4 modules: it wraps other modules' job builds.
-    return [resources, lifecycle, promotion, onboarding, backups, infrastructure, applications]
+    return [resources, lifecycle, promotion, onboarding, backups, infrastructure, applications, arcarchive_intake]
 
 
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')

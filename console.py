@@ -42,6 +42,8 @@ FORMS = {
     'promotion-retry': ({'plan'}, set(), 4096),
     'promotion-rollback': ({'plan', 'confirmation'}, set(), 4096),
     'onboard-begin': ({'server'}, set(), 4096),
+    'arcarchive-intake-save': ({'server', 'revision', 'company', 'admin_email', 'customer_hostname', 'auth_mode',
+                                'capacity_gb', 'ordered_disk_gb', 'ordered_vcpus', 'ordered_ram_gib', 'ubuntu_version'}, set(), 4096),
     'onboard-scan': ({'server', 'port'}, set(), 4096),
     'onboard-trust': ({'server', 'fingerprint'}, set(), 4096),
     'onboard-discard': ({'server', 'confirmation'}, set(), 4096),
@@ -202,7 +204,9 @@ def _page(handler, path, query, values):
         manage = ('' if detail['server'].get('attachment_mode') == 'arcarchive-native' else
                   pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
                                                 token, operator))
-        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + manage, waiting
+        intake = (pages.arcarchive_intake(parts[1], view(handler, 'arcarchive-intake', server=parts[1]), token)
+                  if operator and detail['server'].get('attachment_mode') == 'arcarchive-native' else '')
+        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + intake + manage, waiting
     return None
 
 
@@ -250,6 +254,8 @@ def destination(route, fields, result):
     if route == 'register':
         event = 'native-registered' if fields.get('attachment_mode') == 'arcarchive-native' else 'registered'
         return f'/servers/{fields["host"]}?ok={event}'
+    if route == 'arcarchive-intake-save':
+        return f'/servers/{result["server"]}?ok=arcarchive-intake-saved#arcarchive-intake'
     if route == 'provision-quote':
         return f'/servers/purchases/{result["provision"]}?ok=quoted'
     if route in ('provision-approve', 'provision-check', 'provision-cancel'):

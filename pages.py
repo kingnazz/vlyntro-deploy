@@ -34,6 +34,7 @@ OK_MESSAGES = {
     'customer': 'Customer added.', 'queued': 'Queued. The server picks it up within a few seconds.',
     'registered': 'Server registered. Start onboarding below.', 'template': 'Template registered.',
     'native-registered': 'ArcArchive VPS registered only. No connection or installation was attempted.',
+    'arcarchive-intake-saved': 'Planned ArcArchive details saved. DNS, SSH and customer readiness are not verified.',
     'saved': 'Saved.', 'promotion': 'Promotion started. Readiness checks passed.', 'extended': 'Demo extended.',
     'rolled back': 'Rollback queued: production pauses and the demo resumes.',
     'counted': 'Counted. Review what would move, then approve the selection.',
@@ -339,9 +340,13 @@ def server_rows(servers, level=2):
                       + charts.meter('Disk', summary.get('disk_used'), summary.get('disk_total'),
                                      f'{size(summary.get("disk_used"), 0)} of {size(summary.get("disk_total"), 0)}'))
         place = ', '.join(filter(None, (row.get('provider'), row.get('location'))))
+        waiting = '<p class="muted">Waiting for the first report.</p>'
+        if row.get('attachment_mode') == 'arcarchive-native':
+            waiting = ('<p class="muted">Setup details recorded. Host not verified.</p>' if row.get('arcarchive_intake_saved')
+                       else '<p class="muted">ArcArchive setup details not recorded.</p>')
         rows.append(f'''<li class="server-row"><a class="server-name" href="/servers/{esc(row["host"])}"><strong>{esc(row["label"])}</strong>
           <span>{esc(place or row["host"])}</span></a>{status(row["presence"])}
-          <div class="server-meters">{meters or '<p class="muted">Waiting for the first report.</p>'}</div>
+          <div class="server-meters">{meters or waiting}</div>
           <div class="server-trend">{charts.sparkline(row.get("cpu", []), f'{row["label"]} CPU')}<span class="muted">CPU, 24 h</span></div></li>''')
     return f'<ul class="servers">{"".join(rows)}</ul>'
 
@@ -714,6 +719,36 @@ def onboarding_panel(server, record, settings, fingerprint, token, operator):
                             field(f'Type {phrase}', 'confirmation', required=True, ident=True) + button('Confirm key removed', 'secondary'), back, 'stack')
                      + '</li>')
     return f'<section class="panel panel-accent"><h2>Onboarding</h2><p>Controller fingerprint <code>{esc(fingerprint)}</code></p><ol class="steps">{"".join(steps)}</ol></section>'
+
+
+def arcarchive_intake(server_id, data, token):
+    details = data.get('details', {})
+    if not data.get('editable'):
+        return '<section class="panel" id="arcarchive-intake"><h2>ArcArchive setup details</h2><p>This attachment is not pending.</p></section>'
+    value = lambda key, default='': str(details.get(key, default))
+    number = lambda label, key, minimum, maximum: field(label, key, value(key), kind='number', required=True,
+        attrs=f'min="{minimum}" max="{maximum}" step="1" inputmode="numeric"')
+    controls = ('<div class="grid-2">'
+                + field('Company', 'company', value('company'), required=True, attrs='maxlength="120"')
+                + field('Customer administrator email', 'admin_email', value('admin_email'), kind='email', required=True,
+                        ident=True, attrs='maxlength="254" autocomplete="off"')
+                + field('Customer archive hostname', 'customer_hostname', value('customer_hostname'), required=True, ident=True,
+                        hint='Enter a DNS name only, for example archive.customer.com. No DNS changes are made.',
+                        attrs='maxlength="253"')
+                + select('Planned sign-in', 'auth_mode', [('local', 'Local accounts'), ('entra', 'Microsoft Entra')],
+                         value('auth_mode', 'local'), hint='Entra configuration is separate. Do not enter any credentials here.')
+                + number('Contracted archive capacity (decimal GB)', 'capacity_gb', 1, 1000000)
+                + number('Ordered total disk (decimal GB)', 'ordered_disk_gb', 1, 1000000)
+                + number('Ordered vCPU', 'ordered_vcpus', 1, 256)
+                + number('Ordered RAM (GiB)', 'ordered_ram_gib', 1, 4096)
+                + select('Ordered operating system', 'ubuntu_version', [('24.04', 'Ubuntu 24.04 LTS x86_64'),
+                         ('26.04', 'Ubuntu 26.04 LTS x86_64')], value('ubuntu_version', '24.04'))
+                + '</div>' + button('Save setup details'))
+    return ('<section class="panel" id="arcarchive-intake"><h2>ArcArchive setup details</h2>'
+            '<p>Operator notes for the planned appliance. Ordered specs do not confirm free disk space or headroom. '
+            'Saving this form does not connect over SSH, install, send invitations, or make the appliance customer-ready.</p>'
+            + form('arcarchive-intake-save', token, {'server': server_id, 'revision': str(details.get('revision', 0))},
+                   controls, f'/servers/{server_id}', 'stack') + '</section>')
 
 
 def server(detail, onboarding_data, token, operator):

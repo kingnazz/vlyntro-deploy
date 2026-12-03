@@ -59,6 +59,12 @@ def check_attachment_address(db, address, attachment, host):
                 raise ControlError('A native ArcArchive attachment cannot share an address with another server entry.')
 
 
+def check_attachment_hostname(db, hostname, host):
+    if hostname and db.execute('SELECT 1 FROM arcarchive_intakes WHERE customer_hostname=? AND server!=?',
+                               (hostname.lower(), host)).fetchone():
+        raise ControlError('That hostname is already recorded for a native ArcArchive attachment.')
+
+
 def presence(row, at=None):
     at = at if at is not None else now()
     if row['status'] == 'revoked':
@@ -195,6 +201,7 @@ class Fleet:
                     or db.execute('SELECT 1 FROM provisions WHERE host=?', (host,)).fetchone()):
                 raise ControlError('Choose a fresh server ID with no previous bootstrap or purchase.')
             check_attachment_address(db, address, attachment, host)
+            check_attachment_hostname(db, hostname, host)
             db.execute('''INSERT INTO servers (host, label, environment, at, hostname, address, provider,
                           location, purpose, status, attachment_mode) VALUES (?,?,?,?,?,?,?,?,?,'pending',?)''',
                        (host, label, environment, now(), hostname, address, *details, attachment))
@@ -231,6 +238,7 @@ class Fleet:
                 if registered['attachment_mode'] == ARCARC_ATTACHMENT and changes['address'] != registered['address']:
                     raise ControlError('The native attachment address is fixed; register the correct isolated VPS separately.')
                 check_attachment_address(db, changes['address'], registered['attachment_mode'], host)
+            check_attachment_hostname(db, changes.get('hostname'), host)
             if db.execute(f'UPDATE servers SET {", ".join(f"{key}=?" for key in changes)} WHERE host=?',
                           (*changes.values(), host)).rowcount != 1:
                 raise ControlError('Server not found')
@@ -290,7 +298,7 @@ class Fleet:
             if db.execute("SELECT 1 FROM jobs WHERE server=? AND status IN ('queued','dispatched','running','needs review')",
                           (host,)).fetchone():
                 raise ControlError('Resolve this server’s active jobs first')
-            for table, column in (('servers', 'host'), ('telemetry', 'server'), ('commands', 'server')):
+            for table, column in (('arcarchive_intakes', 'server'), ('servers', 'host'), ('telemetry', 'server'), ('commands', 'server')):
                 db.execute(f'DELETE FROM {table} WHERE {column}=?', (host,))
             self.store.record(db, dict(id=host, actor=actor, server=host, project=host, action='remove server'),
                               'removed', 'Registry entry, telemetry and command history removed')
@@ -298,7 +306,9 @@ class Fleet:
 
     def servers(self):
         with self.store.connection() as db:
-            rows = [dict(row) for row in db.execute('SELECT * FROM servers ORDER BY label LIMIT 50')]
+            rows = [dict(row) for row in db.execute('''SELECT servers.*,
+                EXISTS(SELECT 1 FROM arcarchive_intakes WHERE server=servers.host) AS arcarchive_intake_saved
+                FROM servers ORDER BY label LIMIT 50''')]
             latest = {row['server']: row['at'] for row in db.execute('SELECT server, at FROM telemetry')}
         at = now()
         for row in rows:

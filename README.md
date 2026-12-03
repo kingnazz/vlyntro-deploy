@@ -7,6 +7,8 @@ number of Linux servers.
 **Phase 5:** the [plan](docs/phase-5/plan.md) (verified provider capabilities, spending approval, stages and status) and the
 [security notes](docs/phase-5/security-review.md).
 
+**ArcArchive:** [fresh-VPS preflight and integration plan](docs/arcarchive/fresh-vps.md).
+
 **Phase 3:** start with the [architecture](docs/phase-3/architecture.md), the
 [package contract](docs/phase-3/package-contract.md), the
 [deployment](docs/phase-3/runbook-deployment.md) and

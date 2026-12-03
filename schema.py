@@ -265,6 +265,22 @@ PHASE_8 = [
 ]
 
 
+PHASE_9 = [
+    "ALTER TABLE servers ADD COLUMN attachment_mode TEXT NOT NULL DEFAULT 'compose' "
+    "CHECK (attachment_mode IN ('compose', 'arcarchive-native'))",
+    '''CREATE TABLE IF NOT EXISTS arcarchive_intakes (
+        server TEXT PRIMARY KEY, company TEXT NOT NULL, admin_email TEXT NOT NULL,
+        customer_hostname TEXT NOT NULL UNIQUE, auth_mode TEXT NOT NULL CHECK (auth_mode IN ('local', 'entra')),
+        capacity_gb INTEGER NOT NULL CHECK (capacity_gb >= 1),
+        ordered_disk_gb INTEGER NOT NULL CHECK (ordered_disk_gb >= capacity_gb),
+        ordered_vcpus INTEGER NOT NULL CHECK (ordered_vcpus >= 1),
+        ordered_ram_gib INTEGER NOT NULL CHECK (ordered_ram_gib >= 1),
+        ubuntu_version TEXT NOT NULL CHECK (ubuntu_version IN ('24.04', '26.04')),
+        revision INTEGER NOT NULL CHECK (revision >= 1), updated INTEGER NOT NULL
+    )''',
+]
+
+
 def _apply(db, statements):
     for statement in statements:
         if 'ADD COLUMN' in statement:
@@ -312,6 +328,9 @@ def migrate(db):
     if db.execute('PRAGMA user_version').fetchone()[0] < 8:
         _apply(db, PHASE_8)
         db.execute('PRAGMA user_version=8')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 9:
+        _apply(db, PHASE_9)
+        db.execute('PRAGMA user_version=9')
 
 
 def verify_chain(db):

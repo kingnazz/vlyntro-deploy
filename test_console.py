@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import app
 import executor
 from access import Access
+from test_arcarchive_intake import details as native_details
 from test_lifecycle import add_host
 from test_package import reference
 from testkit import Harness
@@ -207,6 +208,61 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('Review bootstrap', server)
         self.assertNotIn('Fetch host key', server)
         self.assertIn('Ownership and cost', server)
+
+    def test_native_arcarchive_registration_is_operator_only_and_never_bootstraps(self):
+        registration = {'host': 'archive-pilot', 'label': 'Archive pilot', 'environment': 'isolated',
+                        'address': '93.184.216.34', 'attachment_mode': 'arcarchive-native',
+                        'back': '/servers/new/existing'}
+        self.assertNotIn('ArcArchive appliance (register only)', self.fetch('/servers/new/existing', VIEW)[1])
+        self.assertIn('ArcArchive appliance (register only)', self.fetch('/servers/new/existing')[1])
+        self.assertEqual(self.fetch('/control/register', VIEW,
+            data={**registration, 'csrf': self.csrf(VIEW)})[0], 403)
+        with patch('onboarding.keypair') as keypair, patch('onboarding.ssh_session') as ssh:
+            status, _, headers = self.fetch('/control/register', data={**registration, 'csrf': self.csrf()})
+            self.assertEqual(status, 303)
+            self.assertIn('native-registered', headers['Location'])
+            content = self.fetch(headers['Location'])[1]
+            self.assertIn('Registered only.', content)
+            self.assertNotIn('Review bootstrap', content)
+            self.assertNotIn('Create bootstrap key', content)
+            for route, fields in (
+                ('onboard-begin', {'server': 'archive-pilot'}),
+                ('enroll-code', {'server': 'archive-pilot'}),
+                ('review', {'server': 'controller', 'project': 'archive-pilot', 'action': 'bootstrap'}),
+            ):
+                with self.subTest(route=route):
+                    self.assertEqual(self.fetch('/control/' + route, data={**fields,
+                        'csrf': self.csrf(), 'back': '/servers/archive-pilot'})[0], 409)
+            keypair.assert_not_called()
+            ssh.assert_not_called()
+
+    def test_native_arcarchive_intake_is_private_and_does_not_advance_setup(self):
+        self.h.request('register', host='archive-pilot', label='Registered server',
+                       environment='isolated', address='93.184.216.34', attachment_mode='arcarchive-native')
+        page = '/servers/archive-pilot'
+        route = '/control/arcarchive-intake-save'
+        form = {**native_details(company='Pilot & Example <Company>'), 'csrf': self.csrf(), 'back': page}
+        self.assertIn(f'action="{route}"', self.fetch(page)[1])
+        self.assertNotIn(f'action="{route}"', self.fetch(page, VIEW)[1])
+        self.assertEqual(self.fetch(route, data=form, origin='https://not-the-dashboard.example')[0], 403)
+        self.assertEqual(self.fetch(route, data={**form, 'csrf': 'invalid'})[0], 403)
+        self.assertEqual(self.fetch(route, VIEW, data={**form, 'csrf': self.csrf(VIEW)})[0], 403)
+        self.assertEqual(self.fetch(route, data={**form, 'private_key': 'forbidden'})[0], 400)
+        with patch('onboarding.ssh_session') as ssh:
+            status, body, headers = self.fetch(route, data=form)
+            ssh.assert_not_called()
+        self.assertEqual(status, 303, body[:300])
+        self.assertIn('arcarchive-intake-saved', headers['Location'])
+        operator_body = self.fetch(page)[1]
+        self.assertIn('administrator@example.com', operator_body)
+        self.assertIn('Pilot &amp; Example &lt;Company&gt;', operator_body)
+        self.assertIn('Registered only.', operator_body)
+        self.assertIn('Host not verified', self.fetch('/servers', VIEW)[1])
+        for path in (page, '/servers', '/activity'):
+            viewer_body = self.fetch(path, VIEW)[1]
+            self.assertNotIn('administrator@example.com', viewer_body)
+            self.assertNotIn('archive.example.com', viewer_body)
+            self.assertNotIn('Pilot &amp; Example', viewer_body)
 
     def test_navigation_has_the_eight_sections(self):
         body = self.fetch('/')[1]

@@ -12,6 +12,9 @@ from protocol import ProtocolError
 SERVER_ID = protocol.AGENT_ID
 HOSTNAME = re.compile(r'(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*')
 ENVIRONMENTS = ('production', 'staging', 'development', 'isolated')
+COMPOSE_ATTACHMENT = 'compose'
+ARCARC_ATTACHMENT = 'arcarchive-native'
+ATTACHMENTS = (COMPOSE_ATTACHMENT, ARCARC_ATTACHMENT)
 POLICY_ENVIRONMENTS = ('production', 'staging', 'development', 'protected')
 ONLINE_WINDOW = 180
 STALE_WINDOW = 900
@@ -40,10 +43,34 @@ def text(value, limit, pattern=None, required=True, label='This field'):
     return value
 
 
+def check_attachment_address(db, address, attachment, host):
+    if not address:
+        return
+
+    def normalize(value):
+        parsed = ipaddress.ip_address(value)
+        return getattr(parsed, 'ipv4_mapped', None) or parsed
+
+    # Compare literal addresses, including IPv4-mapped IPv6 aliases.
+    normalized = normalize(address)
+    for row in db.execute("SELECT address, attachment_mode FROM servers WHERE address != '' AND host != ?", (host,)):
+        if attachment == ARCARC_ATTACHMENT or row['attachment_mode'] == ARCARC_ATTACHMENT:
+            if normalize(row['address']) == normalized:
+                raise ControlError('A native ArcArchive attachment cannot share an address with another server entry.')
+
+
+def check_attachment_hostname(db, hostname, host):
+    if hostname and db.execute('SELECT 1 FROM arcarchive_intakes WHERE customer_hostname=? AND server!=?',
+                               (hostname.lower(), host)).fetchone():
+        raise ControlError('That hostname is already recorded for a native ArcArchive attachment.')
+
+
 def presence(row, at=None):
     at = at if at is not None else now()
     if row['status'] == 'revoked':
         return 'revoked'
+    if row.get('attachment_mode') == ARCARC_ATTACHMENT:
+        return 'registered only'
     if row['status'] != 'enrolled':
         return 'pending enrollment'
     if not row['last_seen']:
@@ -146,8 +173,13 @@ class Fleet:
         environment = fields.get('environment')
         if environment not in ENVIRONMENTS:
             raise ControlError('Choose a server environment')
+        attachment = fields.get('attachment_mode', '') or COMPOSE_ATTACHMENT
+        if attachment not in ATTACHMENTS:
+            raise ControlError('Choose a valid server attachment mode')
         hostname = text(fields.get('hostname', ''), 253, HOSTNAME, required=False, label='Hostname')
         address = text(fields.get('address', ''), 45, required=False)
+        if attachment == ARCARC_ATTACHMENT and (environment != 'isolated' or not address):
+            raise ControlError('ArcArchive registration requires an isolated test VPS and its public IP address')
         if address:
             try:
                 parsed = ipaddress.ip_address(address)
@@ -155,6 +187,8 @@ class Fleet:
                 raise ControlError('Enter a valid IPv4 or IPv6 address, or leave it empty') from error
             if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
                 raise ControlError('Enter the server’s routable address')
+            if attachment == ARCARC_ATTACHMENT and (parsed.version != 4 or not parsed.is_global):
+                raise ControlError('ArcArchive registration requires a public IPv4 VPS address')
         details = [text(fields.get(key, ''), limit, required=False) for key, limit in
                    (('provider', 40), ('location', 60), ('purpose', 160))]
         with self.store.connection(write=True) as db:
@@ -162,11 +196,18 @@ class Fleet:
                 raise ControlError('Server registry is full')
             if db.execute('SELECT 1 FROM servers WHERE host=?', (host,)).fetchone():
                 raise ControlError('Server ID already registered')
+            if attachment == ARCARC_ATTACHMENT and (
+                    db.execute('SELECT 1 FROM onboarding WHERE server=?', (host,)).fetchone()
+                    or db.execute('SELECT 1 FROM provisions WHERE host=?', (host,)).fetchone()):
+                raise ControlError('Choose a fresh server ID with no previous bootstrap or purchase.')
+            check_attachment_address(db, address, attachment, host)
+            check_attachment_hostname(db, hostname, host)
             db.execute('''INSERT INTO servers (host, label, environment, at, hostname, address, provider,
-                          location, purpose, status) VALUES (?,?,?,?,?,?,?,?,?,'pending')''',
-                       (host, label, environment, now(), hostname, address, *details))
+                          location, purpose, status, attachment_mode) VALUES (?,?,?,?,?,?,?,?,?,'pending',?)''',
+                       (host, label, environment, now(), hostname, address, *details, attachment))
             self.store.record(db, dict(id=host, actor=actor, server=host, project=host, action='register'),
-                              'pending enrollment', f'{environment} · {details[0] or "provider not set"}')
+                              'registered only' if attachment == ARCARC_ATTACHMENT else 'pending enrollment',
+                              f'{environment} · {details[0] or "provider not set"} · {attachment}')
         return host
 
     def update(self, actor, fields):
@@ -190,6 +231,14 @@ class Fleet:
         if not changes:
             raise ControlError('Nothing to update')
         with self.store.connection(write=True) as db:
+            if 'address' in changes:
+                registered = db.execute('SELECT attachment_mode, address FROM servers WHERE host=?', (host,)).fetchone()
+                if registered is None:
+                    raise ControlError('Server not found')
+                if registered['attachment_mode'] == ARCARC_ATTACHMENT and changes['address'] != registered['address']:
+                    raise ControlError('The native attachment address is fixed; register the correct isolated VPS separately.')
+                check_attachment_address(db, changes['address'], registered['attachment_mode'], host)
+            check_attachment_hostname(db, changes.get('hostname'), host)
             if db.execute(f'UPDATE servers SET {", ".join(f"{key}=?" for key in changes)} WHERE host=?',
                           (*changes.values(), host)).rowcount != 1:
                 raise ControlError('Server not found')
@@ -200,9 +249,11 @@ class Fleet:
     def issue_code(self, actor, host):
         code = protocol.enrollment_code()
         with self.store.connection(write=True) as db:
-            row = db.execute('SELECT status FROM servers WHERE host=?', (host,)).fetchone()
+            row = db.execute('SELECT status, attachment_mode FROM servers WHERE host=?', (host,)).fetchone()
             if row is None or row['status'] == 'enrolled':
                 raise ControlError('Enrollment codes are available for registered, unenrolled servers')
+            if row['attachment_mode'] != COMPOSE_ATTACHMENT:
+                raise ControlError('The standard Deploy agent cannot enroll on a native ArcArchive attachment.')
             db.execute("UPDATE servers SET verifier=?, code_expires=?, status='pending' WHERE host=?",
                        (protocol.code_verifier(code), now() + CODE_LIFETIME, host))
             self.store.record(db, dict(id=host, actor=actor, server=host, project=host, action='enrollment code'),
@@ -214,7 +265,8 @@ class Fleet:
         agent = protocol.peek_agent(request)
         with self.store.connection(write=True) as db:
             row = db.execute('SELECT * FROM servers WHERE host=?', (agent,)).fetchone()
-            if row is None or row['status'] != 'pending' or not row['verifier'] or row['code_expires'] < now():
+            if (row is None or row['status'] != 'pending' or row['attachment_mode'] != COMPOSE_ATTACHMENT
+                    or not row['verifier'] or row['code_expires'] < now()):
                 raise ProtocolError('Enrollment is not open for this server')
             protocol.open_enrollment(request, row['verifier'])
             if db.execute('SELECT 1 FROM servers WHERE sign_key=?', (request['sign_key'],)).fetchone():
@@ -246,7 +298,7 @@ class Fleet:
             if db.execute("SELECT 1 FROM jobs WHERE server=? AND status IN ('queued','dispatched','running','needs review')",
                           (host,)).fetchone():
                 raise ControlError('Resolve this server’s active jobs first')
-            for table, column in (('servers', 'host'), ('telemetry', 'server'), ('commands', 'server')):
+            for table, column in (('arcarchive_intakes', 'server'), ('servers', 'host'), ('telemetry', 'server'), ('commands', 'server')):
                 db.execute(f'DELETE FROM {table} WHERE {column}=?', (host,))
             self.store.record(db, dict(id=host, actor=actor, server=host, project=host, action='remove server'),
                               'removed', 'Registry entry, telemetry and command history removed')
@@ -254,7 +306,9 @@ class Fleet:
 
     def servers(self):
         with self.store.connection() as db:
-            rows = [dict(row) for row in db.execute('SELECT * FROM servers ORDER BY label LIMIT 50')]
+            rows = [dict(row) for row in db.execute('''SELECT servers.*,
+                EXISTS(SELECT 1 FROM arcarchive_intakes WHERE server=servers.host) AS arcarchive_intake_saved
+                FROM servers ORDER BY label LIMIT 50''')]
             latest = {row['server']: row['at'] for row in db.execute('SELECT server, at FROM telemetry')}
         at = now()
         for row in rows:

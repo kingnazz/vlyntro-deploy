@@ -20,7 +20,7 @@ FORMS = {
     'review': ({'server', 'project', 'action'}, set(), 4096),
     'confirm': ({'id', 'confirmation'}, set(), 4096),
     'acknowledge': ({'id'}, set(), 4096),
-    'register': ({'host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose'}, set(), 4096),
+    'register': ({'host', 'label', 'environment', 'hostname', 'address', 'provider', 'location', 'purpose', 'attachment_mode'}, set(), 4096),
     'server-update': ({'host', 'address', 'hostname', 'label', 'provider', 'location', 'purpose'}, set(), 4096),
     'enroll-code': ({'server'}, set(), 4096),
     'template-register': ({'manifest'}, set(), 160 * 1024),
@@ -42,6 +42,8 @@ FORMS = {
     'promotion-retry': ({'plan'}, set(), 4096),
     'promotion-rollback': ({'plan', 'confirmation'}, set(), 4096),
     'onboard-begin': ({'server'}, set(), 4096),
+    'arcarchive-intake-save': ({'server', 'revision', 'company', 'admin_email', 'customer_hostname', 'auth_mode',
+                                'capacity_gb', 'ordered_disk_gb', 'ordered_vcpus', 'ordered_ram_gib', 'ubuntu_version'}, set(), 4096),
     'onboard-scan': ({'server', 'port'}, set(), 4096),
     'onboard-trust': ({'server', 'fingerprint'}, set(), 4096),
     'onboard-discard': ({'server', 'confirmation'}, set(), 4096),
@@ -199,9 +201,12 @@ def _page(handler, path, query, values):
         waiting = bool(record and record['status'] == 'bootstrapped' and detail['server']['presence'] == 'awaiting first report')
         infrastructure = view(handler, 'infrastructure')
         item = next((entry for entry in infrastructure['servers'] if entry['host'] == parts[1]), None)
-        manage = pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
-                                               token, operator)
-        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + manage, waiting
+        manage = ('' if detail['server'].get('attachment_mode') == 'arcarchive-native' else
+                  pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
+                                                token, operator))
+        intake = (pages.arcarchive_intake(parts[1], view(handler, 'arcarchive-intake', server=parts[1]), token)
+                  if operator and detail['server'].get('attachment_mode') == 'arcarchive-native' else '')
+        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + intake + manage, waiting
     return None
 
 
@@ -247,7 +252,10 @@ def destination(route, fields, result):
         anchor = f'#stage-{stage}' if stage else '#stages'
         return f'/promotions/{fields["plan"]}?ok={urllib.parse.quote(key)}{anchor}'
     if route == 'register':
-        return f'/servers/{fields["host"]}?ok=registered'
+        event = 'native-registered' if fields.get('attachment_mode') == 'arcarchive-native' else 'registered'
+        return f'/servers/{fields["host"]}?ok={event}'
+    if route == 'arcarchive-intake-save':
+        return f'/servers/{result["server"]}?ok=arcarchive-intake-saved#arcarchive-intake'
     if route == 'provision-quote':
         return f'/servers/purchases/{result["provision"]}?ok=quoted'
     if route in ('provision-approve', 'provision-check', 'provision-cancel'):

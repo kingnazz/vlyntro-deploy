@@ -680,7 +680,12 @@ def upgrade(agent, command, rule):
         raise ControlError('An update must keep the same package')
     if package.digest(manifest) == package.digest(current):
         raise ControlError(f'{project} already runs this version')
-    ensure_images(manifest, section['registries'])
+    repository_stage = instance.get('repository_stage', False)
+    if repository_stage and (section.get('repository_stage') is not True or
+                             package.upstream(manifest, instance) != package.upstream(current, instance)):
+        # The route is not re-rendered during an update, so a staged release must keep its upstream.
+        raise ControlError('A staged repository update must keep the same web service and port')
+    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if repository_stage else {}))
     kept = {key: value for key, value in instance.items()}
     kept['branding'] = {key: value for key, value in instance.get('branding', {}).items() if key in manifest['branding']}
     kept['modules'] = [key for key in instance.get('modules', []) if key in manifest['modules']]

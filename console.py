@@ -85,8 +85,9 @@ FORMS = {
     'app-unarchive': ({'instance'}, set(), 4096),
     'app-health': ({'instance'}, set(), 4096),
     'app-go-live': ({'instance', 'confirmation'}, set(), 4096),
-    'repository-review': ({'owner', 'repo', 'branch', 'root', 'token'}, set(), 4096),
+    'repository-review': ({'owner', 'repo', 'branch', 'root', 'token', 'instance'}, set(), 4096),
     'repository-deploy': ({'review', 'slug', 'server', 'domain', 'size'}, set(), 4096),
+    'repository-update': ({'review', 'instance', 'confirmation'}, set(), 4096),
 }
 SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.')
 
@@ -270,6 +271,8 @@ def destination(route, fields, result):
         return f'/applications/new/{result["review"]}'
     if route in ('app-deploy', 'repository-deploy'):
         return f'/applications/{result["instance"]}?ok=deploying'
+    if route == 'repository-update':
+        return f'/applications/{result["instance"]}?ok=updating'
     if route == 'app-clone':
         return f'/applications/{result["instance"]}?ok=deploying'
     if route.startswith('app-'):

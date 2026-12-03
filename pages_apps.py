@@ -124,8 +124,19 @@ def repository_form(token, values):
               + field('GitHub read token', 'token', '', 'password', hint='Required for private repositories.', attrs='autocomplete="off"')
               + f'<div class="actions">{button("Review release")}</div>')
     return ('<section class="hero"><p class="crumb"><a href="/applications/new">Deploy an application</a></p>'
-            '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js release built by your approved Mac Studio workflow.</p></section>'
+            '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js or static Vite release built by your approved Mac Studio workflow.</p></section>'
             f'<section class="panel">{form("repository-review", token, {}, fields, "/applications/new", "stack")}</section>')
+
+
+def repository_update_confirm(data, token):
+    current = data['current']
+    back = f'/applications/new/{data["review"]}'
+    fields = (f'<p>Deploy stops the running release, starts this one and checks its health. If it does not come up healthy, '
+              f'the current release starts again. Runtime variables and the staging address are kept.</p>'
+              + phrase_field(f'UPDATE {current["project"]}', 'update')
+              + f'<div class="actions">{button("Update staging")}'
+              f'<a class="button button-quiet" href="/applications/{esc(current["instance"])}">Cancel</a></div>')
+    return form('repository-update', token, {'review': data['review'], 'instance': current['instance']}, fields, back, 'stack')
 
 
 def repository_confirm(data, token, values):
@@ -143,16 +154,25 @@ def repository_confirm(data, token, values):
                                        ('standard', 'Standard', 'The package’s defaults'),
                                        ('large', 'Large', 'Twice the package’s CPU and memory')], values.get('size', 'standard'))
         + f'<div class="actions">{button("Deploy to staging")}</div>')
-    if not servers:
+    current = data.get('current') or {}
+    if current:
+        fields = repository_update_confirm(data, token)
+    elif not servers:
         fields = '<p>No staging agent is ready. Enable repository staging on an enrolled non-production server.</p>'
     else:
         fields = form('repository-deploy', token, {'review': data['review']}, fields, back, 'stack')
     link = f'https://github.com/{esc(data["repository"])}/actions/runs/{data["run"]}'
-    return (f'<section class="hero"><p class="crumb"><a href="/applications/new?source=github">Deploy from GitHub</a></p>'
-            f'<h1>Review release</h1><p class="lede">{esc(data["repository"])} · {esc(data["branch"])} · Next.js</p></section>'
-            f'<section class="panel"><dl class="release-review"><dt>Commit</dt><dd><code>{esc(data["revision"])}</code></dd>'
+    crumb = (f'<a href="/applications/{esc(current["instance"])}">{esc(current["project"])}</a>' if current else
+             '<a href="/applications/new?source=github">Deploy from GitHub</a>')
+    running = (f'<dt>Running now</dt><dd><code translate="no">{esc(current["version"])}</code></dd>' if current else '')
+    return (f'<section class="hero"><p class="crumb">{crumb}</p>'
+            f'<h1>{"Review update" if current else "Review release"}</h1>'
+            f'<p class="lede"><span translate="no">{esc(data["repository"])}</span> on {esc(data["branch"])}, '
+            f'{esc(data.get("framework_label") or "Next.js")}</p></section>'
+            f'<section class="panel"><dl class="release-review">{running}'
+            f'<dt>{"New commit" if current else "Commit"}</dt><dd><code translate="no">{esc(data["revision"])}</code></dd>'
             f'<dt>Application directory</dt><dd>{esc(data["root"] or "Repository root")}</dd>'
-            f'<dt>Linux AMD64 image</dt><dd><code>{esc(data["image"])}</code></dd>'
+            f'<dt>Linux AMD64 image</dt><dd><code translate="no">{esc(data["image"])}</code></dd>'
             f'<dt>Build</dt><dd><a class="text-link" href="{link}">Successful Mac Studio run</a></dd></dl>{fields}</section>')
 
 
@@ -166,6 +186,37 @@ def domains_section(data):
                      f'<div><dt>SSL</dt><dd>{esc(item["ssl"])}</dd></div></dl></li>')
     listing = f'<ul class="domain-list">{"".join(items)}</ul>' if items else '<p class="muted">No domains assigned.</p>'
     return f'<section class="band" id="domains"><h2>Domains</h2>{listing}</section>'
+
+
+def release_section(data, token, operator):
+    """Where the running build came from, the releases this application has run, and how to move to a new commit."""
+    source, app = data['repository'], data['app']
+    run = lambda item: f'https://github.com/{esc(item["repository"])}/actions/runs/{int(item["run"])}'
+    facts = (f'<dl class="release-review"><dt>Repository</dt><dd><span translate="no">{esc(source["repository"])}</span>, '
+             f'{esc(source["branch"])}{", " + esc(source["root"]) if source.get("root") else ""}</dd>'
+             f'<dt>Framework</dt><dd>{esc(data.get("framework", ""))}</dd>'
+             f'<dt>Commit</dt><dd><code translate="no">{esc(source["revision"])}</code></dd>'
+             f'<dt>Image</dt><dd><code translate="no">{esc(source["image"])}</code></dd>'
+             f'<dt>Build</dt><dd><a class="text-link" href="{run(source)}">Mac Studio run {int(source["run"])}</a></dd></dl>')
+    rows = ''.join(f'<tr><th scope="row"><code translate="no">{esc(item["revision"][:12])}</code></th>'
+                   f'<td><a class="text-link" href="{run(item)}">Run {int(item["run"])}</a></td>'
+                   f'<td><code translate="no">{esc(item["image"].split("@")[-1][:19])}</code></td>'
+                   f'<td>{status("online", "Running") if item["current"] else ""}</td></tr>' for item in data.get('releases', []))
+    table = (f'<h3>Releases</h3><div class="scroll"><table><thead><tr><th scope="col">Commit</th><th scope="col">Build</th>'
+             f'<th scope="col">Image digest</th><th scope="col"><span class="sr-only">State</span></th></tr></thead>'
+             f'<tbody>{rows}</tbody></table></div>') if len(data.get('releases', [])) > 1 else ''
+    update = ''
+    if operator and app['status'] in ('active', 'staged'):
+        hidden = {'owner': source['repository'].split('/')[0], 'repo': source['repository'].split('/')[1],
+                  'branch': source['branch'], 'root': source.get('root', ''), 'instance': app['id']}
+        update = ('<details><summary>Deploy a new commit</summary><p>Deploy checks the latest successful Mac Studio build of '
+                  f'{esc(source["branch"])} and shows it for review before anything changes.</p>'
+                  + form('repository-review', token, hidden,
+                         field('GitHub read token', 'token', '', 'password', hint='Only for private repositories.',
+                               attrs='autocomplete="off"')
+                         + f'<div class="actions">{button("Review new commit", "secondary")}</div>',
+                         f'/applications/{app["id"]}', 'stack') + '</details>')
+    return f'<section class="band" id="release"><h2>Release</h2>{facts}{table}{update}</section>'
 
 
 def steps_list(deployment):
@@ -207,7 +258,7 @@ def app_page(data, token, operator):
                       for item in data['deployments'])
     return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(name)}</h1>
       <p class="lede">{esc(data["title"])} · {link}</p></section>{progress}
-      <dl class="facts facts-band">{dl}</dl>{domains_section(data)}{controls}
+      <dl class="facts facts-band">{dl}</dl>{release_section(data, token, operator) if data.get('repository') else ''}{domains_section(data)}{controls}
       <section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>'''
 
 
@@ -230,7 +281,11 @@ def management(data, token, back):
         rows = ''.join(field(f'{item["label"]}{" (required)" if item["required"] else ""}', f'secret.{item["name"]}', '', 'password',
                              hint=('Set. Enter a new value to replace it.' if item['set'] else 'Not set'), ident=True, attrs='autocomplete="off"')
                        for item in data['secrets'])
-        blocks.append(f'<section class="band" id="settings"><h2>Settings and secrets</h2><p>Values are sent encrypted to the server and never shown again.</p>'
+        heading, explain = (('Runtime variables', 'Values are sent encrypted to the server, the app restarts, and they are never shown '
+                             'again. Values the browser needs, such as NEXT_PUBLIC_ settings, are set in the Mac Studio build.')
+                            if data.get('repository') else
+                            ('Settings and secrets', 'Values are sent encrypted to the server and never shown again.'))
+        blocks.append(f'<section class="band" id="settings"><h2>{heading}</h2><p>{esc(explain)}</p>'
                       + form('app-secrets', token, instance, rows + f'<div class="actions">{button("Save and restart", "secondary")}</div>', back, 'stack')
                       + '</section>')
     newer = [item['version'] for item in data['versions'] if item['version'] != app['version']]
@@ -244,8 +299,12 @@ def management(data, token, back):
                     + form('app-rollback', token, instance, phrase_field(f'ROLL BACK {app["project"]}', 'roll back') + button('Roll back', 'secondary'),
                            back, 'stack') + '</details>')
     if changes:
-        blocks.append(f'<section class="band"><h2>Version {esc(app["version"])}</h2><p>Deploy saves a backup first. Rolling back restores the previous '
-                      f'version, not the data. To bring the data back, restore that backup from Backups.</p>{changes}</section>')
+        explain = ('Rolling back runs the release this application ran before the last update. This application keeps no data.'
+                   if data.get('repository') else
+                   'Deploy saves a backup first. Rolling back restores the previous version, not the data. '
+                   'To bring the data back, restore that backup from Backups.')
+        title = 'Rollback' if data.get('repository') else f'Version {esc(app["version"])}'
+        blocks.append(f'<section class="band"><h2>{title}</h2><p>{explain}</p>{changes}</section>')
     actions = []
     if app['status'] in ('active', 'staged'):
         if data.get('repository'):

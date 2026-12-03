@@ -198,7 +198,10 @@ def validate(manifest):
             check(entry['generate'] in GENERATORS, f'env {name}: generate must be one of {", ".join(GENERATORS)}')
         if 'supply' in entry:
             check(entry['supply'] is True and isinstance(entry.get('label'), str), f'env {name}: supplied values need a label')
-            check(entry.get('profiles') == ['production'], f'env {name}: operator-supplied values are production-only')
+            # A reviewed GitHub release may also take runtime values while it is staged (demo profile, no egress).
+            # Every other package keeps operator-supplied values production-only.
+            staged = REPOSITORY_PACKAGE.fullmatch(manifest['name']) and entry.get('profiles') == ['demo', 'production']
+            check(entry.get('profiles') == ['production'] or staged, f'env {name}: operator-supplied values are production-only')
 
     login = manifest.get('login', {'mode': 'gate'})
     check(isinstance(login, dict) and login.get('mode') in ('password', 'gate'), 'login.mode must be password or gate')

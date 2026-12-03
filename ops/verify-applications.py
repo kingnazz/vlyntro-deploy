@@ -39,7 +39,7 @@ import agent as agent_module  # noqa: E402
 import executor  # noqa: E402
 import instances  # noqa: E402
 import runtime  # noqa: E402
-from test_repositories import APP_ROOT, SOURCE, GitHubRelease  # noqa: E402
+from test_repositories import APP_ROOT, SOURCE, STATIC_ROOT, GitHubRelease  # noqa: E402
 
 OP = phase3.OP
 SUFFIX = phase3.SUFFIX
@@ -321,6 +321,62 @@ def scenario(run, base):
                                 instances.EDGE_PREFIX + project))
         assert len(members) == 2 and {item['Name'] for item in members.values()} == {proxy, f'{project}-web-1'}, members
     print('   The staged image is AMD64, HTTPS requires a gate, its credentials stop at Caddy, and the projects have separate internal edge networks.')
+
+    def running_image(project):
+        return sh('docker', 'inspect', '--format', '{{.Image}}', f'{project}-web-1')
+
+    def gated(host, path='/health'):
+        return https(proxy_ip, host, path, user=f'{login["gate_user"]}:{login["password"]}')
+
+    step('Update the staged Next.js app to a newly reviewed commit, then roll back')
+    first_image, first_revision = running_image(preview['project']), release.revision
+    newer = f'{REGISTRY}/reference-nextjs:acceptance-{SUFFIX}-2'
+    # The next commit's build: the same app with a different image digest, so the running image proves which release is live.
+    sh('docker', 'build', '-q', '--platform', 'linux/amd64', *network, '--label', f'org.opencontainers.image.revision={"2" * 40}',
+       '-t', newer, str(ROOT / APP_ROOT))
+    sh('docker', 'push', '-q', newer)
+    release.publish('2' * 40, release.run + 1, digest(newer))
+    with patch.dict(os.environ, {'VLYNTRO_APPLICATION_NAMESPACE': ZONE,
+                                 'VLYNTRO_REPOSITORY_POLICY': json.dumps({SOURCE: release.trust})}):
+        review = request('repository-review', owner='kingnazz', repo='vlyntro-deploy', branch='main', root=APP_ROOT,
+                         instance=preview['instance'])
+        request('repository-update', review=review['review'], instance=preview['instance'],
+                confirmation=f'UPDATE {preview["project"]}')
+    latest(preview['instance'], 'update')
+    view = app(preview['instance'])
+    assert (view['app']['version'], view['repository']['revision']) == ('2' * 40, '2' * 40), view['repository']
+    updated_image = running_image(preview['project'])
+    assert updated_image != first_image
+    assert gated(staged_host)[0] == 200 and https(proxy_ip, staged_host, '/health')[0] == 401
+    request('app-rollback', instance=preview['instance'], confirmation=f'ROLL BACK {preview["project"]}')
+    latest(preview['instance'], 'rollback')
+    assert running_image(preview['project']) == first_image
+    assert app(preview['instance'])['repository']['revision'] == first_revision != '2' * 40
+    assert gated(staged_host)[0] == 200
+    print('   the reviewed commit replaced the running image behind the same gate; rollback restored the first image')
+
+    step('Deploy a static Vite site through the same signed staging path')
+    static_tag = f'{REGISTRY}/reference-static:acceptance-{SUFFIX}'
+    sh('docker', 'build', '-q', '--platform', 'linux/amd64', *network, '-t', static_tag, str(ROOT / STATIC_ROOT))
+    sh('docker', 'push', '-q', static_tag)
+    static = GitHubRelease(digest(static_tag), framework='static', revision='3' * 40, run=release.run + 10)
+    service.service_transport = lambda name: static.transport if name == 'GitHub' else services
+    service.artifact_download = static.download
+    with patch.dict(os.environ, {'VLYNTRO_APPLICATION_NAMESPACE': ZONE,
+                                 'VLYNTRO_REPOSITORY_POLICY': json.dumps({SOURCE: static.trust})}):
+        review = request('repository-review', owner='kingnazz', repo='vlyntro-deploy', branch='main', root=STATIC_ROOT)
+        assert review['framework'] == 'static', review
+        site_app = request('repository-deploy', review=review['review'], server='apps-01', slug='marketing')
+        view, steps = deployed(site_app['instance'])
+    site_host = view['app']['hostnames']['app']
+    assert view['domains'][0]['ready'] and view['framework'] == 'Static site (Vite)', view['domains']
+    assert https(proxy_ip, site_host, '/')[0] == 401
+    login = request('reveal', instance=site_app['instance'])
+    code, body = gated(site_host, '/pricing/plans')
+    assert code == 200 and '<div id="root">' in body, (code, body[:200])
+    assert gated(site_host, '/missing.png')[0] == 404
+    assert instances.internal(instances.EDGE_PREFIX + site_app['project'])
+    print('   gated HTTPS, client-side routes fall back to index.html, missing files are 404, own internal edge network')
 
 
 if __name__ == '__main__':

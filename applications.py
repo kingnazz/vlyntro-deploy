@@ -12,7 +12,9 @@ rollbacks by digest (with a recovery point first), ``suspend``/``resume`` for ar
 recovery point for development clones on the same server.
 """
 import base64
+import ipaddress
 import json
+import os
 import re
 import secrets
 import time
@@ -22,6 +24,7 @@ import backups
 import lifecycle
 import package
 import providers
+import repositories
 import vault
 from control import ControlError
 
@@ -41,6 +44,12 @@ HEALTH_ATTEMPTS = 30
 GITHUB = 'https://api.github.com'
 CLOUDFLARE = 'https://api.cloudflare.com/client/v4'
 ACTIVE = ('provisioning', 'waiting for server', 'active', 'staged', 'suspended', 'archived')
+
+
+class ServiceError(ControlError):
+    def __init__(self, message, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def now():
@@ -83,14 +92,14 @@ def call(executor, service, base, method, path, token, body=None, query=None, ok
         status, payload = transport(executor, service)(method, url, token, body)
     except (OSError, ValueError) as error:
         if method != 'GET':
-            raise ControlError(f'No answer from {service} after the request was sent. Check it there before trying again.') from error
-        raise ControlError(f'{service} could not be reached') from error
+            raise ServiceError(f'No answer from {service} after the request was sent. Check it there before trying again.', True) from error
+        raise ServiceError(f'{service} could not be reached', True) from error
     if status not in ok:
         if status in (401, 403):
             raise ControlError(f'{service} refused the token')
         if status == 404:
             raise ControlError(f'{service} has no such resource, or the token cannot see it')
-        raise ControlError(f'{service} refused the request ({status})')
+        raise ServiceError(f'{service} refused the request ({status})', status == 429 or 500 <= status < 600)
     return payload
 
 
@@ -232,6 +241,43 @@ def ensure_record(executor, zone, hostname, address):
     return 'record created'
 
 
+def ensure_owned_record(executor, instance_id, hostname, address):
+    """Persist intent before the first POST. A retry can recover only its own record."""
+    zone = zone_for(executor, hostname)
+    if not zone or zone['status'] != 'active':
+        raise ControlError(f'Connect an active Cloudflare zone for {hostname}')
+    with executor.store.connection(write=True) as db:
+        db.execute('INSERT OR IGNORE INTO application_dns (hostname, instance, zone, address, marker) VALUES (?,?,?,?,?)',
+                   (hostname, instance_id, zone['id'], address, 'Vlyntro Deploy ' + secrets.token_hex(16)))
+        intent = dict(db.execute('SELECT * FROM application_dns WHERE hostname=?', (hostname,)).fetchone())
+        if (intent['instance'], intent['zone'], intent['address']) != (instance_id, zone['id'], address):
+            raise ControlError(f'The managed DNS reservation for {hostname} needs review')
+    token = unseal(executor, 'dns', zone['id'], zone['secret'])
+    path = f'/zones/{zone["zone_id"]}/dns_records'
+    response = call(executor, 'Cloudflare', CLOUDFLARE, 'GET', path, token, query={'name.exact': hostname})
+    records = response.get('result') if isinstance(response, dict) else None
+    if (not isinstance(records, list) or response.get('success') is not True
+            or (response.get('result_info') or {}).get('total_pages', 1) > 1):
+        raise ControlError('Cloudflare did not confirm the hostname lookup')
+    if not records and not intent['record']:
+        created = call(executor, 'Cloudflare', CLOUDFLARE, 'POST', path, token,
+                       {'type': 'A', 'name': hostname, 'content': address, 'ttl': 1, 'proxied': False,
+                        'comment': intent['marker']}, ok=(200, 201))
+        if not isinstance(created, dict) or created.get('success') is not True:
+            raise ServiceError('Cloudflare did not confirm creation. Checking again before retrying.', True)
+        records = [created.get('result')]
+    record = records[0] if len(records) == 1 else None
+    if (not isinstance(record, dict) or not re.fullmatch(r'[a-f0-9]{32}', str(record.get('id', '')))
+            or record.get('name') != hostname or record.get('type') != 'A' or record.get('content') != address
+            or record.get('proxied') is not False or record.get('comment') != intent['marker']
+            or (intent['record'] and intent['record'] != record['id'])):
+        raise ControlError(f'{hostname} has a conflicting or changed Cloudflare record. Review it in Cloudflare.')
+    with executor.store.connection(write=True) as db:
+        db.execute('UPDATE application_dns SET record=? WHERE hostname=? AND instance=? AND (record=? OR record=?)',
+                   (record['id'], hostname, instance_id, '', record['id']))
+    return 'managed record confirmed'
+
+
 # The deployment wizard ---------------------------------------------------------------------------------
 
 def deployment(db, instance_id, kind, steps, actor, detail=''):
@@ -260,9 +306,86 @@ def address_of(executor, host):
     return (row or {}).get('address', '')
 
 
-def deploy(executor, actor, request):
+def review_repository(executor, actor, request):
+    owner, repo = text(request, 'owner', 39, True), text(request, 'repo', 100, True)
+    branch = text(request, 'branch', 100, True)
+    root = text(request, 'root', 160)
+    token = text(request, 'token', 255)
+    if not OWNER.fullmatch(owner) or not REPO.fullmatch(repo) or repo in ('.', '..'):
+        raise ControlError('Enter the GitHub owner and repository name')
+    if not REF.fullmatch(branch) or '..' in branch or not repositories.ROOT.fullmatch(root):
+        raise ControlError('Enter a branch and a relative application directory')
+    if token and not re.fullmatch(r'[A-Za-z0-9_]{20,255}', token):
+        raise ControlError('Paste a read-only GitHub token for the selected repository')
+    repository = f'{owner}/{repo}'.lower()
+    trusted = repositories.policy(repository)
+    if branch != trusted['branch']:
+        raise ControlError('Choose the approved branch for this repository')
+
+    def get(path, query=None):
+        result = call(executor, 'GitHub', GITHUB, 'GET', path, token, query=query)
+        if not isinstance(result, dict):
+            raise ControlError('GitHub returned an unreadable response')
+        return result
+
+    download = getattr(executor, 'artifact_download', repositories.download)
+    release = repositories.inspect(get, lambda path: download(path, token), repository, branch, root, trusted)
+    review = secrets.token_hex(8)
+    with executor.store.connection(write=True) as db:
+        db.execute("DELETE FROM repository_reviews WHERE expires<? AND instance=''", (now(),))
+        db.execute('INSERT INTO repository_reviews (id, actor, expires, release) VALUES (?,?,?,?)',
+                   (review, actor, now() + repositories.REVIEW_LIFETIME, json.dumps(release)))
+    return {'review': review, **{key: value for key, value in release.items() if key != 'manifest'}}
+
+
+def repository_review_view(executor, actor, operator, request):
+    with executor.store.connection() as db:
+        row = db.execute('SELECT * FROM repository_reviews WHERE id=?',
+                         (text(request, 'review', 16, True),)).fetchone()
+    if not operator or not row or row['actor'] != actor or row['expires'] < now() or row['instance']:
+        raise ControlError('Repository review not found')
+    servers = [{'host': item['host'], 'label': item['label']} for item in executor.fleet.servers()
+               if item['presence'] == 'online' and item['environment'] in ('staging', 'development', 'isolated')
+               and executor.fleet.capabilities(item['host']).get('repository_stage')]
+    return {'review': row['id'], 'servers': servers,
+            **{key: value for key, value in json.loads(row['release']).items() if key != 'manifest'}}
+
+
+def deploy_repository(executor, actor, request):
+    review = repository_review_view(executor, actor, True, request)
+    with executor.store.connection() as db:
+        approved = json.loads(db.execute('SELECT release FROM repository_reviews WHERE id=?', (review['review'],)).fetchone()[0])
+    trusted = repositories.policy(approved['repository'])
+    if repositories.policy_digest(trusted) != approved['policy_digest']:
+        raise ControlError('Repository policy changed. Review the release again.')
+    server = text(request, 'server', 80, True)
+    if server.startswith('purchase:'):
+        raise ControlError('Choose an enrolled staging server')
+    target = next((item for item in executor.fleet.servers() if item['host'] == server), {})
+    namespace = os.environ.get('VLYNTRO_APPLICATION_NAMESPACE') or 'apps.vlyntro.com'
+    try:
+        address = ipaddress.IPv4Address(target.get('address', ''))
+    except ValueError:
+        raise ControlError('The staging server needs an IPv4 address') from None
+    if target.get('environment') not in ('staging', 'development', 'isolated') or (not address.is_global and not namespace.endswith('.test')):
+        raise ControlError('Choose a non-production server with a public IPv4 address')
+    if not executor.fleet.capabilities(server).get('repository_stage'):
+        raise ControlError('The target agent has not enabled repository staging')
+    if not package.HOSTNAME.fullmatch(namespace) or not zone_for(executor, namespace):
+        raise ControlError('Connect the automatic application domain in Settings')
+    slug = package.slugify(text(request, 'slug', 30, True))
+    manifest = approved['manifest']
+    return deploy(executor, actor, {'template': manifest['name'], 'version': manifest['version'],
+                                   'slug': slug, 'environment': 'development', 'server': server, 'size': request.get('size'),
+                                   'domain': text(request, 'domain', 200), 'backups': 'off'},
+                  repository=(review['review'], approved, namespace))
+
+
+def deploy(executor, actor, request, *, repository=None):
     name, version = text(request, 'template', 40, True), text(request, 'version', 40)
-    manifest = lifecycle.template(executor, name, version)
+    if name.startswith('repo-') and not repository:
+        raise ControlError('Review the GitHub release through the repository deployment wizard')
+    manifest = repository[1]['manifest'] if repository else lifecycle.template(executor, name, version)
     environment = text(request, 'environment', 20) or 'production'
     if environment not in ENVIRONMENTS:
         raise ControlError('Choose production, demo or development')
@@ -273,19 +396,30 @@ def deploy(executor, actor, request):
     customer_id = text(request, 'customer', 16)
     company = lifecycle.customer(executor, customer_id)['company'] if customer_id else 'Vlyntro'
     server, waiting = server_choice(executor, text(request, 'server', 80, True), project)
-    domain = text(request, 'domain', 200).lower().rstrip('.') or f'{slug}.{lifecycle.setting(executor, "demo_domain")}'
+    custom = text(request, 'domain', 200).lower().rstrip('.')
+    instance_id, job = secrets.token_hex(8), secrets.token_hex(16)
+    domain = (f'{slug}-stage-{instance_id}.{repository[2]}' if repository
+              else custom or f'{slug}.{lifecycle.setting(executor, "demo_domain")}')
     if not package.HOSTNAME.fullmatch(domain):
         raise ControlError('Enter the domain as a hostname, for example crm.northwind.example')
     roles = manifest['public']['roles']
     primary = manifest['public']['primary']
-    hostnames = {role: domain if role == primary else f'{role}.{domain}' for role in roles}
+    if repository:
+        hostnames = {'app': domain}
+        if custom:
+            if custom == repository[2] or custom.endswith('.' + repository[2]):
+                raise ControlError('Choose a custom domain outside the automatic application namespace')
+            hostnames['custom'] = custom
+    else:
+        hostnames = {role: domain if role == primary else f'{role}.{domain}' for role in roles}
     size = text(request, 'size', 10) or 'standard'
     if size not in SIZES:
         raise ControlError('Choose a size')
     backup_choice = text(request, 'backups', 12) or ('daily' if environment == 'production' else 'off')
     if backup_choice not in BACKUP_CHOICES or (environment == 'production' and backup_choice == 'off'):
         raise ControlError('Production is always backed up: choose daily or every six hours')
-    dns_mode = 'cloudflare' if zone_for(executor, domain) and request.get('dns', 'on') in ('on', 'true', True) else 'manual'
+    dns_mode = ('managed' if repository else 'cloudflare'
+                if zone_for(executor, domain) and request.get('dns', 'on') in ('on', 'true', True) else 'manual')
     branding = {key: text(request, f'branding.{key}', 200) for key in manifest['branding']}
     branding = {key: value for key, value in branding.items() if value}
     if 'company' in manifest['branding'] and not branding.get('company'):
@@ -299,28 +433,43 @@ def deploy(executor, actor, request):
         raise ControlError('Enter a valid login email')
     login = {'email': login_email, 'password': secrets.token_urlsafe(18), 'gate_user': slug[:24]}
     gate = profile == 'demo'
-    instance_id, job = secrets.token_hex(8), secrets.token_hex(16)
     steps = ['provision', 'dns', 'https', 'backups']
     spec = {'branding': branding, 'modules': modules, 'gate': gate, 'sample_data': environment == 'demo',
             'login_email': login_email, 'gate_user': login['gate_user'], 'category': category(manifest),
             'deploy': {'size': size, 'backups': backup_choice, 'dns': dns_mode, 'environment': environment}}
     with executor.store.connection(write=True) as db:
+        if repository:
+            reviewed = db.execute("UPDATE repository_reviews SET instance=? WHERE id=? AND actor=? AND expires>=? AND instance=''",
+                                  (instance_id, repository[0], actor, now())).rowcount
+            if not reviewed:
+                raise ControlError('The release review expired or already has a deployment')
+            spec['repository'] = {key: value for key, value in repository[1].items() if key != 'manifest'}
+            digest = repository[1]['manifest_digest']
+            db.execute("INSERT OR IGNORE INTO templates VALUES (?,?,?,?,?,'active',?,?)",
+                       (name, version, manifest['title'], json.dumps(manifest), digest, actor, now()))
+            if tuple(db.execute('SELECT digest, status FROM templates WHERE name=? AND version=?',
+                                (name, version)).fetchone()) != (digest, 'active'):
+                raise ControlError('This commit is already registered with a different immutable release')
         if customer_id and not db.execute('SELECT 1 FROM customers WHERE id=?', (customer_id,)).fetchone():
             raise ControlError('Customer not found')
         if db.execute('SELECT 1 FROM instances WHERE server=? AND project=?', (server, project)).fetchone():
             raise ControlError(f'{project} already exists on {server}. Choose another short name.')
-        if db.execute(f"SELECT 1 FROM instances WHERE hostnames LIKE ? AND status IN {ACTIVE}", (f'%"{domain}"%',)).fetchone():
-            raise ControlError(f'{domain} is already used by another application')
+        for hostname in set(hostnames.values()):
+            if db.execute(f"SELECT 1 FROM instances WHERE hostnames LIKE ? AND status IN {ACTIVE}",
+                          (f'%"{hostname}"%',)).fetchone():
+                raise ControlError(f'{hostname} is already used by another application')
         db.execute("INSERT INTO instances VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'')",
                    (instance_id, customer_id, server, project, kind, manifest['name'], manifest['version'],
                     'waiting for server' if waiting else 'provisioning', json.dumps(hostnames), json.dumps(spec),
                     now() + 14 * 86400 if environment == 'demo' else 0, now(), now(), job))
-        lifecycle.stash(db, instance_id, 'login', {**login, 'url': f'https://{domain}'}, actor, executor.fleet.identity.box_public)
+        reveal = ({'password': login['password'], 'gate_user': login['gate_user'], 'repository_stage': True}
+                  if repository else login)
+        lifecycle.stash(db, instance_id, 'login', {**reveal, 'url': f'https://{domain}'}, actor, executor.fleet.identity.box_public)
         deploy_id = deployment(db, instance_id, 'deploy', steps, actor,
                                f'{manifest["title"]} {manifest["version"]} for {company}, {environment}')
         db.execute('UPDATE deployments SET job=? WHERE id=?', (job, deploy_id))
         audit(executor, db, actor, server, project, 'deployment', 'requested', f'{manifest["title"]} {manifest["version"]} → {domain}')
-    if not waiting:
+    if not waiting and not repository:
         queue_provision(executor, actor, instance_id)
     return {'instance': instance_id, 'deployment': deploy_id, 'project': project, 'server': server, 'waiting': waiting}
 
@@ -329,6 +478,12 @@ def queue_provision(executor, actor, instance_id):
     row = lifecycle.instance_row(executor, instance_id)
     manifest = lifecycle.template(executor, row['template'], row['version'])
     spec = row['spec']
+    if spec.get('repository'):
+        if not executor.fleet.capabilities(row['server']).get('repository_stage'):
+            raise ControlError('The target agent has not enabled repository staging')
+        target = next((item for item in executor.fleet.servers() if item['host'] == row['server']), {})
+        if target.get('environment') not in ('staging', 'development', 'isolated'):
+            raise ControlError('Repository staging requires a non-production server')
     with executor.store.connection() as db:
         stashed = db.execute("SELECT sealed FROM reveals WHERE instance=? AND purpose='login' ORDER BY created DESC LIMIT 1",
                              (instance_id,)).fetchone()
@@ -340,6 +495,7 @@ def queue_provision(executor, actor, instance_id):
     instance = package.check_instance(manifest, {'profile': profile, 'project': row['project'], 'branding': spec['branding'],
                                                  'modules': spec['modules'], 'hostnames': row['hostnames'],
                                                  'size': spec['deploy']['size'],
+                                                 **({'repository_stage': True} if spec.get('repository') else {}),
                                                  **({'activation': 'staged'} if profile == 'production' else {})})
     sealed = lifecycle.seal_for(lifecycle.box_key(executor, row['server']), login, row['job'], 'login')
     args = {'manifest': manifest, 'instance': instance, 'login': sealed, 'gate': spec['gate'], 'sample_data': spec['sample_data']}
@@ -396,6 +552,9 @@ def pump(executor):
                 pending = next((step['key'] for step in json.loads(row['steps']) if step['status'] in ('pending', 'running')), None)
                 if pending:
                     mark(db, row['instance'], pending, 'failed', str(error))
+                    if pending == 'provision' and json.loads(row['spec']).get('repository'):
+                        db.execute("UPDATE instances SET status='failed', updated=?, detail=? WHERE id=? AND status='provisioning'",
+                                   (now(), str(error)[:300], row['instance']))
 
 
 def advance(executor, row):
@@ -412,6 +571,12 @@ def advance(executor, row):
         return
     provision = step_of(row, 'provision')
     if provision.get('status') in ('pending', 'running'):
+        if spec.get('repository'):
+            with executor.store.connection() as db:
+                status, _, _ = job_status(db, row['provision_job'])
+            if status == 'missing':
+                queue_provision(executor, actor, instance_id)
+                return
         with executor.store.connection(write=True) as db:
             status, detail, _ = job_status(db, row['provision_job'])
             if status == 'succeeded':
@@ -436,8 +601,39 @@ def advance(executor, row):
 
 
 def advance_dns(executor, row, choice, hostnames, step):
+    if 'dns-check' not in executor.remote_actions(row['server'], row['project']):
+        return
     address = address_of(executor, row['server'])
     names = sorted(set(hostnames.values()))
+    if choice.get('dns') == 'managed' and not step.get('created'):
+        if step.get('retry_at', 0) > now():
+            return
+        try:
+            if str(ipaddress.IPv4Address(address)) != address:
+                raise ValueError
+        except ValueError:
+            raise ControlError('The target server no longer has a valid IPv4 address') from None
+        try:
+            records = [f'{hostnames["app"]}: {ensure_owned_record(executor, row["instance"], hostnames["app"], address)}']
+            if hostnames.get('custom'):
+                host = hostnames['custom']
+                records.append(f'{host}: add an A record pointing to {address}')
+        except ServiceError as error:
+            attempts = step.get('api_attempts', 0) + 1
+            if not error.retryable or attempts >= 10:
+                raise
+            with executor.store.connection(write=True) as db:
+                mark(db, row['instance'], 'dns', 'running', 'Cloudflare is unavailable. Retrying the hostname lookup.')
+                set_step(db, row['instance'], 'dns', api_attempts=attempts, retry_at=now() + min(900, 60 * 2 ** (attempts - 1)))
+            return
+        with executor.store.connection(write=True) as db:
+            detail = '; '.join(records)
+            mark(db, row['instance'], 'dns', 'running', detail)
+            set_step(db, row['instance'], 'dns', created=True, address=address)
+            audit(executor, db, row['actor'], row['server'], row['project'], 'dns', 'records ensured', detail)
+        return
+    if choice.get('dns') == 'managed' and step.get('address') != address:
+        raise ControlError('The server address changed during DNS setup. Review the DNS reservation.')
     if choice.get('dns') == 'cloudflare' and not step.get('created'):
         if not address:
             raise ControlError('Record the server’s public address so DNS can point to it')
@@ -463,9 +659,15 @@ def advance_dns(executor, row, choice, hostnames, step):
             status, detail, result = job_status(db, check)
             if status in ('queued', 'dispatched', 'running'):
                 return
-            if status == 'succeeded' and result.get('ready'):
+            checks = result.get('dns', {})
+            verified = set(checks) == set(names) and all(
+                check.get('ready') and check.get('addresses') == [address] for check in checks.values())
+            if status == 'succeeded' and result.get('ready') and (choice.get('dns') != 'managed' or verified):
                 mark(db, row['instance'], 'dns', 'done', detail)
+                set_step(db, row['instance'], 'dns', checks=checks)
                 return
+            if checks:
+                set_step(db, row['instance'], 'dns', checks=checks)
             if step.get('at', 0) > now() - 60:
                 return
     if not address:
@@ -478,7 +680,9 @@ def advance_dns(executor, row, choice, hostnames, step):
         with executor.store.connection(write=True) as db:
             record = ', '.join(f'{host} A {address}' for host in names)
             mark(db, row['instance'], 'dns', 'running',
-                 'Checking that DNS points to the server' if choice.get('dns') == 'cloudflare' else f'Create this record: {record}')
+                 f'Add this record while Deploy checks DNS: {hostnames["custom"]} A {address}'
+                 if choice.get('dns') == 'managed' and hostnames.get('custom') else
+                 'Checking that DNS points to the server' if choice.get('dns') != 'manual' else f'Create this record: {record}')
             set_step(db, row['instance'], 'dns', job=job)
 
 
@@ -492,21 +696,46 @@ def set_step(db, instance_id, key, kind='deploy', **values):
 
 
 def advance_health(executor, row, step):
+    spec = json.loads(row['spec'])
+    strict = bool(spec.get('repository'))
+    hostnames = set(json.loads(row['hostnames']).values())
+    if 'health-check' not in executor.remote_actions(row['server'], row['project']):
+        return
     check = step.get('job')
     with executor.store.connection(write=True) as db:
         if check:
             status, detail, result = job_status(db, check)
             if status in ('queued', 'dispatched', 'running'):
                 return
-            if status == 'succeeded' and result.get('healthy'):
+            probes = result.get('hosts', {})
+            verified = set(probes) == hostnames and all(
+                probe.get('verified') and (probe.get('certificate') == 'public' or host.endswith('.test')
+                                            and probe.get('certificate') == 'internal')
+                for host, probe in probes.items())
+            if status == 'succeeded' and result.get('healthy') and (verified or not strict):
                 mark(db, row['instance'], 'https', 'done', detail)
+                set_step(db, row['instance'], 'https', checks=probes)
                 return
+            if probes:
+                set_step(db, row['instance'], 'https', checks=probes)
             if step.get('attempts', 0) >= HEALTH_ATTEMPTS:
                 mark(db, row['instance'], 'https', 'failed', f'Not healthy after {HEALTH_ATTEMPTS} checks: {detail}')
                 return
             if step.get('at', 0) > now() - 30:
                 return
-    job = executor.store.enqueue('system:deploy', row['server'], row['project'], 'health-check', {}, 'Checking HTTPS and health')
+    job_id, args = secrets.token_hex(16), {}
+    if strict:
+        with executor.store.connection() as db:
+            secret = db.execute("SELECT sealed FROM reveals WHERE instance=? AND purpose='login' AND expires>=? ORDER BY created DESC LIMIT 1",
+                                (row['instance'], now())).fetchone()
+        if secret is None:
+            raise ControlError('The staging health credential expired before verification finished')
+        plain, _ = vault.open_bytes(base64.b64decode(secret[0]), executor.fleet.identity.box, context={'reveal': 'login'})
+        login = json.loads(plain)
+        args['repository_probe'] = lifecycle.seal_for(lifecycle.box_key(executor, row['server']),
+                                                      {key: login[key] for key in ('gate_user', 'password')},
+                                                      job_id, 'repository-probe')
+    job = executor.store.enqueue('system:deploy', row['server'], row['project'], 'health-check', args, 'Checking HTTPS and health', job=job_id)
     if job:
         with executor.store.connection(write=True) as db:
             mark(db, row['instance'], 'https', 'running', 'Checking HTTPS and the health path from the server')
@@ -585,6 +814,8 @@ def versions(executor, name):
 
 def update(executor, actor, request, rollback=False):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    if row['spec'].get('repository'):
+        raise ControlError('Repository staging releases are deployed as separate instances in this phase')
     target = text(request, 'version', 40, True)
     if target == row['version']:
         raise ControlError(f'{row["project"]} already runs {target}')
@@ -736,6 +967,8 @@ def go_live(executor, actor, request):
 
 def check_health(executor, actor, request):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    if row['spec'].get('repository'):
+        raise ControlError('Use the authenticated staging URL to verify an existing repository deployment')
     job = executor.store.enqueue(actor, row['server'], row['project'], 'health-check', {}, 'Checking HTTPS and health')
     if job is None:
         raise ControlError('Another job is active for this application')
@@ -798,6 +1031,10 @@ def app_view(executor, actor, operator, request):
         company = (db.execute('SELECT company FROM customers WHERE id=?', (row['customer'],)).fetchone() or ['Vlyntro'])[0]
         clones = [dict(item) for item in db.execute("SELECT id, project, status FROM instances WHERE spec LIKE ?",
                                                     (f'%"cloned_from": "{row["id"]}"%',))]
+        owned = {item['hostname'] for item in db.execute("SELECT hostname FROM application_dns WHERE instance=? AND record!=''",
+                                                         (row['id'],))}
+        credential = operator and db.execute("SELECT 1 FROM reveals WHERE instance=? AND purpose='login' AND expires>=?",
+                                             (row['id'], now())).fetchone() is not None
     for item in deployments:
         item['steps'] = json.loads(item['steps'])
         if not operator:
@@ -807,23 +1044,41 @@ def app_view(executor, actor, operator, request):
                 for name, entry in manifest['env'].items() if entry.get('supply')]
     points = backups.recovery_points(executor, row['server'], row['project'])
     policy = backups.policy_row(executor, row['server'], row['project'])
+    initial = next((item for item in deployments if item['kind'] == 'deploy'), {})
+    steps = {step['key']: step for step in initial.get('steps', [])}
+    dns, https = steps.get('dns', {}), steps.get('https', {})
+    repository = row['spec'].get('repository')
+    domains = []
+    for role, hostname in row['hostnames'].items():
+        resolution = dns.get('checks', {}).get(hostname, {})
+        probe = https.get('checks', {}).get(hostname, {})
+        resolved = resolution.get('ready') is True or dns.get('status') == 'done'
+        certificate = probe.get('certificate', '')
+        ready = resolved and https.get('status') == 'done' and row['status'] in ('active', 'staged')
+        domains.append({'host': hostname, 'kind': 'Automatic staging' if repository and role == 'app' else 'Custom',
+                        'dns': 'Verified' if resolved else 'Action required' if dns.get('status') == 'failed' else
+                               'Record created' if hostname in owned else 'Pending' if dns else 'Unverified',
+                        'ssl': {'public': 'Public certificate', 'internal': 'Internal certificate', 'invalid': 'Invalid',
+                                'unreachable': 'Unreachable'}.get(certificate, 'Pending' if https else 'Unverified'),
+                        'ready': ready})
     return {'app': {**{key: value for key, value in row.items() if key != 'spec'}, 'company': company,
                     'category': category(manifest), 'spec': {key: value for key, value in row['spec'].items() if key in (
                         'deploy', 'cloned_from', 'branding', 'modules', 'promotion')}},
             'title': manifest['title'], 'database': manifest.get('database', {}).get('engine', '') if manifest.get('database') else '',
-            'versions': versions(executor, row['template']), 'deployments': deployments, 'secrets': declared,
+            'versions': [] if repository else versions(executor, row['template']), 'deployments': deployments, 'secrets': declared,
+            'repository': repository, 'domains': domains, 'credential_available': credential,
             'server_label': next((item['label'] for item in executor.fleet.servers() if item['host'] == row['server']), row['server']),
             'backups': {'points': len(points), 'latest': points[0]['created'] if points else 0,
                         'every': policy['every'] if policy else 0}, 'clones': clones}
 
 
 def install(executor, state_dir):
-    executor.views.update(apps=apps_view, app=app_view)
+    executor.views.update(apps=apps_view, app=app_view, repository_review=repository_review_view)
     executor.operator_routes.update({
         'source-connect': connect_source, 'source-refresh': refresh_source, 'zone-connect': connect_zone, 'app-deploy': deploy,
         'app-secrets': set_secrets, 'app-update': lambda executor, actor, request: update(executor, actor, request),
         'app-rollback': rollback, 'app-clone': clone, 'app-archive': archive, 'app-unarchive': unarchive, 'app-health': check_health,
-        'app-go-live': go_live})
+        'app-go-live': go_live, 'repository-review': review_repository, 'repository-deploy': deploy_repository})
     for action in ('configure', 'upgrade'):
         executor.job_actions.setdefault(action, {'timeout': 1800})
     executor.job_actions.setdefault('health-check', {'timeout': 180})

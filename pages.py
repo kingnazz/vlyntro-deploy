@@ -547,10 +547,13 @@ def credentials(data, back):
             ('Password', data.get('password', ''))]
     dl = ''.join(f'<div><dt>{esc(label)}</dt><dd><code class="secret">{esc(value)}</code></dd></div>' for label, value in rows if value)
     expires = dt.datetime.fromtimestamp(int(data['expires']), dt.timezone.utc).strftime('%b %d, %H:%M UTC')
+    help_text = ('Enter the staging gate user name and password when the browser asks.'
+                 if data.get('repository_stage') else
+                 'The gate asks for the gate user name and password first, then the CRM asks for the email and password.')
     return f'''<section class="hero"><h1>{esc(data["purpose"].capitalize())}</h1>
       <p class="lede">Share these over a private channel. Deploy keeps an encrypted copy until {esc(expires)}; each view is recorded in the audit log.</p></section>
       <section class="panel"><dl class="facts facts-wide">{dl}</dl>
-      <p class="muted">The gate asks for the gate user name and password first, then the CRM asks for the email and password.</p>
+      <p class="muted">{help_text}</p>
       <a class="button button-primary" href="{esc(back)}">Done</a></section>'''
 
 

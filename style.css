@@ -640,3 +640,17 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .facts-band { border-block: 1px solid var(--line); padding: 14px 0; margin: 0 0 8px; }
 .app .release-details { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-block: 24px 0;
   border-top: 1px solid var(--line); padding-top: 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+
+.release-review { display: grid; grid-template-columns: minmax(8rem, max-content) minmax(0, 1fr); gap: .5rem 1rem; margin: 0 0 1.5rem; }
+.release-review dd, .domain-list dd { margin: 0; overflow-wrap: anywhere; }
+.domain-list { list-style: none; padding: 0; margin: 0; }
+.domain-list li { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: .75rem 1rem; padding: .875rem 0; }
+.domain-list li + li { border-top: 1px solid var(--border); }
+.domain-list li > div { display: grid; gap: .25rem; min-width: 0; overflow-wrap: anywhere; }
+.domain-list li > div > span, .domain-list dt { color: var(--muted); }
+.domain-list li dl { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin: 0; }
+.domain-list a { display: inline-flex; align-items: center; min-height: 44px; width: fit-content; max-width: 100%; }
+@media (max-width: 600px) {
+  .release-review, .domain-list li { grid-template-columns: minmax(0, 1fr); }
+  .release-review dd + dt { margin-top: .5rem; }
+}

@@ -55,6 +55,9 @@ def check_section(policy):
     if caddy is not None and (not isinstance(caddy, dict) or not runtime.NAME.fullmatch(str(caddy.get('container', '')))
                               or not str(caddy.get('sites', '')).startswith('/')):
         raise ValueError('packages.caddy needs a container name and an absolute sites directory')
+    if 'repository_stage' in section and (type(section['repository_stage']) is not bool or
+                                          section['repository_stage'] and caddy is None):
+        raise ValueError('packages.repository_stage must be a boolean and requires Caddy')
     if 'archive_image' in section and not runtime.PINNED_IMAGE.fullmatch(section['archive_image']):
         raise ValueError('packages.archive_image must be pinned by digest')
     if 'health_address' in section:
@@ -178,7 +181,7 @@ def opened(agent, sealed, context):
     return value
 
 
-def ensure_images(manifest, registries):
+def ensure_images(manifest, registries, *, platform=''):
     images = list(manifest['images'].values()) + ([manifest['database']['image']] if manifest.get('database') else [])
     for image in images:
         official = re.fullmatch(r'(?:docker\.io/library/)?postgres:[0-9a-z.-]+@sha256:[a-f0-9]{64}', image)
@@ -187,7 +190,9 @@ def ensure_images(manifest, registries):
         try:
             runtime.docker('image', 'inspect', '--format', '{{.Id}}', image)
         except ControlError:
-            runtime.mutate('pull', '--quiet', image, timeout=600)
+            runtime.mutate('pull', '--quiet', *(['--platform', platform] if platform else []), image, timeout=600)
+        if platform and runtime.docker('image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image).decode().strip() != platform:
+            raise ControlError('The release image does not match the required platform')
 
 
 def compose(section, project, *args, timeout=180, extra_env=None, limit=1024 * 1024):
@@ -195,7 +200,7 @@ def compose(section, project, *args, timeout=180, extra_env=None, limit=1024 * 1
                           timeout=timeout, extra_env=extra_env, limit=limit)
 
 
-def edge(section, project, profile):
+def edge(section, project, profile, *, repository_stage=False):
     """A per-project edge network shared only with the managed proxy. Internal (no egress) for demos."""
     name = EDGE_PREFIX + project
     try:
@@ -208,7 +213,14 @@ def edge(section, project, profile):
     caddy = section.get('caddy')
     if caddy:
         members = runtime.docker('network', 'inspect', '--format', '{{json .Containers}}', name).decode()
-        if caddy['container'] not in members:
+        if repository_stage:
+            names = {member['Name'] for member in (json.loads(members) or {}).values()}
+            owner = runtime.docker('network', 'inspect', '--format', '{{index .Labels "vlyntro.project"}}', name).decode().strip()
+            if owner != project or not internal(name) or names - {caddy['container']}:
+                raise ControlError('The staging edge network is not isolated to this project and its proxy')
+        else:
+            names = members
+        if caddy['container'] not in names:
             runtime.mutate('network', 'connect', name, caddy['container'], timeout=30)
     return name
 
@@ -269,7 +281,7 @@ def save_gate(directory, gate):
         (directory / 'gate.json').unlink(missing_ok=True)
 
 
-def site(project, hostnames, upstream, profile, gate=None, paused=False):
+def site(project, hostnames, upstream, profile, gate=None, paused=False, *, repository_stage=False):
     names = ', '.join(sorted(set(hostnames.values())))
     if not names or not all(package.HOSTNAME.fullmatch(name) for name in hostnames.values()):
         raise ControlError('A route needs at least one valid hostname')
@@ -285,6 +297,10 @@ def site(project, hostnames, upstream, profile, gate=None, paused=False):
         lines += ['\tbasic_auth {\n', f'\t\t{gate["user"]} {gate["hash"]}\n', '\t}\n']
     if paused:
         lines.append('\trespond "This workspace is paused. Contact Vlyntro to resume it." 503\n')
+    elif repository_stage:
+        if not gate:
+            raise ControlError('Repository staging requires an access gate')
+        lines += [f'\treverse_proxy {upstream} {{\n', '\t\theader_up -Authorization\n', '\t}\n']
     else:
         lines.append(f'\treverse_proxy {upstream}\n')
     lines.append('}\n')
@@ -408,6 +424,9 @@ def provision(agent, command, rule):
     args, project = command['args'], command['project']
     manifest = package.validate(args.get('manifest'))
     instance = package.check_instance(manifest, {**args.get('instance', {}), 'project': project})
+    if instance.get('repository_stage') and (section.get('repository_stage') is not True or not section.get('caddy')
+                                             or not args.get('gate')):
+        raise ControlError('Repository staging is unavailable on this server')
     if not any(project.startswith(prefix) for prefix in section['prefixes']):
         raise ControlError('This project name is not allowed on this server')
     registry = agent.packages.load()
@@ -425,7 +444,7 @@ def provision(agent, command, rule):
         # Recovery: the original secrets come back first, so encrypted application data stays readable.
         import backup_agent
         restored, _ = backup_agent.fetch_meta(agent, command)
-    ensure_images(manifest, section['registries'])
+    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if instance.get('repository_stage') else {}))
     directory.mkdir(mode=0o750, parents=True)
     generated = dict(restored.get('generated.json') or {})
     if args.get('clone'):
@@ -435,7 +454,8 @@ def provision(agent, command, rule):
     supplied = supplied or dict(restored.get('supplied.json') or {})
     try:
         render_files(agent, section, project, manifest, instance, generated, supplied)
-        network = edge(section, project, instance['profile'])
+        network = (edge(section, project, instance['profile'], repository_stage=True) if instance.get('repository_stage')
+                   else edge(section, project, instance['profile']))
         if instance['profile'] == 'demo' and not internal(network):
             raise ControlError('Demo edge network unexpectedly allows egress')
         approved = fingerprint(section, project, manifest)
@@ -459,7 +479,7 @@ def provision(agent, command, rule):
         save_gate(directory, gate)
         if section.get('caddy') and instance.get('hostnames'):
             apply_route(section, project, site(project, instance['hostnames'], package.upstream(manifest, instance),
-                                               instance['profile'], gate))
+                                               instance['profile'], gate, repository_stage=instance.get('repository_stage', False)))
     except Exception:
         # Leave nothing half-provisioned. If Docker cannot stop it, the registry entry stays so the name is not reused.
         teardown_files(agent, section, project, volumes=True, strict=False)
@@ -530,7 +550,7 @@ def route(agent, command, rule):
     text = None
     if section.get('caddy') and hostnames:
         text = site(command['project'], hostnames, package.upstream(manifest, instance), instance['profile'], gate,
-                    paused=command['args'].get('paused', False))
+                    paused=command['args'].get('paused', False), repository_stage=instance.get('repository_stage', False))
         apply_route(section, command['project'], text)  # Validated by the proxy before anything else changes.
     save_gate(directory, gate)
     if rotate and login and manifest['login']['mode'] == 'password':
@@ -548,7 +568,8 @@ def suspend(agent, command, rule):
     directory, manifest, instance, _ = load(section, command['project'])
     compose(section, command['project'], 'stop', '--timeout', '20', timeout=120)
     if section.get('caddy') and instance.get('hostnames'):
-        apply_route(section, command['project'], site(command['project'], instance['hostnames'], '', instance['profile'], paused=True))
+        gate = saved_gate(directory) if instance.get('repository_stage') else None
+        apply_route(section, command['project'], site(command['project'], instance['hostnames'], '', instance['profile'], gate, paused=True))
     return {'detail': 'Services stopped; the address shows a paused notice'}
 
 
@@ -559,7 +580,8 @@ def resume(agent, command, rule):
     gate = saved_gate(directory)  # Resuming restores exactly the gate the project had.
     if section.get('caddy') and instance.get('hostnames'):
         apply_route(section, command['project'], site(command['project'], instance['hostnames'],
-                                                      package.upstream(manifest, instance), instance['profile'], gate))
+                                                      package.upstream(manifest, instance), instance['profile'], gate,
+                                                      repository_stage=instance.get('repository_stage', False)))
     return {'detail': 'Services started and the route restored'}
 
 
@@ -784,6 +806,25 @@ def health_check(agent, command, rule):
     path = manifest['services'][manifest['public']['service']]['health']
     address = section.get('health_address') or '127.0.0.1'
     gated = saved_gate(directory) is not None
+    repository_stage = instance.get('repository_stage', False)
+    authorization = ''
+    if repository_stage:
+        login = opened(agent, command['args'].get('repository_probe'),
+                       {'job': command['job'], 'purpose': 'repository-probe'})
+        if not gated or not login:
+            raise ControlError('A staging health check needs its encrypted access credential')
+        import base64
+        authorization = 'Basic ' + base64.b64encode(f'{login["gate_user"]}:{login["password"]}'.encode()).decode()
+
+    def probe(target, context, headers):
+        with socket.create_connection((address, 443), timeout=10) as raw, \
+                context.wrap_socket(raw, server_hostname=target) as secure:
+            connection = http.client.HTTPConnection(target, timeout=10)
+            connection.sock = secure
+            connection.request('GET', path, headers={'Host': target, 'User-Agent': 'vlyntro-agent-health', **headers})
+            with connection.getresponse() as response:
+                return response.status, response.getheader('X-Robots-Tag', '')
+
     local_ca = None
     results = {}
     for host in sorted(set(instance.get('hostnames', {}).values()))[:8]:
@@ -801,12 +842,11 @@ def health_check(agent, command, rule):
                     break
                 context = ssl.create_default_context(cadata=local_ca)
             try:
-                with socket.create_connection((address, 443), timeout=10) as raw, \
-                        context.wrap_socket(raw, server_hostname=host) as secure:
-                    connection = http.client.HTTPConnection(host, timeout=10)
-                    connection.sock = secure
-                    connection.request('GET', path, headers={'Host': host, 'User-Agent': 'vlyntro-agent-health'})
-                    outcome = {'certificate': trust, 'status': connection.getresponse().status}
+                status, _ = probe(host, context, {})
+                outcome = {'certificate': trust, 'status': status}
+                if repository_stage and status == 401:
+                    status, robots = probe(host, context, {'Authorization': authorization})
+                    outcome.update(status=status, verified=status == 200 and 'noindex' in robots.lower())
                 break
             except ssl.SSLError:
                 continue
@@ -814,7 +854,8 @@ def health_check(agent, command, rule):
                 outcome = {'certificate': 'unreachable', 'status': 0, 'error': type(error).__name__}
                 break
         status = outcome['status']
-        outcome['healthy'] = outcome['certificate'] in ('public', 'internal') and (200 <= status < 400 or (gated and status == 401))
+        outcome['healthy'] = outcome.get('verified', False) if repository_stage else (
+            outcome['certificate'] in ('public', 'internal') and (200 <= status < 400 or (gated and status == 401)))
         results[host] = outcome
     healthy = bool(results) and all(item['healthy'] for item in results.values())
     return {'hosts': results, 'healthy': healthy,

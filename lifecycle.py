@@ -212,6 +212,8 @@ def create_demo(executor, actor, request):
         if record['email'] and not EMAIL.fullmatch(record['email']):
             raise ControlError('Enter a valid contact email')
     name, version = text(request, 'template', 40, required=True), text(request, 'version', 40)
+    if re.fullmatch(r'repo-[0-9a-f]{24}', name):
+        raise ControlError('Use the GitHub repository wizard for this package')
     manifest = template(executor, name, version)
     slug = package.slugify(text(request, 'slug', 30) or record['company'])
     project = f'demo-{slug}'

@@ -253,6 +253,9 @@ def check_instance(manifest, instance):
     check(instance['profile'] == 'production' or instance.get('outbound', 'disabled') == 'disabled',
           'outbound delivery is never enabled for demos')
     check(instance.get('activation', 'active') in ('active', 'staged'), 'invalid activation')
+    if 'repository_stage' in instance:
+        check(instance['repository_stage'] is True and instance['profile'] == 'demo',
+              'repository staging requires the isolated demo profile')
     return instance
 
 
@@ -327,8 +330,10 @@ def env_file(env):
 
 
 def _service(name, image, command, networks, mounts, *, tmpfs=(), read_only=False, healthcheck=None, scale=None,
-             env_files=('app.env',), aliases=None, jobs=False, caps=None, shm=None):
+             env_files=('app.env',), aliases=None, jobs=False, caps=None, shm=None, platform=None):
     out = [f'  {name}:\n', f'    image: "{image}"\n']
+    if platform:
+        out.append(f'    platform: "{platform}"\n')
     if command:
         out.append(f'    command: {json.dumps(command)}\n')
     out.append('    env_file: [' + ', '.join(f'"{item}"' for item in env_files) + ']\n')
@@ -381,6 +386,7 @@ def render(manifest, instance, edge_network):
                           ('private', 'edge') if public else ('private',), list(service.get('volumes', {}).items()),
                           tmpfs=service.get('tmpfs', ()), read_only=service.get('read_only', False),
                           healthcheck=service.get('healthcheck'), scale=scale,
+                          platform='linux/amd64' if instance.get('repository_stage') else None,
                           aliases=[f'{project}-{name}'] if public else None)
     shared = list(dict.fromkeys(mount for service in manifest['services'].values() for mount in service.get('volumes', {}).items()))
     for name, job in manifest['jobs'].items():

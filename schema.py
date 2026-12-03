@@ -264,6 +264,17 @@ PHASE_8 = [
     'CREATE INDEX IF NOT EXISTS deployment_jobs ON deployments(job)',
 ]
 
+REPOSITORY_HOSTING = [
+    '''CREATE TABLE IF NOT EXISTS repository_reviews (
+        id TEXT PRIMARY KEY, actor TEXT NOT NULL, expires INTEGER NOT NULL, release TEXT NOT NULL,
+        instance TEXT NOT NULL DEFAULT ''
+    )''',
+    '''CREATE TABLE IF NOT EXISTS application_dns (
+        hostname TEXT PRIMARY KEY, instance TEXT NOT NULL, zone TEXT NOT NULL, address TEXT NOT NULL,
+        marker TEXT NOT NULL UNIQUE, record TEXT NOT NULL DEFAULT ''
+    )''',
+]
+
 
 def _apply(db, statements):
     for statement in statements:
@@ -312,6 +323,8 @@ def migrate(db):
     if db.execute('PRAGMA user_version').fetchone()[0] < 8:
         _apply(db, PHASE_8)
         db.execute('PRAGMA user_version=8')
+    # Independent, additive application tables coexist with the ArcArchive schema migration.
+    _apply(db, REPOSITORY_HOSTING)
 
 
 def verify_chain(db):

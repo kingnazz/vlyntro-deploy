@@ -144,7 +144,8 @@ def capabilities(policy, packaged):
         return {'packages': False}
     return {'packages': True, 'prefixes': section['prefixes'], 'registries': section['registries'],
             'proxy': bool(section.get('caddy')), 'max_projects': section['max_projects'], 'projects': packaged,
-            'actions': sorted(section['actions']), 'backup': bool(policy.get('backup'))}
+            'actions': sorted(section['actions']), 'backup': bool(policy.get('backup')),
+            'repository_stage': section.get('repository_stage') is True and bool(section.get('caddy'))}
 
 
 class State:

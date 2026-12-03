@@ -167,3 +167,27 @@ class DeliveryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ObserveOnlyTests(unittest.TestCase):
+    """A staged controller on restored production state serves views and can never act."""
+
+    def test_views_are_served_and_every_change_is_refused(self):
+        h = harness(self)
+        h.add_agent('vlyntro-core-01')
+        h.executor.observe_only = True
+        self.assertIn('vlyntro-core-01', json.dumps(h.request('fleet')))
+        h.request('overview')
+        for route, fields in (('register', {'host': 'new-01', 'label': 'New'}), ('enroll-code', {'server': 'vlyntro-core-01'}),
+                              ('reveal', {'instance': 'x'}), ('app-deploy', {}), ('confirm', {'id': 'x'})):
+            with self.subTest(route=route), self.assertRaisesRegex(ControlError, 'observe-only'):
+                h.request(route, **fields)
+
+    def test_the_cli_refuses_an_agent_socket_or_operations(self):
+        import sys
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, 'executor.py', '--state', directory, '--socket', f'{directory}/s',
+                                     '--observe-only', '--agent-socket', f'{directory}/a'], capture_output=True, text=True,
+                                    timeout=30)
+        self.assertEqual(2, result.returncode)
+        self.assertIn('views only', result.stderr)

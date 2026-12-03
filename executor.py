@@ -227,6 +227,9 @@ class Executor:
         self.job_actions = {}
         self.ticks = []
         self.pumps = []
+        # Observe-only: a staged controller on a restored copy of production state. It serves views only: no work
+        # loop (no jobs, schedules, DNS, provider or backup calls) and no agent socket, so it can never act.
+        self.observe_only = False
         if fleet is not None:
             fleet.completions.setdefault('archive', lambda db, job, status, result: finish_archive(db, job, status, result))
             fleet.completions.setdefault('restore', lambda db, job, status, result: finish_archive(db, job, status, result))
@@ -267,6 +270,8 @@ class Executor:
             raise ControlError('Cloudflare Access identity required')
         route = request.get('route')
         operator = self.is_operator(actor)
+        if self.observe_only and route != 'overview' and route not in self.views:
+            raise ControlError('This is an observe-only staging controller. Make changes on production.')
         if route == 'overview':
             return self.overview(operator)
         if route in self.views:
@@ -529,7 +534,11 @@ def main():
     cli.add_argument('--agent-socket', type=Path, help='Socket for agents and the gateway; enables fleet mode')
     cli.add_argument('--enable-development-operations', action='store_true')
     cli.add_argument('--acknowledge')
+    cli.add_argument('--observe-only', action='store_true',
+                     help='Serve views from restored state for staging acceptance; refuse every change and never act')
     args = cli.parse_args()
+    if args.observe_only and (args.agent_socket or args.policy or args.enable_development_operations or args.acknowledge):
+        cli.error('--observe-only serves views only: it takes no agent socket, policy, operations or acknowledgement')
     os.umask(0o077)
     args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
     backups = args.state / 'backups'
@@ -543,16 +552,18 @@ def main():
         if args.policy:
             checked_policy(args.policy)
         access = Access.configured()
-        if args.agent_socket:
+        if args.agent_socket or args.observe_only:
             service = build(args.state, access, args.policy, backups, args.enable_development_operations, bool(args.policy))
         else:
             service = Executor(state, access, args.policy, backups, args.enable_development_operations)
-        state.recover_interrupted()
+        service.observe_only = args.observe_only
+        if not args.observe_only:
+            state.recover_interrupted()
         servers = [serve(args.socket, RequestHandler, service)]
         if args.agent_socket:
             servers.append(serve(args.agent_socket, AgentRequestHandler, service))
         stop = threading.Event()
-        threads = [threading.Thread(target=service.work, args=(stop,), daemon=True)]
+        threads = [] if args.observe_only else [threading.Thread(target=service.work, args=(stop,), daemon=True)]
         threads += [threading.Thread(target=server.serve_forever, daemon=True) for server in servers[1:]]
         for thread in threads:
             thread.start()

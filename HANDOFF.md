@@ -52,6 +52,10 @@ gh run view 47296804430 --repo kingnazz/vlyntro-deploy --log |
 export CANDIDATE_IMAGE=ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde
 ```
 
+The candidate is pinned to the recorded release, not to the tip of `main`: every push to `main` publishes new images
+(later commits so far change documentation only), and step 3 requires the image's revision label to equal
+`CANDIDATE_COMMIT`. Deploying a later commit means recording its digests and green Verify run first.
+
 ### 1. Inspect production (read-only)
 
 ```bash

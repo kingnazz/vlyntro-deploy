@@ -30,8 +30,8 @@ ssh <pinned vlyntro-core-01 alias> 'bash -s' < ops/rollout/probe.sh > probe-befo
 | Gate | Owner | State |
 | --- | --- | --- |
 | Fresh Mac Studio CI for the candidate commit | Operator | Blocked: runner offline (see the [runner runbook](../ops/mac-studio-runner.md)). `main` itself passed on December 1. |
-| PostgreSQL uncertain-commit restore fix independently verified | Codex / independent reviewer | Recorded as a release blocker in [release readiness](../release-readiness.md); PR #9 added coverage. Needs a written independent sign-off. |
-| Fail-closed rollback (no start on unverified data) independently verified | Independent reviewer | Same. |
+| PostgreSQL uncertain-commit restore fix independently verified | Independent reviewer | Verified December 4 ([review](recovery-gate-review.md)); passed on the Mac Studio in runs 47230866164 and 47066872914. |
+| Fail-closed rollback (no start on unverified data) independently verified | Independent reviewer | Verified December 4 ([review](recovery-gate-review.md)). |
 | Deploy's own self-backup is current and restores | Operator | `stage.sh restore` proves it on a copy. |
 | Staging Access application and tunnel route | Owner (Cloudflare) | Needs approval: a separate hostname and AUD, for example `deploy-staging.vlyntro.com`. |
 

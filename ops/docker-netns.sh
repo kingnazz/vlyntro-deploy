@@ -5,9 +5,8 @@
 # Rootful Docker (a disposable host where the caller is root): runs the command unchanged.
 # Rootless Docker (the Mac Studio worker): container addresses live in the daemon's own network namespace,
 # and files written by container users belong to the runner's subordinate IDs. Enter the daemon's user and
-# network namespaces with nsenter. Inside them the runner is root over its own IDs only: it can reach the
-# test containers and clean up what they wrote, and gains nothing on the host. The filesystem view is the
-# host's, so bind-mount paths mean the same thing to the tests and to the daemon.
+# network namespaces with nsenter. Inside them the runner is root over its own IDs only: it can reach
+# test containers and clean up what they wrote, and gains nothing on the host.
 set -euo pipefail
 (($#)) || { echo "usage: $0 command [args...]" >&2; exit 2; }
 
@@ -31,4 +30,6 @@ done
 if [[ -n $detached ]]; then
   exec nsenter --target "$pid" --user --preserve-credentials --net="$detached" -- "$@"
 fi
-exec nsenter --target "$pid" --user --preserve-credentials --net -- "$@"
+# RootlessKit installs the resolver for this network in its mount namespace. Resolve the
+# checkout path after entering it so relative arguments still refer to the checkout.
+exec nsenter --target "$pid" --user --preserve-credentials --net --mount --wdns="$(pwd -P)" -- "$@"

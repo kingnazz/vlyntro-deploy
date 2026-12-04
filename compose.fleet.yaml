@@ -40,6 +40,8 @@ services:
       ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
       # Server purchases also need the console switch and a typed approval each time. Leave empty to forbid them.
       PROVIDER_PURCHASES: "${PROVIDER_PURCHASES:-}"
+      VLYNTRO_REPOSITORY_POLICY: "${VLYNTRO_REPOSITORY_POLICY:-}"
+      VLYNTRO_APPLICATION_NAMESPACE: "${VLYNTRO_APPLICATION_NAMESPACE:-apps.vlyntro.com}"
     volumes:
       - controller-state:/state
       - control-socket:/control

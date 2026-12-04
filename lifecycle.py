@@ -82,6 +82,8 @@ def templates(executor):
         rows = [dict(row) for row in db.execute('SELECT name, version, title, manifest, digest, status, at FROM templates ORDER BY name, at DESC')]
     out = []
     for row in rows:
+        if package.REPOSITORY_PACKAGE.fullmatch(row['name']):
+            continue
         manifest = json.loads(row.pop('manifest'))
         row.update(branding=manifest.get('branding', {}), modules=manifest.get('modules', {}),
                    roles=manifest['public']['roles'], promotion=manifest.get('promotion', {}).get('modes', ['clean']),
@@ -212,6 +214,8 @@ def create_demo(executor, actor, request):
         if record['email'] and not EMAIL.fullmatch(record['email']):
             raise ControlError('Enter a valid contact email')
     name, version = text(request, 'template', 40, required=True), text(request, 'version', 40)
+    if package.REPOSITORY_PACKAGE.fullmatch(name):
+        raise ControlError('Use the GitHub repository wizard for this package')
     manifest = template(executor, name, version)
     slug = package.slugify(text(request, 'slug', 30) or record['company'])
     project = f'demo-{slug}'

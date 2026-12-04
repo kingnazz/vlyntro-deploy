@@ -25,7 +25,7 @@ def app_list(data, operator, other=''):
     apps = data.get('apps', [])
     labels = data.get('servers', {})
     action = '<div class="actions"><a class="button button-primary" href="/applications/new">Deploy an application</a></div>' if operator else ''
-    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app["company"])}</strong>
+    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app.get("name") or app["company"])}</strong>
         <span>{esc(CATEGORY.get(app["category"], "Application"))} · {esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))}</span></a>
         <span class="app-meta">{esc(domain(app) or "No domain")} · {esc(labels.get(app["server"], app["server"]))}</span>
         <span class="app-state">{status(app["status"])}{health_word(app["health"])}</span></li>''' for app in apps)
@@ -60,14 +60,16 @@ def choose_template(data):
             'its CI publishes the package and Deploy never builds on a server.</p>')
 
 
-def wizard(data, customers, servers, provisions, query, token, values=None):
+def wizard(data, customers, servers, provisions, query, token, values=None, operator=True):
     values = values or {}
     value = values.get
     chosen = value('template') or query.get('template', [''])[0][:40]
     intro = '<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>Deploy an application</h1>'
     item = next((entry for entry in data.get('templates', []) if entry['name'] == chosen), None)
     if item is None:
-        return intro + '<p class="lede">Choose what to deploy.</p></section>' + choose_template(data)
+        github = ('<div class="actions"><a class="button button-primary" href="/applications/new?source=github">'
+                  'Deploy from GitHub</a></div>') if operator else ''
+        return intro + '<p class="lede">Choose what to deploy.</p>' + github + '</section>' + choose_template(data)
     environment = value('environment') or query.get('environment', ['production'])[0]
     options = [(row['host'], f'{row["label"]} ({row["host"]})') for row in servers]
     options += [(f'purchase:{row["id"]}', f'{row["label"]}: being bought, deploys when ready')
@@ -111,6 +113,61 @@ def wizard(data, customers, servers, provisions, query, token, values=None):
 
 # Managing one application ------------------------------------------------------------------------------------
 
+def repository_form(token, values):
+    fields = ('<div class="grid-2">'
+              + field('GitHub owner', 'owner', values.get('owner', ''), required=True, ident=True, attrs='maxlength="39"')
+              + field('Repository', 'repo', values.get('repo', ''), required=True, ident=True, attrs='maxlength="100"')
+              + field('Branch', 'branch', values.get('branch', 'main'), required=True, ident=True, attrs='maxlength="100"')
+              + field('Application directory', 'root', values.get('root', ''), ident=True,
+                      hint='Leave empty for the repository root.', attrs='maxlength="160"')
+              + '</div>'
+              + field('GitHub read token', 'token', '', 'password', hint='Required for private repositories.', attrs='autocomplete="off"')
+              + f'<div class="actions">{button("Review release")}</div>')
+    return ('<section class="hero"><p class="crumb"><a href="/applications/new">Deploy an application</a></p>'
+            '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js release built by your approved Mac Studio workflow.</p></section>'
+            f'<section class="panel">{form("repository-review", token, {}, fields, "/applications/new", "stack")}</section>')
+
+
+def repository_confirm(data, token, values):
+    back = f'/applications/new/{data["review"]}'
+    servers = [(item['host'], item['label']) for item in data['servers']]
+    fields = (
+        '<div class="grid-2">'
+        + field('Application name', 'slug', values.get('slug', ''), required=True, ident=True, attrs='maxlength="30"')
+        + select('Staging server', 'server', [('', 'Choose a server')] + servers, values.get('server', ''), required=True)
+        + '</div>'
+        + field('Custom hostname', 'domain', values.get('domain', ''), ident=True,
+                hint='Optional. Add its DNS record at your provider. The automatic staging URL is included.',
+                attrs='inputmode="url" maxlength="200"')
+        + radios('Resources', 'size', [('small', 'Small', 'Half the package’s CPU and memory'),
+                                       ('standard', 'Standard', 'The package’s defaults'),
+                                       ('large', 'Large', 'Twice the package’s CPU and memory')], values.get('size', 'standard'))
+        + f'<div class="actions">{button("Deploy to staging")}</div>')
+    if not servers:
+        fields = '<p>No staging agent is ready. Enable repository staging on an enrolled non-production server.</p>'
+    else:
+        fields = form('repository-deploy', token, {'review': data['review']}, fields, back, 'stack')
+    link = f'https://github.com/{esc(data["repository"])}/actions/runs/{data["run"]}'
+    return (f'<section class="hero"><p class="crumb"><a href="/applications/new?source=github">Deploy from GitHub</a></p>'
+            f'<h1>Review release</h1><p class="lede">{esc(data["repository"])} · {esc(data["branch"])} · Next.js</p></section>'
+            f'<section class="panel"><dl class="release-review"><dt>Commit</dt><dd><code>{esc(data["revision"])}</code></dd>'
+            f'<dt>Application directory</dt><dd>{esc(data["root"] or "Repository root")}</dd>'
+            f'<dt>Linux AMD64 image</dt><dd><code>{esc(data["image"])}</code></dd>'
+            f'<dt>Build</dt><dd><a class="text-link" href="{link}">Successful Mac Studio run</a></dd></dl>{fields}</section>')
+
+
+def domains_section(data):
+    items = []
+    for item in data.get('domains', []):
+        host = esc(item['host'])
+        label = f'<a class="text-link" href="https://{host}">{host}</a>' if item['ready'] else host
+        items.append(f'<li><div><strong>{label}</strong><span>{esc(item["kind"])}</span></div>'
+                     f'<dl><div><dt>DNS</dt><dd>{esc(item["dns"])}</dd></div>'
+                     f'<div><dt>SSL</dt><dd>{esc(item["ssl"])}</dd></div></dl></li>')
+    listing = f'<ul class="domain-list">{"".join(items)}</ul>' if items else '<p class="muted">No domains assigned.</p>'
+    return f'<section class="band" id="domains"><h2>Domains</h2>{listing}</section>'
+
+
 def steps_list(deployment):
     items = ''.join(f'<li class="step {"done" if step["status"] in ("done", "skipped") else "current" if step["status"] == "running" else "todo"}">'
                     f'<span class="mark" aria-hidden="true"></span><span class="name">{esc(STEP_LABELS.get(step["key"], step["key"]))}</span>'
@@ -123,6 +180,7 @@ def steps_list(deployment):
 def app_page(data, token, operator):
     app = data['app']
     host = domain(app)
+    name = app['project'].removeprefix('dev-') if data.get('repository') else app['company']
     back = f'/applications/{app["id"]}'
     running = next((item for item in data['deployments'] if item['kind'] == 'deploy' and item['status'] == 'running'), None)
     failed = next((item for item in data['deployments'][:1] if item['status'] in ('failed', 'needs review')), None)
@@ -132,7 +190,8 @@ def app_page(data, token, operator):
     elif failed:
         progress = (f'<section class="panel panel-danger"><h2>{esc(HISTORY_WORDS.get(failed["kind"], failed["kind"]))} did not finish</h2>'
                     f'{steps_list(failed)}</section>')
-    link = f'<a class="text-link" href="https://{esc(host)}" rel="noopener">{esc(host)}</a>' if host else 'No domain'
+    link = (f'<a class="text-link" href="#domains">{esc(host)}</a>' if data.get('repository') else
+            f'<a class="text-link" href="https://{esc(host)}" rel="noopener">{esc(host)}</a>') if host else 'No domain'
     facts = [('Status', status(app['status'])), ('Environment', esc(KIND_WORDS.get(app['kind'], app['kind']))),
              ('Version', esc(app['version'])),
              ('Server', f'<a class="text-link" href="/servers/{esc(app["server"])}">{esc(data.get("server_label", app["server"]))}</a>'),
@@ -146,9 +205,9 @@ def app_page(data, token, operator):
     history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
                       f'<td>{status(STEP_TONES.get(item["status"], item["status"]), item["status"].capitalize())}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
                       for item in data['deployments'])
-    return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(app["company"])}</h1>
+    return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(name)}</h1>
       <p class="lede">{esc(data["title"])} · {link}</p></section>{progress}
-      <dl class="facts facts-band">{dl}</dl>{controls}
+      <dl class="facts facts-band">{dl}</dl>{domains_section(data)}{controls}
       <section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>'''
 
 
@@ -189,8 +248,12 @@ def management(data, token, back):
                       f'version, not the data. To bring the data back, restore that backup from Backups.</p>{changes}</section>')
     actions = []
     if app['status'] in ('active', 'staged'):
-        actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
-        actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))
+        if data.get('repository'):
+            if data.get('credential_available'):
+                actions.append(form('reveal', token, instance, button('View staging credentials', 'secondary'), back))
+        else:
+            actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
+            actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))
     if app['status'] == 'archived':
         actions.append(form('app-unarchive', token, instance, button('Unarchive', 'secondary'), back))
     clone = ''

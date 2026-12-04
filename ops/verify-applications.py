@@ -39,6 +39,7 @@ import agent as agent_module  # noqa: E402
 import executor  # noqa: E402
 import instances  # noqa: E402
 import runtime  # noqa: E402
+from test_repositories import APP_ROOT, SOURCE, GitHubRelease  # noqa: E402
 
 OP = phase3.OP
 SUFFIX = phase3.SUFFIX
@@ -79,10 +80,11 @@ class Services:
                 if parts.path == f'/client/v4/zones/{ZONE_ID}/dns_records':
                     if method == 'GET':
                         return 200, {'success': True, 'result': [item for item in self.records if item['name'] == query.get('name.exact')
-                                                                 and item['type'] == query.get('type')]}
+                                                                 and (not query.get('type') or item['type'] == query['type'])]}
                     if method == 'POST':
-                        self.records.append(dict(body))
-                        return 200, {'success': True, 'result': {**body, 'id': secrets.token_hex(16)}}
+                        record = {**body, 'id': secrets.token_hex(16)}
+                        self.records.append(record)
+                        return 200, {'success': True, 'result': record}
             return 404, {}
 
     def resolve(self, host):
@@ -148,7 +150,7 @@ def scenario(run, base):
     proxy = f'vlyntro-e2e-apps-caddy-{SUFFIX}'
     phase3.caddy(run, proxy, host_root / 'sites')
     proxy_ip = phase3.container_ip(proxy)
-    request('register', host='apps-01', label='Apps 01', environment='production', provider='Disposable', location='Test', address=proxy_ip)
+    request('register', host='apps-01', label='Apps 01', environment='staging', provider='Disposable', location='Test', address=proxy_ip)
     code = request('enroll-code', server='apps-01')
     policy = host_root / 'agent-policy.json'
     policy.write_text(json.dumps({'server': 'apps-01', 'operations': True, 'projects': {}, 'packages': {
@@ -156,7 +158,8 @@ def scenario(run, base):
         'prefixes': ['demo-', 'crm-', 'dev-', 'site-', 'app-'],
         'actions': ['provision', 'route', 'suspend', 'resume', 'job', 'go-live', 'teardown', 'dns-check', 'logs', 'resources',
                     'configure', 'upgrade', 'health-check'],
-        'caddy': {'container': proxy, 'sites': str(host_root / 'sites')}, 'health_address': proxy_ip, 'max_projects': 10}}))
+        'caddy': {'container': proxy, 'sites': str(host_root / 'sites')}, 'health_address': proxy_ip, 'max_projects': 10,
+        'repository_stage': True}}))
     policy.chmod(0o644)
     agent = agent_module.Agent(agent_module.State(host_root / 'state'), policy, agent_module.UnixTransport(str(agent_socket)),
                                check_owner=False)
@@ -215,7 +218,7 @@ def scenario(run, base):
     assert made['project'] == 'site-harbor', made
     view, steps = deployed(made['instance'])
     assert services.records == [{'type': 'A', 'name': f'harbor.{ZONE}', 'content': proxy_ip, 'ttl': 1, 'proxied': False,
-                                 'comment': 'Managed by Vlyntro Deploy'}], services.records
+                                 'comment': 'Managed by Vlyntro Deploy', 'id': services.records[0]['id']}], services.records
     assert 'healthy' in steps['https']['detail'], steps['https']
     assert steps['backups']['status'] == 'skipped', steps['backups']
     assert view['app']['status'] == 'staged', view['app']
@@ -288,6 +291,36 @@ def scenario(run, base):
     assert https(proxy_ip, 'crm.northwind.test')[0] == 401
     print('   archived: paused notice, volumes kept; unarchived behind the same gate')
     print('\nPhase 5 application acceptance passed.')
+
+    step('Deploy a verified AMD64 Next.js release through the signed staging path')
+    tag = f'{REGISTRY}/reference-nextjs:acceptance-{SUFFIX}'
+    network = ['--network', os.environ['BUILD_NETWORK']] if os.environ.get('BUILD_NETWORK') else []
+    sh('docker', 'build', '-q', '--platform', 'linux/amd64', *network, '-t', tag, str(ROOT / APP_ROOT))
+    assert sh('docker', 'image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', tag) == 'linux/amd64'
+    sh('docker', 'push', '-q', tag)
+    release = GitHubRelease(digest(tag))
+    service.service_transport = lambda name: release.transport if name == 'GitHub' else services
+    service.artifact_download = release.download
+    with patch.dict(os.environ, {'VLYNTRO_APPLICATION_NAMESPACE': ZONE,
+                                 'VLYNTRO_REPOSITORY_POLICY': json.dumps({SOURCE: release.trust})}):
+        review = request('repository-review', owner='kingnazz', repo='vlyntro-deploy', branch='main', root=APP_ROOT)
+        preview = request('repository-deploy', review=review['review'], server='apps-01', slug='reference')
+        view, steps = deployed(preview['instance'])
+    staged_host = view['app']['hostnames']['app']
+    assert view['domains'] == [{'host': staged_host, 'kind': 'Automatic staging', 'dns': 'Verified',
+                                'ssl': 'Internal certificate', 'ready': True}], view['domains']
+    assert steps['https']['checks'][staged_host]['verified']
+    assert https(proxy_ip, staged_host, '/health')[0] == 401
+    login = request('reveal', instance=preview['instance'])
+    code, body = https(proxy_ip, staged_host, '/health', user=f'{login["gate_user"]}:{login["password"]}')
+    assert code == 200 and json.loads(body) == {'status': 'ok'}
+    assert instances.internal(instances.EDGE_PREFIX + preview['project'])
+    assert instances.internal(instances.EDGE_PREFIX + crm['project'])
+    for project in (crm['project'], preview['project']):
+        members = json.loads(sh('docker', 'network', 'inspect', '--format', '{{json .Containers}}',
+                                instances.EDGE_PREFIX + project))
+        assert len(members) == 2 and {item['Name'] for item in members.values()} == {proxy, f'{project}-web-1'}, members
+    print('   The staged image is AMD64, HTTPS requires a gate, its credentials stop at Caddy, and the projects have separate internal edge networks.')
 
 
 if __name__ == '__main__':

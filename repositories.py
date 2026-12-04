@@ -1,0 +1,194 @@
+"""Bounded GitHub metadata and immutable releases for repository deployments."""
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+import package
+import providers
+from control import ControlError
+
+GITHUB = 'https://api.github.com'
+ARTIFACT = 'vlyntro-nextjs-release'
+SHA = re.compile(r'[0-9a-f]{40}')
+DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+ROOT = re.compile(r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)?')
+WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
+MAX_FILE = 128 * 1024
+MAX_ARCHIVE = 256 * 1024
+REVIEW_LIFETIME = 900
+
+
+def policy(repository):
+    """Administrator-owned policy. GitHub form fields never choose the trusted builder."""
+    try:
+        entry = json.loads(os.environ.get('VLYNTRO_REPOSITORY_POLICY', '{}')).get(repository.lower())
+        if (not isinstance(entry, dict) or
+                not WORKFLOW.fullmatch(entry['workflow']) or not SHA.fullmatch(entry['blob']) or
+                not package.DIGEST_IMAGE.fullmatch(entry['image'] + '@sha256:' + '0' * 64) or
+                not all(isinstance(entry[key], str) and entry[key] for key in ('branch', 'job', 'runner', 'label')) or
+                type(entry['repository_id']) is not int or entry['repository_id'] <= 0):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ControlError('This repository has no approved Mac Studio release workflow') from None
+    return entry
+
+
+def package_name(repository):
+    return 'repo-' + hashlib.sha256(repository.lower().encode()).hexdigest()[:24]
+
+
+def policy_digest(trusted):
+    return hashlib.sha256(json.dumps(trusted, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def file_content(payload):
+    if (not isinstance(payload, dict) or payload.get('type') != 'file' or payload.get('encoding') != 'base64'
+            or not isinstance(payload.get('content'), str) or len(payload['content']) > MAX_FILE * 2
+            or 'target' in payload or 'submodule_git_url' in payload):
+        raise ControlError('Expected a repository file smaller than 128 KiB')
+    try:
+        raw = base64.b64decode(''.join(payload['content'].split()), validate=True)
+    except ValueError as error:
+        raise ControlError('GitHub returned unreadable file metadata') from error
+    if len(raw) > MAX_FILE:
+        raise ControlError('Repository metadata exceeds 128 KiB')
+    return raw
+
+
+def download(path, token):
+    """GitHub returns a short-lived archive URL. Follow it once, without credentials."""
+    opener = urllib.request.build_opener(providers._NoRedirect())
+    request = urllib.request.Request(GITHUB + path, headers={
+        'User-Agent': 'vlyntro-deploy', **({'Authorization': 'Bearer ' + token} if token else {})})
+    try:
+        try:
+            with opener.open(request, timeout=15):
+                raise ControlError('Expected an archive redirect from GitHub')
+        except urllib.error.HTTPError as redirect:
+            with redirect:
+                target = urllib.parse.urlsplit(redirect.headers.get('Location', ''))
+                hostname = target.hostname or ''
+                if (redirect.code != 302 or target.scheme != 'https' or target.username or target.password
+                        or target.port not in (None, 443) or not
+                        (hostname.endswith('.blob.core.windows.net') or hostname.endswith('.actions.githubusercontent.com'))):
+                    raise ControlError('GitHub did not return a recognized artifact download URL') from None
+        with opener.open(target.geturl(), timeout=15) as response:
+            return response.read(MAX_ARCHIVE + 1)
+    except (OSError, ValueError):
+        raise ControlError('Could not download the GitHub release artifact') from None
+
+
+def read_artifact(raw, expected):
+    if len(raw) > MAX_ARCHIVE or 'sha256:' + hashlib.sha256(raw).hexdigest() != expected:
+        raise ControlError('Release archive digest did not match GitHub')
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            members = archive.infolist()
+            if len(members) != 1 or members[0].filename != 'release.json' or members[0].file_size > MAX_FILE:
+                raise ValueError
+            result = json.loads(archive.read(members[0]))
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+    except (ValueError, RuntimeError, OSError, NotImplementedError, zipfile.BadZipFile) as error:
+        raise ControlError('Expected a bounded release.json in the GitHub artifact') from error
+
+
+def inspect(get, fetch, repository, branch, root, trusted):
+    """Look up the current branch and accept only the artifact of its exact successful CI run."""
+    base = '/repos/' + repository
+    branch_data = get(f'{base}/branches/{urllib.parse.quote(branch, safe="")}')
+    sha = (branch_data.get('commit') or {}).get('sha', '')
+    if not SHA.fullmatch(str(sha)):
+        raise ControlError('GitHub did not return a branch commit')
+    contents = f'{base}/contents/'
+    relative = f'{root}/package.json' if root else 'package.json'
+    try:
+        metadata = json.loads(file_content(get(contents + relative, {'ref': sha})))
+        dependencies = {**metadata.get('dependencies', {}), **metadata.get('devDependencies', {})}
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ControlError('The application root needs a valid package.json') from error
+    if not isinstance(dependencies.get('next'), str):
+        raise ControlError('This repository deployment supports Next.js applications')
+    workflow = get(contents + trusted['workflow'], {'ref': sha})
+    workflow_raw = file_content(workflow)
+    blob = hashlib.sha1(f'blob {len(workflow_raw)}\0'.encode() + workflow_raw).hexdigest()
+    if blob != trusted['blob']:
+        raise ControlError('The GitHub release workflow differs from the approved version')
+
+    filename = trusted['workflow'].rsplit('/', 1)[1]
+    actions = f'{base}/actions'
+    runs = get(f'{actions}/workflows/{filename}/runs',
+               {'branch': branch, 'head_sha': sha, 'event': 'push', 'per_page': 20}).get('workflow_runs', [])
+    run = next((item for item in runs if item.get('head_sha') == sha and item.get('head_branch') == branch
+                and item.get('path') == trusted['workflow'] and item.get('event') == 'push'
+                and (item.get('repository') or {}).get('id') == trusted['repository_id']
+                and (item.get('head_repository') or {}).get('id') == trusted['repository_id']), None)
+    if (not run or run.get('status') != 'completed' or run.get('conclusion') != 'success'
+            or type(run.get('id')) is not int or run.get('run_attempt') != 1):
+        raise ControlError('The current commit needs a successful first-attempt release run on the approved workflow')
+    run_id = run['id']
+    jobs = get(f'{actions}/runs/{run_id}/attempts/1/jobs', {'per_page': 100}).get('jobs', [])
+    builders = [job for job in jobs if job.get('name') == trusted['job']]
+    if len(builders) != 1:
+        raise ControlError('The approved Mac Studio build job could not be verified')
+    build = builders[0]
+    if not (build.get('conclusion') == 'success' and build.get('head_sha') == sha and
+            build.get('runner_name') == trusted['runner'] and trusted['label'] in (build.get('labels') or []) and
+            type(build.get('id')) is int):
+        raise ControlError('The release was not built by the approved Mac Studio runner')
+
+    artifacts = get(f'{actions}/runs/{run_id}/artifacts', {'name': ARTIFACT, 'per_page': 20}).get('artifacts', [])
+    if len(artifacts) != 1:
+        raise ControlError('The successful run needs exactly one Next.js release artifact')
+    artifact = artifacts[0]
+    archive_digest = artifact.get('digest', '')
+    artifact_run = artifact.get('workflow_run') or {}
+    if (artifact.get('name') != ARTIFACT or artifact.get('expired') is not False
+            or type(artifact.get('id')) is not int or not DIGEST.fullmatch(str(archive_digest))
+            or artifact_run.get('id') != run_id or artifact_run.get('head_sha') != sha
+            or artifact_run.get('head_branch') != branch
+            or artifact_run.get('repository_id') != trusted['repository_id']
+            or artifact_run.get('head_repository_id') != trusted['repository_id']):
+        raise ControlError('Release artifact does not belong to the approved workflow run')
+    release = read_artifact(fetch(f'{actions}/artifacts/{artifact["id"]}/zip'), archive_digest)
+    image = release.get('image')
+    if (release.get('repository') != repository.lower() or release.get('commit') != sha
+            or release.get('run') != run_id or release.get('platform') != 'linux/amd64'
+            or release.get('root') != root or not isinstance(image, str)
+            or not package.DIGEST_IMAGE.fullmatch(image) or image.split('@')[0] != trusted['image']):
+        raise ControlError('Release does not match the reviewed source, application root or AMD64 image policy')
+    manifest = next_manifest(repository, sha, image, release.get('manifest'))
+    return {'repository': repository.lower(), 'branch': branch, 'revision': sha, 'root': root, 'run': run_id,
+            'job': build['id'], 'artifact': artifact['id'], 'archive': archive_digest, 'image': image,
+            'workflow_blob': blob, 'policy_digest': policy_digest(trusted),
+            'manifest_digest': package.digest(manifest), 'manifest': manifest}
+
+
+def next_manifest(repository, sha, image, raw):
+    """Phase 6.1 accepts one stateless, read-only web process."""
+    try:
+        manifest = package.validate(raw)
+    except (TypeError, ValueError, KeyError, AttributeError) as error:
+        raise ControlError('Release manifest is invalid') from error
+    service = manifest['services'].get('web', {})
+    limits = service.get('resources', {}).get('demo', {})
+    if (manifest['name'] != package_name(repository) or manifest['version'] != sha or manifest.get('category') != 'app'
+            or manifest.get('source', {}).get('repository') != repository.lower()
+            or manifest.get('source', {}).get('revision') != sha or manifest['images'] != {'web': image}
+            or set(manifest['services']) != {'web'} or manifest['public'] != {
+                'service': 'web', 'roles': ['app', 'custom'], 'primary': 'app'}
+            or manifest.get('database') or manifest['volumes'] or manifest['jobs'] or manifest['env']
+            or manifest['branding'] or manifest['modules'] or manifest['outbound'] or manifest['login']['mode'] != 'gate'
+            or not service.get('read_only') or service.get('tmpfs')
+            or not service.get('healthcheck') or service['healthcheck'][0] != 'CMD'
+            or not all(limits.get(key) for key in ('mem_limit', 'cpus', 'pids_limit'))):
+        raise ControlError('The release needs a stateless web package with a read-only root and CPU, memory and process limits')
+    return manifest

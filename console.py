@@ -85,6 +85,8 @@ FORMS = {
     'app-unarchive': ({'instance'}, set(), 4096),
     'app-health': ({'instance'}, set(), 4096),
     'app-go-live': ({'instance', 'confirmation'}, set(), 4096),
+    'repository-review': ({'owner', 'repo', 'branch', 'root', 'token'}, set(), 4096),
+    'repository-deploy': ({'review', 'slug', 'server', 'domain', 'size'}, set(), 4096),
 }
 SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.')
 
@@ -146,9 +148,14 @@ def _page(handler, path, query, values):
         other = other[other.index('</section>') + len('</section>'):] if '</section>' in other else ''
         return 'Applications', '/applications', pages_apps.app_list(view(handler, 'apps'), operator, other)
     if key == 'new-app':
+        if operator and (query.get('source') == ['github'] or 'repo' in values):
+            return 'Deploy from GitHub', '/applications', pages_apps.repository_form(token, values)
         servers = [row for row in view(handler, 'fleet').get('servers', []) if row['presence'] == 'online']
         return 'Deploy an application', '/applications', pages_apps.wizard(view(handler, 'apps'), view(handler, 'customers'), servers,
-                                                                          view(handler, 'provisions'), query, token, values)
+                                                                          view(handler, 'provisions'), query, token, values, operator)
+    if len(parts) == 3 and parts[:2] == ['applications', 'new'] and operator:
+        data = view(handler, 'repository_review', review=parts[2])
+        return 'Review GitHub release', '/applications', pages_apps.repository_confirm(data, token, values)
     if len(parts) == 2 and parts[0] == 'applications':
         data = view(handler, 'app', instance=parts[1])
         busy = any(item['status'] == 'running' for item in data['deployments']) or data['app']['status'] in ('provisioning', 'waiting for server')
@@ -259,7 +266,9 @@ def destination(route, fields, result):
         return '/settings?ok=saved'
     if route.startswith('server-'):
         return f'/servers/{fields["host"]}?ok=saved'
-    if route == 'app-deploy':
+    if route == 'repository-review':
+        return f'/applications/new/{result["review"]}'
+    if route in ('app-deploy', 'repository-deploy'):
         return f'/applications/{result["instance"]}?ok=deploying'
     if route == 'app-clone':
         return f'/applications/{result["instance"]}?ok=deploying'

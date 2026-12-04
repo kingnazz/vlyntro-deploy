@@ -24,31 +24,55 @@ REVISION = 'a' * 40
 RUN = 321
 ROOT = Path(__file__).resolve().parent
 APP_ROOT = 'ops/reference-nextjs'
+STATIC_ROOT = 'ops/reference-static'
 WORKFLOW = '.github/workflows/reference-nextjs.yml'
+STATIC_WORKFLOW = '.github/workflows/reference-static.yml'
 REF_IMAGE = 'ghcr.io/kingnazz/vlyntro-deploy-nextjs-reference@sha256:' + 'b' * 64
+STATIC_IMAGE = 'ghcr.io/kingnazz/vlyntro-deploy-static-reference@sha256:' + 'c' * 64
 CF_TOKEN = 'cf-token-' + 'x' * 30
 GITHUB_TOKEN = 'github_pat_' + 'a' * 40
 ADDRESS = '192.0.2.41'
-PUBLISHER = importlib.util.spec_from_file_location('reference_publisher', ROOT / APP_ROOT / 'release.py')
-reference = importlib.util.module_from_spec(PUBLISHER)
-PUBLISHER.loader.exec_module(reference)
+
+
+def publisher(root):
+    spec = importlib.util.spec_from_file_location('publisher_' + root.rsplit('-', 1)[1], ROOT / root / 'release.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+reference = publisher(APP_ROOT)
+static_reference = publisher(STATIC_ROOT)
 
 
 class GitHubRelease:
-    def __init__(self, image=REF_IMAGE):
-        self.workflow = (ROOT / WORKFLOW).read_bytes()
-        self.metadata = (ROOT / APP_ROOT / 'package.json').read_bytes()
-        self.release = reference.release(SOURCE, REVISION, RUN, image)
-        self.trust = {'repository_id': 1472467021, 'branch': 'main', 'workflow': WORKFLOW,
+    """GitHub's branch, contents, workflow run, job and artifact APIs for one approved publisher."""
+
+    def __init__(self, image=REF_IMAGE, framework='nextjs', revision=REVISION, run=RUN):
+        self.framework = framework
+        self.root, self.workflow_path, module, job = (
+            (APP_ROOT, WORKFLOW, reference, 'Build and publish Next.js reference') if framework == 'nextjs' else
+            (STATIC_ROOT, STATIC_WORKFLOW, static_reference, 'Build and publish static reference'))
+        self.module = module
+        self.workflow = (ROOT / self.workflow_path).read_bytes()
+        self.metadata = (ROOT / self.root / 'package.json').read_bytes()
+        self.trust = {'repository_id': 1472467021, 'branch': 'main', 'workflow': self.workflow_path,
                       'blob': hashlib.sha1(f'blob {len(self.workflow)}\0'.encode() + self.workflow).hexdigest(),
-                      'job': 'Build and publish Next.js reference', 'runner': 'vlyntro-deploy-mac-studio',
-                      'label': 'vlyntro-deploy-mac-studio-linux-arm64', 'image': image.split('@')[0]}
+                      'job': job, 'runner': 'vlyntro-deploy-mac-studio',
+                      'label': 'vlyntro-deploy-mac-studio-linux-arm64', 'image': image.split('@')[0],
+                      **({'framework': framework} if framework != 'nextjs' else {})}
         self.success = 'success'
         self.runner = self.trust['runner']
-        self.archive = None
-        self.bind = {'id': RUN, 'head_sha': REVISION, 'head_branch': 'main', 'repository_id': self.trust['repository_id'],
-                     'head_repository_id': self.trust['repository_id']}
         self.calls = []
+        self.publish(revision, run, image)
+
+    def publish(self, revision, run, image):
+        """A new commit on the approved branch with its own successful Mac Studio run."""
+        self.revision, self.run = revision, run
+        self.release = self.module.release(SOURCE, revision, run, image)
+        self.archive = None
+        self.bind = {'id': run, 'head_sha': revision, 'head_branch': 'main', 'repository_id': self.trust['repository_id'],
+                     'head_repository_id': self.trust['repository_id']}
 
     @staticmethod
     def content(data):
@@ -60,32 +84,35 @@ class GitHubRelease:
         path = parsed.path.removeprefix('/repos/' + SOURCE)
         self.calls.append((method, path, query))
         if path == '/branches/main':
-            return 200, {'commit': {'sha': REVISION}}
-        if path == f'/contents/{APP_ROOT}/package.json' and query.get('ref') == REVISION:
+            return 200, {'commit': {'sha': self.revision}}
+        if path == f'/contents/{self.root}/package.json' and query.get('ref') == self.revision:
             return self.content(self.metadata)
-        if path == '/contents/' + WORKFLOW and query.get('ref') == REVISION:
+        if path == '/contents/' + self.workflow_path and query.get('ref') == self.revision:
             return self.content(self.workflow)
-        if path == '/actions/workflows/reference-nextjs.yml/runs':
+        if path == '/actions/workflows/' + self.workflow_path.rsplit('/', 1)[1] + '/runs':
             repository = {'id': self.trust['repository_id']}
-            return 200, {'workflow_runs': [{**self.bind, 'path': WORKFLOW, 'event': 'push', 'status': 'completed',
+            return 200, {'workflow_runs': [{**self.bind, 'path': self.workflow_path, 'event': 'push', 'status': 'completed',
                                             'conclusion': self.success, 'run_attempt': 1, 'repository': repository,
                                             'head_repository': repository}]}
-        if path == f'/actions/runs/{RUN}/attempts/1/jobs':
-            return 200, {'jobs': [{'name': self.trust['job'], 'conclusion': 'success', 'head_sha': REVISION,
+        if path == f'/actions/runs/{self.run}/attempts/1/jobs':
+            return 200, {'jobs': [{'name': self.trust['job'], 'conclusion': 'success', 'head_sha': self.revision,
                                    'runner_name': self.runner, 'labels': [self.trust['label']], 'id': 400}]}
-        if path == f'/actions/runs/{RUN}/artifacts':
+        if path == f'/actions/runs/{self.run}/artifacts':
             stream = io.BytesIO()
             with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr('release.json', json.dumps(self.release))
             trusted = stream.getvalue()
             if self.archive is None:
                 self.archive = trusted
-            return 200, {'artifacts': [{'name': repositories.ARTIFACT, 'id': 500, 'expired': False,
+            name = repositories.FRAMEWORKS[self.framework]['artifact']
+            if query.get('name') != name:
+                return 200, {'artifacts': []}
+            return 200, {'artifacts': [{'name': name, 'id': 500 + self.run, 'expired': False,
                                         'digest': 'sha256:' + hashlib.sha256(trusted).hexdigest(), 'workflow_run': self.bind}]}
         return 404, {}
 
     def download(self, path, token):
-        if path != '/repos/' + SOURCE + '/actions/artifacts/500/zip':
+        if path != f'/repos/{SOURCE}/actions/artifacts/{500 + self.run}/zip':
             raise AssertionError(path)
         return self.archive
 
@@ -181,7 +208,10 @@ class RepositoryTests(Base):
             with self.subTest(root=root), self.assertRaisesRegex(ControlError, 'relative application'):
                 self.review(root=root)
         self.git.metadata = b'{"dependencies":{"vite":"1"}}'
-        with self.assertRaisesRegex(ControlError, 'supports Next.js'):
+        with self.assertRaisesRegex(ControlError, 'approved workflow publishes Next.js, but this directory is Static'):
+            self.review()
+        self.git.metadata = b'{"dependencies":{"express":"5"}}'
+        with self.assertRaisesRegex(ControlError, 'supports Next.js and static Vite'):
             self.review()
         self.git.metadata = b' ' * (repositories.MAX_FILE + 10)
         with self.assertRaisesRegex(ControlError, '128 KiB'):
@@ -273,6 +303,151 @@ class RepositoryTests(Base):
         self.assertEqual(0, self.cloudflare.writes)
         with self.h.executor.store.connection() as db:
             self.assertEqual('', db.execute('SELECT record FROM application_dns').fetchone()[0])
+
+
+    # Phase 6.2: static sites, runtime variables, reviewed updates and rollback -------------------------------
+
+    def staged(self, review=None):
+        """Deploy the reviewed release and complete DNS and authenticated HTTPS checks."""
+        made = self.deploy_review(review or self.review())
+        self.advance(5)
+        self.report(made['project'])
+        host = f'reference-stage-{made["instance"]}.apps.example'
+        self.results['dns-check'] = {'ready': True, 'dns': {host: {'ready': True, 'addresses': ['8.8.8.8']}}}
+        self.results['health-check'] = {'healthy': True, 'hosts': {host: {'certificate': 'public', 'status': 200, 'verified': True}}}
+        self.advance()
+        self.assertEqual('succeeded', self.deployment(made['instance'])['status'])
+        return made
+
+    def use(self, release):
+        self.git = release
+        self.h.executor.artifact_download = release.download
+        self.h.executor.service_transport = lambda service: release.transport if service == 'GitHub' else self.cloudflare
+        os.environ['VLYNTRO_REPOSITORY_POLICY'] = json.dumps({SOURCE: release.trust})
+
+    def test_static_vite_site_is_reviewed_against_its_own_publisher_and_artifact(self):
+        self.use(GitHubRelease(STATIC_IMAGE, framework='static'))
+        review = self.review(root=STATIC_ROOT)
+        self.assertEqual(('static', STATIC_IMAGE), (review['framework'], review['image']))
+        artifacts = [query for _, path, query in self.git.calls if path.endswith('/artifacts')]
+        self.assertEqual([repositories.FRAMEWORKS['static']['artifact']], [query['name'] for query in artifacts])
+        page = pages_apps.repository_confirm(self.h.request('repository_review', review=review['review']), 'csrf', {})
+        self.assertIn('Static site (Vite)', page)
+        made = self.staged(review)
+        view = self.h.request('app', instance=made['instance'])
+        self.assertEqual(('static', 'Static site (Vite)'), (view['repository']['framework'], view['framework']))
+        self.assertEqual([], view['secrets'])
+
+    def test_framework_evidence_cannot_be_swapped(self):
+        self.use(GitHubRelease(STATIC_IMAGE, framework='static'))
+        self.git.release['framework'] = 'nextjs'
+        with self.assertRaisesRegex(ControlError, 'does not match'):
+            self.review(root=STATIC_ROOT)
+        # A Next.js policy never reads a static artifact, even from the same run.
+        self.use(GitHubRelease(REF_IMAGE))
+        self.git.framework = 'static'
+        with self.assertRaisesRegex(ControlError, 'exactly one Next.js release artifact'):
+            self.review()
+
+    def test_runtime_variables_are_operator_supplied_and_never_build_time(self):
+        supplied = {'label': 'API base URL', 'supply': True, 'profiles': ['demo', 'production']}
+        cases = (({'API_BASE_URL': supplied}, None), ({'NEXT_PUBLIC_API': supplied}, 'NEXT_PUBLIC_'),
+                 ({'API_BASE_URL': {'value': 'https://api.example'}}, 'operator-supplied'),
+                 ({'API_BASE_URL': {**supplied, 'profiles': ['production']}}, 'operator-supplied'))
+        for env, error in cases:
+            with self.subTest(env=env):
+                self.git.release['manifest']['env'], self.git.archive = env, None
+                if error:
+                    with self.assertRaisesRegex(ControlError, error):
+                        self.review()
+                else:
+                    self.assertEqual('nextjs', self.review()['framework'])
+        self.use(GitHubRelease(STATIC_IMAGE, framework='static'))
+        self.git.release['manifest']['env'] = {'API_BASE_URL': supplied}
+        with self.assertRaisesRegex(ControlError, 'Static sites'):
+            self.review(root=STATIC_ROOT)
+
+    def test_runtime_variables_reach_the_staged_app_sealed_and_write_only(self):
+        self.git.release['manifest']['env'] = {'API_BASE_URL': {'label': 'API base URL', 'supply': True, 'required': True,
+                                                                'profiles': ['demo', 'production']}}
+        made = self.staged()
+        view = self.h.request('app', instance=made['instance'])
+        self.assertEqual([{'name': 'API_BASE_URL', 'label': 'API base URL', 'required': True, 'set': False}], view['secrets'])
+        self.results['configure'] = {'variables': ['API_BASE_URL'], 'detail': 'set'}
+        self.h.request('app-secrets', instance=made['instance'], **{'secret.API_BASE_URL': 'https://api.internal.example'})
+        self.drain()
+        command = next(command for action, command in self.calls if action == 'configure')
+        self.assertNotIn('api.internal.example', json.dumps(command))
+        self.assertTrue(self.h.request('app', instance=made['instance'])['secrets'][0]['set'])
+        with self.assertRaisesRegex(ControlError, 'not a variable'):
+            self.h.request('app-secrets', instance=made['instance'], **{'secret.OTHER': 'x'})
+
+    def test_production_packages_keep_supplied_values_production_only(self):
+        import package
+        manifest = json.loads(json.dumps(self.git.release['manifest']))
+        manifest['name'] = 'reference-crm'
+        manifest['env'] = {'API': {'label': 'API', 'supply': True, 'profiles': ['demo', 'production']}}
+        with self.assertRaisesRegex(ControlError, 'production-only'):
+            package.validate(manifest)
+
+    def test_reviewed_update_then_rollback_to_a_release_this_app_ran(self):
+        made = self.staged()
+        instance, project = made['instance'], made['project']
+        first = REVISION
+        newer, image = 'd' * 40, REF_IMAGE.replace('b' * 64, 'e' * 64)
+        with self.assertRaisesRegex(ControlError, 'already runs'):
+            self.review(instance=instance)
+        self.git.publish(newer, RUN + 1, image)
+        with self.assertRaisesRegex(ControlError, 'repository, branch and directory'):
+            self.review(instance=instance, root='')
+        review = self.review(instance=instance)
+        self.assertEqual(instance, review['update_of'])
+        shown = self.h.request('repository_review', review=review['review'])
+        self.assertEqual({'instance': instance, 'project': project, 'version': first, 'status': 'active'}, shown['current'])
+        page = pages_apps.repository_confirm(shown, 'csrf', {})
+        self.assertIn(f'UPDATE {project}', page)
+        self.assertNotIn('Staging server', page)
+        with self.assertRaisesRegex(ControlError, 'updates an existing application'):
+            self.deploy_review(review)
+        with self.assertRaisesRegex(ControlError, f'Type UPDATE {project}'):
+            self.h.request('repository-update', review=review['review'], instance=instance)
+        self.calls.clear()
+        self.results['upgrade'] = {'package': f'{self.git.release["manifest"]["name"]}@{newer}', 'detail': 'Updated'}
+        self.h.request('repository-update', review=review['review'], instance=instance, confirmation=f'UPDATE {project}')
+        with self.assertRaisesRegex(ControlError, 'not found|already'):
+            self.h.request('repository-update', review=review['review'], instance=instance, confirmation=f'UPDATE {project}')
+        self.drain()
+        upgrade = next(command for action, command in self.calls if action == 'upgrade')
+        self.assertEqual((newer, {'web': image}, False),
+                         (upgrade['args']['manifest']['version'], upgrade['args']['manifest']['images'], upgrade['args']['rollback']))
+        view = self.h.request('app', instance=instance)
+        self.assertEqual((newer, newer, RUN + 1), (view['app']['version'], view['repository']['revision'], view['repository']['run']))
+        self.assertEqual([(newer, True), (first, False)], [(item['revision'], item['current']) for item in view['releases']])
+        shown = pages_apps.app_page(view, 'csrf', True)
+        self.assertIn('Deploy a new commit', shown)
+        self.assertIn('Roll back', shown)
+
+        # Generic updates cannot move a repository app to an unreviewed commit; rollback returns to the one it ran.
+        with self.assertRaisesRegex(ControlError, 'Review a new commit'):
+            self.h.request('app-update', instance=instance, version=first)
+        self.calls.clear()
+        self.results['upgrade'] = {'package': f'{self.git.release["manifest"]["name"]}@{first}', 'detail': 'Rolled back'}
+        self.h.request('app-rollback', instance=instance, confirmation=f'ROLL BACK {project}')
+        self.drain()
+        upgrade = next(command for action, command in self.calls if action == 'upgrade')
+        self.assertEqual((first, {'web': REF_IMAGE}, True),
+                         (upgrade['args']['manifest']['version'], upgrade['args']['manifest']['images'], upgrade['args']['rollback']))
+        view = self.h.request('app', instance=instance)
+        self.assertEqual((first, first), (view['app']['version'], view['repository']['revision']))
+        kinds = [(item['kind'], item['status']) for item in view['deployments']]
+        self.assertEqual([('rollback', 'succeeded'), ('update', 'succeeded'), ('deploy', 'succeeded')], kinds)
+
+    def test_update_refuses_a_release_on_another_port(self):
+        made = self.staged()
+        self.git.publish('d' * 40, RUN + 1, REF_IMAGE.replace('b' * 64, 'e' * 64))
+        self.git.release['manifest']['services']['web']['port'] = 3001
+        with self.assertRaisesRegex(ControlError, 'different port'):
+            self.review(instance=made['instance'])
 
 
 class RepositoryAgentTests(unittest.TestCase):

@@ -19,7 +19,7 @@ def release(repository, sha, run, image, root='ops/reference-nextjs'):
                              'resources': {'demo': {'cpus': 0.5, 'mem_limit': '256m', 'pids_limit': 64}}}},
     }
     return {'repository': repository, 'commit': sha, 'run': run, 'image': image, 'root': root,
-            'platform': 'linux/amd64', 'manifest': manifest}
+            'framework': 'nextjs', 'platform': 'linux/amd64', 'manifest': manifest}
 
 
 if __name__ == '__main__':

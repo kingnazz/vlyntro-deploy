@@ -70,6 +70,22 @@ class ProxyGateTests(unittest.TestCase):
         text = instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', {'user': 'northwind', 'hash': BCRYPT_HASH})
         self.assertIn(f'\t\tnorthwind {BCRYPT_HASH}\n', text)
 
+    def test_gate_credentials_stop_at_the_proxy_and_only_a_gated_request_carries_the_app_credential(self):
+        gate = {'user': 'northwind', 'hash': BCRYPT_HASH}
+        for stage in (False, True):
+            text = instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', gate, repository_stage=stage)
+            # basic_auth precedes reverse_proxy in Caddy's directive order, so the mapping only runs after the gate passed.
+            self.assertIn('\t@upstream_credential header X-Vlyntro-Upstream-Authorization *\n'
+                          '\treverse_proxy @upstream_credential demo-x-web:8080 {\n'
+                          '\t\theader_up Authorization {http.request.header.X-Vlyntro-Upstream-Authorization}\n'
+                          '\t\theader_up -X-Vlyntro-Upstream-Authorization\n\t}\n', text)
+            # Without the application's credential no Authorization header reaches it, not even an empty one.
+            self.assertIn('\treverse_proxy demo-x-web:8080 {\n\t\theader_up -Authorization\n\t}\n', text)
+        open_site = instances.site('crm-x', {'app': 'crm.example.com'}, 'crm-x-web:8080', 'production')
+        self.assertNotIn('header_up', open_site)  # Without a gate the application's own Authorization passes unchanged.
+        with self.assertRaisesRegex(ControlError, 'requires an access gate'):
+            instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', None, repository_stage=True)
+
     def test_the_gate_is_kept_on_the_server_for_resume_and_route(self):
         """Finding 4: resume and route used to drop the gate unless a login came with the command."""
         with tempfile.TemporaryDirectory() as scratch:
@@ -167,3 +183,27 @@ class DeliveryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ObserveOnlyTests(unittest.TestCase):
+    """A staged controller on restored production state serves views and can never act."""
+
+    def test_views_are_served_and_every_change_is_refused(self):
+        h = harness(self)
+        h.add_agent('vlyntro-core-01')
+        h.executor.observe_only = True
+        self.assertIn('vlyntro-core-01', json.dumps(h.request('fleet')))
+        h.request('overview')
+        for route, fields in (('register', {'host': 'new-01', 'label': 'New'}), ('enroll-code', {'server': 'vlyntro-core-01'}),
+                              ('reveal', {'instance': 'x'}), ('app-deploy', {}), ('confirm', {'id': 'x'})):
+            with self.subTest(route=route), self.assertRaisesRegex(ControlError, 'observe-only'):
+                h.request(route, **fields)
+
+    def test_the_cli_refuses_an_agent_socket_or_operations(self):
+        import sys
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, 'executor.py', '--state', directory, '--socket', f'{directory}/s',
+                                     '--observe-only', '--agent-socket', f'{directory}/a'], capture_output=True, text=True,
+                                    timeout=30)
+        self.assertEqual(2, result.returncode)
+        self.assertIn('views only', result.stderr)

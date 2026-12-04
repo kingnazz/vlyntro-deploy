@@ -321,6 +321,14 @@ def review_repository(executor, actor, request):
     trusted = repositories.policy(repository)
     if branch != trusted['branch']:
         raise ControlError('Choose the approved branch for this repository')
+    target = text(request, 'instance', 16)
+    current = None
+    if target:
+        # An update keeps the application's repository, branch and directory; only the commit changes.
+        current = managed(executor, target, ('active', 'staged'))
+        source = current['spec'].get('repository') or {}
+        if (source.get('repository'), source.get('branch'), source.get('root')) != (repository, branch, root):
+            raise ControlError('An update must use the repository, branch and directory this application was deployed from')
 
     def get(path, query=None):
         result = call(executor, 'GitHub', GITHUB, 'GET', path, token, query=query)
@@ -330,6 +338,13 @@ def review_repository(executor, actor, request):
 
     download = getattr(executor, 'artifact_download', repositories.download)
     release = repositories.inspect(get, lambda path: download(path, token), repository, branch, root, trusted)
+    if current:
+        if release['revision'] == current['version']:
+            raise ControlError(f'{current["project"]} already runs {release["revision"][:12]}, the latest successful build')
+        running = lifecycle.template(executor, current['template'], current['version'])
+        if package.upstream(release['manifest'], {'project': 'x'}) != package.upstream(running, {'project': 'x'}):
+            raise ControlError('The new release listens on a different port. Deploy it as a new application.')
+        release['update_of'] = current['id']
     review = secrets.token_hex(8)
     with executor.store.connection(write=True) as db:
         db.execute("DELETE FROM repository_reviews WHERE expires<? AND instance=''", (now(),))
@@ -347,17 +362,20 @@ def repository_review_view(executor, actor, operator, request):
     servers = [{'host': item['host'], 'label': item['label']} for item in executor.fleet.servers()
                if item['presence'] == 'online' and item['environment'] in ('staging', 'development', 'isolated')
                and executor.fleet.capabilities(item['host']).get('repository_stage')]
-    return {'review': row['id'], 'servers': servers,
-            **{key: value for key, value in json.loads(row['release']).items() if key != 'manifest'}}
+    release = json.loads(row['release'])
+    current = {}
+    if release.get('update_of'):
+        app = lifecycle.instance_row(executor, release['update_of'])
+        current = {'instance': app['id'], 'project': app['project'], 'version': app['version'], 'status': app['status']}
+    return {'review': row['id'], 'servers': [] if current else servers, 'current': current,
+            'framework_label': repositories.FRAMEWORKS[release.get('framework', 'nextjs')]['label'],
+            **{key: value for key, value in release.items() if key != 'manifest'}}
 
 
 def deploy_repository(executor, actor, request):
-    review = repository_review_view(executor, actor, True, request)
-    with executor.store.connection() as db:
-        approved = json.loads(db.execute('SELECT release FROM repository_reviews WHERE id=?', (review['review'],)).fetchone()[0])
-    trusted = repositories.policy(approved['repository'])
-    if repositories.policy_digest(trusted) != approved['policy_digest']:
-        raise ControlError('Repository policy changed. Review the release again.')
+    approved = approved_review(executor, actor, request)
+    if approved.get('update_of'):
+        raise ControlError('This review updates an existing application')
     server = text(request, 'server', 80, True)
     if server.startswith('purchase:'):
         raise ControlError('Choose an enrolled staging server')
@@ -378,7 +396,66 @@ def deploy_repository(executor, actor, request):
     return deploy(executor, actor, {'template': manifest['name'], 'version': manifest['version'],
                                    'slug': slug, 'environment': 'development', 'server': server, 'size': request.get('size'),
                                    'domain': text(request, 'domain', 200), 'backups': 'off'},
-                  repository=(review['review'], approved, namespace))
+                  repository=(approved['review'], approved, namespace))
+
+
+def approved_review(executor, actor, request):
+    review = repository_review_view(executor, actor, True, request)
+    with executor.store.connection() as db:
+        approved = json.loads(db.execute('SELECT release FROM repository_reviews WHERE id=?', (review['review'],)).fetchone()[0])
+    trusted = repositories.policy(approved['repository'])
+    if repositories.policy_digest(trusted) != approved['policy_digest']:
+        raise ControlError('Repository policy changed. Review the release again.')
+    return {**approved, 'review': review['review']}
+
+
+def evidence(release):
+    """What Deploy keeps about a reviewed release: provenance, never the token or the manifest body."""
+    return {key: value for key, value in release.items() if key not in ('manifest', 'review', 'update_of')}
+
+
+def register_release(db, manifest, digest, actor):
+    """Each commit registers once, immutably. A different manifest for the same commit is refused."""
+    db.execute("INSERT OR IGNORE INTO templates VALUES (?,?,?,?,?,'active',?,?)",
+               (manifest['name'], manifest['version'], manifest['title'], json.dumps(manifest), digest, actor, now()))
+    if tuple(db.execute('SELECT digest, status FROM templates WHERE name=? AND version=?',
+                        (manifest['name'], manifest['version'])).fetchone()) != (digest, 'active'):
+        raise ControlError('This commit is already registered with a different immutable release')
+
+
+def update_repository(executor, actor, request):
+    """Move a staged repository application to a newly reviewed commit, through the agent's fail-closed upgrade."""
+    approved = approved_review(executor, actor, request)
+    row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    if approved.get('update_of') != row['id']:
+        raise ControlError('This review was made for another application')
+    if str(request.get('confirmation', '')).strip() != f'UPDATE {row["project"]}':
+        raise ControlError(f'Type UPDATE {row["project"]} to update')
+    if not executor.fleet.capabilities(row['server']).get('repository_stage'):
+        raise ControlError('The target agent has not enabled repository staging')
+    manifest, revision = approved['manifest'], approved['revision']
+    if revision == row['version']:
+        raise ControlError(f'{row["project"]} already runs this commit')
+    job = secrets.token_hex(16)
+    with executor.store.connection(write=True) as db:
+        if not db.execute("UPDATE repository_reviews SET instance=? WHERE id=? AND actor=? AND expires>=? AND instance=''",
+                          (row['id'], approved['review'], actor, now())).rowcount:
+            raise ControlError('The release review expired or was already used')
+        register_release(db, manifest, approved['manifest_digest'], actor)
+    queued = executor.store.enqueue(actor, row['server'], row['project'], 'upgrade', {'manifest': manifest, 'rollback': False},
+                                    f'Updating {row["version"][:12]} → {revision[:12]}', job)
+    if queued is None:
+        with executor.store.connection(write=True) as db:
+            db.execute('UPDATE repository_reviews SET instance=? WHERE id=?', ('', approved['review']))
+        raise ControlError('Another job is active for this application')
+    with executor.store.connection(write=True) as db:
+        spec = json.loads(db.execute('SELECT spec FROM instances WHERE id=?', (row['id'],)).fetchone()[0])
+        spec.setdefault('releases', {})[revision] = evidence(approved)
+        db.execute('UPDATE instances SET spec=?, updated=? WHERE id=?', (json.dumps(spec), now(), row['id']))
+        history(db, row['id'], 'update', actor, f'{row["version"]} → {revision}', job)
+        audit(executor, db, actor, row['server'], row['project'], 'deployment', 'update requested',
+              f'{approved["repository"]} {revision[:12]} run {approved["run"]}')
+    return {'job': job, 'instance': row['id']}
 
 
 def deploy(executor, actor, request, *, repository=None):
@@ -443,13 +520,9 @@ def deploy(executor, actor, request, *, repository=None):
                                   (instance_id, repository[0], actor, now())).rowcount
             if not reviewed:
                 raise ControlError('The release review expired or already has a deployment')
-            spec['repository'] = {key: value for key, value in repository[1].items() if key != 'manifest'}
-            digest = repository[1]['manifest_digest']
-            db.execute("INSERT OR IGNORE INTO templates VALUES (?,?,?,?,?,'active',?,?)",
-                       (name, version, manifest['title'], json.dumps(manifest), digest, actor, now()))
-            if tuple(db.execute('SELECT digest, status FROM templates WHERE name=? AND version=?',
-                                (name, version)).fetchone()) != (digest, 'active'):
-                raise ControlError('This commit is already registered with a different immutable release')
+            spec['repository'] = evidence(repository[1])
+            spec['releases'] = {manifest['version']: spec['repository']}
+            register_release(db, manifest, repository[1]['manifest_digest'], actor)
         if customer_id and not db.execute('SELECT 1 FROM customers WHERE id=?', (customer_id,)).fetchone():
             raise ControlError('Customer not found')
         if db.execute('SELECT 1 FROM instances WHERE server=? AND project=?', (server, project)).fetchone():
@@ -814,9 +887,9 @@ def versions(executor, name):
 
 def update(executor, actor, request, rollback=False):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
-    if row['spec'].get('repository'):
-        raise ControlError('Repository staging releases are deployed as separate instances in this phase')
     target = text(request, 'version', 40, True)
+    if row['spec'].get('repository') and (not rollback or target not in row['spec'].get('releases', {})):
+        raise ControlError('Review a new commit with Deploy a new commit. Rollback returns only to a release this application ran.')
     if target == row['version']:
         raise ControlError(f'{row["project"]} already runs {target}')
     manifest = lifecycle.template(executor, row['template'], target)
@@ -849,6 +922,12 @@ def upgraded(db, job, status, result):
         version = result['package'].split('@', 1)[1]
         db.execute('UPDATE instances SET version=?, updated=? WHERE server=? AND project=? AND status IN (?, ?)',
                    (version, now(), job['server'], job['project'], 'active', 'staged'))
+        for row in db.execute('SELECT id, spec FROM instances WHERE server=? AND project=? AND status IN (?, ?)',
+                              (job['server'], job['project'], 'active', 'staged')).fetchall():
+            spec = json.loads(row['spec'])
+            if spec.get('repository') and version in spec.get('releases', {}):
+                spec['repository'] = spec['releases'][version]
+                db.execute('UPDATE instances SET spec=? WHERE id=?', (json.dumps(spec), row['id']))
 
 
 def finished(db, job, status, result):
@@ -1050,6 +1129,8 @@ def app_view(executor, actor, operator, request):
     steps = {step['key']: step for step in initial.get('steps', [])}
     dns, https = steps.get('dns', {}), steps.get('https', {})
     repository = row['spec'].get('repository')
+    releases = sorted(({**item, 'current': revision == row['version']}
+                       for revision, item in row['spec'].get('releases', {}).items()), key=lambda item: -item.get('run', 0))
     domains = []
     for role, hostname in row['hostnames'].items():
         resolution = dns.get('checks', {}).get(hostname, {})
@@ -1068,7 +1149,9 @@ def app_view(executor, actor, operator, request):
                         'deploy', 'cloned_from', 'branding', 'modules', 'promotion')}},
             'title': manifest['title'], 'database': manifest.get('database', {}).get('engine', '') if manifest.get('database') else '',
             'versions': [] if repository else versions(executor, row['template']), 'deployments': deployments, 'secrets': declared,
-            'repository': repository, 'domains': domains, 'credential_available': credential,
+            'repository': repository, 'releases': releases if repository else [],
+            'framework': repositories.FRAMEWORKS.get((repository or {}).get('framework', 'nextjs'), {}).get('label', '') if repository else '',
+            'domains': domains, 'credential_available': credential,
             'server_label': next((item['label'] for item in executor.fleet.servers() if item['host'] == row['server']), row['server']),
             'backups': {'points': len(points), 'latest': points[0]['created'] if points else 0,
                         'every': policy['every'] if policy else 0}, 'clones': clones}
@@ -1080,7 +1163,8 @@ def install(executor, state_dir):
         'source-connect': connect_source, 'source-refresh': refresh_source, 'zone-connect': connect_zone, 'app-deploy': deploy,
         'app-secrets': set_secrets, 'app-update': lambda executor, actor, request: update(executor, actor, request),
         'app-rollback': rollback, 'app-clone': clone, 'app-archive': archive, 'app-unarchive': unarchive, 'app-health': check_health,
-        'app-go-live': go_live, 'repository-review': review_repository, 'repository-deploy': deploy_repository})
+        'app-go-live': go_live, 'repository-review': review_repository, 'repository-deploy': deploy_repository,
+        'repository-update': update_repository})
     for action in ('configure', 'upgrade'):
         executor.job_actions.setdefault(action, {'timeout': 1800})
     executor.job_actions.setdefault('health-check', {'timeout': 180})

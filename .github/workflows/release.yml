@@ -2,7 +2,7 @@ name: Build Linux AMD64 images
 
 on:
   push:
-    branches: [codex/phase-5-rollout]
+    branches: [main, codex/phase-5-rollout]
   workflow_dispatch:
 
 permissions:

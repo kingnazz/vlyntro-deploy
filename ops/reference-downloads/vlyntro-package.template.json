@@ -1,0 +1,27 @@
+{
+  "schema": "vlyntro.package/v1",
+  "category": "website",
+  "name": "reference-downloads",
+  "title": "Desktop app downloads",
+  "version": "SITE_VERSION",
+  "description": "Website, authenticated installer downloads and a signed electron-updater feed on a persistent volume.",
+  "source": {"repository": "kingnazz/vlyntro-deploy", "revision": "SOURCE_REVISION"},
+  "images": {"web": "IMAGE_DIGEST"},
+  "public": {"service": "web", "roles": ["site"], "primary": "site"},
+  "volumes": {"releases": {"class": "customer"}},
+  "services": {
+    "web": {"image": "web", "port": 8080, "health": "/health", "read_only": true,
+            "volumes": {"releases": "/data"},
+            "healthcheck": ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"],
+            "resources": {"demo": {"mem_limit": "96m", "cpus": 0.25, "pids_limit": 48},
+                          "production": {"mem_limit": "192m", "cpus": 0.5, "pids_limit": 96}}}
+  },
+  "env": {
+    "LINK_SECRET": {"generate": "hex32", "secret": true},
+    "DOWNLOAD_TOKEN_SHA256": {"supply": true, "required": true, "label": "Download token SHA-256 hashes (comma-separated)", "profiles": ["production"]},
+    "PUBLISH_TOKEN_SHA256": {"supply": true, "required": true, "label": "Publish token SHA-256 hash (Mac Studio release job)", "profiles": ["production"]}
+  },
+  "branding": {},
+  "modules": {},
+  "login": {"mode": "gate"}
+}

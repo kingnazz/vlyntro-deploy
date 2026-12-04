@@ -7,3 +7,6 @@ inventory.json
 control-policy.json
 control-state/
 .venv/
+ops/reference-*/node_modules/
+ops/reference-*/dist/
+ops/reference-*/.next/

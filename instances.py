@@ -25,6 +25,8 @@ PACKAGE_ACTIONS = {'provision', 'route', 'suspend', 'resume', 'job', 'go-live', 
 BCRYPT = re.compile(r'\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}')
 # The gate user is written into the proxy configuration, so it is held to a strict shape on the agent.
 GATE_USER = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
+# Behind an access gate, the header that carries the application's own credential past it (see site()).
+UPSTREAM_AUTHORIZATION = 'X-Vlyntro-Upstream-Authorization'
 EDGE_PREFIX = 'vlyntro-edge-'
 # Project names a server's root-owned policy may allow: CRMs, demos, development copies, websites and applications.
 PREFIXES = ('demo-', 'crm-', 'dev-', 'site-', 'app-')
@@ -297,10 +299,18 @@ def site(project, hostnames, upstream, profile, gate=None, paused=False, *, repo
         lines += ['\tbasic_auth {\n', f'\t\t{gate["user"]} {gate["hash"]}\n', '\t}\n']
     if paused:
         lines.append('\trespond "This workspace is paused. Contact Vlyntro to resume it." 503\n')
-    elif repository_stage:
-        if not gate:
-            raise ControlError('Repository staging requires an access gate')
-        lines += [f'\treverse_proxy {upstream} {{\n', '\t\theader_up -Authorization\n', '\t}\n']
+    elif repository_stage and not gate:
+        raise ControlError('Repository staging requires an access gate')
+    elif gate:
+        # The gate's credentials stop at the proxy: without UPSTREAM_AUTHORIZATION no Authorization header reaches the
+        # application at all. Only a request that passed the gate (basic_auth runs before reverse_proxy) may hand the
+        # application its own credential, for example a release upload token, in UPSTREAM_AUTHORIZATION; it arrives
+        # as Authorization. Caddy puts the reverse_proxy with a matcher before the one without.
+        lines += [f'\t@upstream_credential header {UPSTREAM_AUTHORIZATION} *\n',
+                  f'\treverse_proxy @upstream_credential {upstream} {{\n',
+                  f'\t\theader_up Authorization {{http.request.header.{UPSTREAM_AUTHORIZATION}}}\n',
+                  f'\t\theader_up -{UPSTREAM_AUTHORIZATION}\n', '\t}\n',
+                  f'\treverse_proxy {upstream} {{\n', '\t\theader_up -Authorization\n', '\t}\n']
     else:
         lines.append(f'\treverse_proxy {upstream}\n')
     lines.append('}\n')
@@ -680,7 +690,12 @@ def upgrade(agent, command, rule):
         raise ControlError('An update must keep the same package')
     if package.digest(manifest) == package.digest(current):
         raise ControlError(f'{project} already runs this version')
-    ensure_images(manifest, section['registries'])
+    repository_stage = instance.get('repository_stage', False)
+    if repository_stage and (section.get('repository_stage') is not True or
+                             package.upstream(manifest, instance) != package.upstream(current, instance)):
+        # The route is not re-rendered during an update, so a staged release must keep its upstream.
+        raise ControlError('A staged repository update must keep the same web service and port')
+    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if repository_stage else {}))
     kept = {key: value for key, value in instance.items()}
     kept['branding'] = {key: value for key, value in instance.get('branding', {}).items() if key in manifest['branding']}
     kept['modules'] = [key for key in instance.get('modules', []) if key in manifest['modules']]

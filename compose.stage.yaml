@@ -1,0 +1,71 @@
+# Staging acceptance for a Deploy release on vlyntro-core-01, isolated from production (project vlyntro-deploy).
+# Used only through ops/rollout/stage.sh. The controller runs --observe-only on a copy of production state restored
+# from Deploy's own self-backup: no work loop, no agent socket, every change refused. It cannot dispatch to agents,
+# call Cloudflare or providers, or write backups. There is no gateway. The dashboard is reached only through a separate
+# Cloudflare Access application and tunnel (profile "tunnel"), so production's hostname, AUD and tunnel are untouched.
+name: vlyntro-deploy-stage
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+services:
+  dashboard:
+    <<: *hardening
+    image: "${CANDIDATE_IMAGE:?Set the digest-pinned candidate image}"
+    environment:
+      AUTH_MODE: cloudflare
+      DASHBOARD_MODE: fleet
+      CSRF_SECRET: "${STAGE_CSRF_SECRET:?Set a staging-only form secret}"
+      ACCESS_TEAM: "${ACCESS_TEAM:?Set the Zero Trust team}"
+      ACCESS_AUDIENCE: "${STAGE_ACCESS_AUDIENCE:?Set the staging Access application AUD}"
+      ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
+      ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
+      PUBLIC_ORIGIN: "${STAGE_ORIGIN:?Set the staging origin, for example https://deploy-staging.vlyntro.com}"
+      DEPLOYED_AT: "${DEPLOYED_AT:-}"
+      CONTROL_SOCKET: /control/worker.sock
+    volumes:
+      - dashboard-data:/app/data
+      - control-socket:/control:ro
+    networks: [front, access]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+  controller:
+    <<: *hardening
+    image: "${CANDIDATE_IMAGE:?Set the digest-pinned candidate image}"
+    command: [python, executor.py, --state, /state, --socket, /control/worker.sock, --observe-only]
+    environment:
+      # Egress is used only to fetch Access signing keys; observe-only starts no work loop.
+      ACCESS_TEAM: "${ACCESS_TEAM:?Set the Zero Trust team}"
+      ACCESS_AUDIENCE: "${STAGE_ACCESS_AUDIENCE:?Set the staging Access application AUD}"
+      ACCESS_VIEWERS: "${ACCESS_VIEWERS:-}"
+      ACCESS_OPERATORS: "${ACCESS_OPERATORS:-}"
+    volumes:
+      - controller-state:/state
+      - control-socket:/control
+    tmpfs: [/tmp]
+    networks: [access]
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+  tunnel:
+    <<: *hardening
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [tunnel]
+    command: [tunnel, --no-autoupdate, run, --token-file, /run/secrets/tunnel_token]
+    secrets: [tunnel_token]
+    networks: [front, access]
+    mem_limit: 96m
+    cpus: 0.25
+    pids_limit: 48
+secrets:
+  tunnel_token:
+    file: "${STAGE_TUNNEL_TOKEN_FILE:-/dev/null}"
+networks:
+  front: {internal: true}
+  access: {}
+volumes:
+  dashboard-data:
+  controller-state:
+  control-socket:

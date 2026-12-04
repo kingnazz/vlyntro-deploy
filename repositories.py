@@ -15,7 +15,16 @@ import providers
 from control import ControlError
 
 GITHUB = 'https://api.github.com'
-ARTIFACT = 'vlyntro-nextjs-release'
+# Each framework has its own release artifact, so evidence from one publisher can never be read as another's.
+# The dependency is read from package.json at the reviewed commit and must match the administrator's policy.
+FRAMEWORKS = {
+    'nextjs': {'artifact': 'vlyntro-nextjs-release', 'dependency': 'next', 'label': 'Next.js', 'runtime_env': True},
+    'static': {'artifact': 'vlyntro-static-release', 'dependency': 'vite', 'label': 'Static site (Vite)', 'runtime_env': False},
+}
+ARTIFACT = FRAMEWORKS['nextjs']['artifact']
+# Values inlined into the browser bundle at build time. They belong in the Mac Studio build, never in Deploy.
+BUILD_TIME_ENV = ('NEXT_PUBLIC_', 'VITE_')
+MAX_ENV = 40
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 ROOT = re.compile(r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)?')
@@ -33,11 +42,24 @@ def policy(repository):
                 not WORKFLOW.fullmatch(entry['workflow']) or not SHA.fullmatch(entry['blob']) or
                 not package.DIGEST_IMAGE.fullmatch(entry['image'] + '@sha256:' + '0' * 64) or
                 not all(isinstance(entry[key], str) and entry[key] for key in ('branch', 'job', 'runner', 'label')) or
-                type(entry['repository_id']) is not int or entry['repository_id'] <= 0):
+                type(entry['repository_id']) is not int or entry['repository_id'] <= 0 or
+                entry.get('framework', 'nextjs') not in FRAMEWORKS):
             raise ValueError
     except (KeyError, TypeError, ValueError, AttributeError):
         raise ControlError('This repository has no approved Mac Studio release workflow') from None
-    return entry
+    return {**entry, 'framework': entry.get('framework', 'nextjs')}
+
+
+def framework_of(metadata):
+    """Next.js wins when both are present: a Next.js app may use Vite for tooling."""
+    try:
+        dependencies = {**metadata.get('dependencies', {}), **metadata.get('devDependencies', {})}
+    except (TypeError, AttributeError) as error:
+        raise ControlError('The application root needs a valid package.json') from error
+    for name, entry in FRAMEWORKS.items():
+        if isinstance(dependencies.get(entry['dependency']), str):
+            return name
+    raise ControlError('This repository deployment supports Next.js and static Vite applications')
 
 
 def package_name(repository):
@@ -112,11 +134,15 @@ def inspect(get, fetch, repository, branch, root, trusted):
     relative = f'{root}/package.json' if root else 'package.json'
     try:
         metadata = json.loads(file_content(get(contents + relative, {'ref': sha})))
-        dependencies = {**metadata.get('dependencies', {}), **metadata.get('devDependencies', {})}
-    except (ValueError, TypeError, AttributeError) as error:
+    except ValueError as error:
         raise ControlError('The application root needs a valid package.json') from error
-    if not isinstance(dependencies.get('next'), str):
-        raise ControlError('This repository deployment supports Next.js applications')
+    if not isinstance(metadata, dict):
+        raise ControlError('The application root needs a valid package.json')
+    framework = framework_of(metadata)
+    if framework != trusted['framework']:
+        raise ControlError(f'The approved workflow publishes {FRAMEWORKS[trusted["framework"]]["label"]}, '
+                           f'but this directory is {FRAMEWORKS[framework]["label"]}')
+    artifact_name = FRAMEWORKS[framework]['artifact']
     workflow = get(contents + trusted['workflow'], {'ref': sha})
     workflow_raw = file_content(workflow)
     blob = hashlib.sha1(f'blob {len(workflow_raw)}\0'.encode() + workflow_raw).hexdigest()
@@ -145,13 +171,13 @@ def inspect(get, fetch, repository, branch, root, trusted):
             type(build.get('id')) is int):
         raise ControlError('The release was not built by the approved Mac Studio runner')
 
-    artifacts = get(f'{actions}/runs/{run_id}/artifacts', {'name': ARTIFACT, 'per_page': 20}).get('artifacts', [])
+    artifacts = get(f'{actions}/runs/{run_id}/artifacts', {'name': artifact_name, 'per_page': 20}).get('artifacts', [])
     if len(artifacts) != 1:
-        raise ControlError('The successful run needs exactly one Next.js release artifact')
+        raise ControlError(f'The successful run needs exactly one {FRAMEWORKS[framework]["label"]} release artifact')
     artifact = artifacts[0]
     archive_digest = artifact.get('digest', '')
     artifact_run = artifact.get('workflow_run') or {}
-    if (artifact.get('name') != ARTIFACT or artifact.get('expired') is not False
+    if (artifact.get('name') != artifact_name or artifact.get('expired') is not False
             or type(artifact.get('id')) is not int or not DIGEST.fullmatch(str(archive_digest))
             or artifact_run.get('id') != run_id or artifact_run.get('head_sha') != sha
             or artifact_run.get('head_branch') != branch
@@ -162,18 +188,34 @@ def inspect(get, fetch, repository, branch, root, trusted):
     image = release.get('image')
     if (release.get('repository') != repository.lower() or release.get('commit') != sha
             or release.get('run') != run_id or release.get('platform') != 'linux/amd64'
-            or release.get('root') != root or not isinstance(image, str)
+            or release.get('root') != root or release.get('framework', 'nextjs') != framework or not isinstance(image, str)
             or not package.DIGEST_IMAGE.fullmatch(image) or image.split('@')[0] != trusted['image']):
         raise ControlError('Release does not match the reviewed source, application root or AMD64 image policy')
-    manifest = next_manifest(repository, sha, image, release.get('manifest'))
-    return {'repository': repository.lower(), 'branch': branch, 'revision': sha, 'root': root, 'run': run_id,
+    manifest = release_manifest(repository, sha, image, release.get('manifest'), framework)
+    return {'repository': repository.lower(), 'branch': branch, 'revision': sha, 'root': root, 'framework': framework,
+            'run': run_id,
             'job': build['id'], 'artifact': artifact['id'], 'archive': archive_digest, 'image': image,
             'workflow_blob': blob, 'policy_digest': policy_digest(trusted),
             'manifest_digest': package.digest(manifest), 'manifest': manifest}
 
 
-def next_manifest(repository, sha, image, raw):
-    """Phase 6.1 accepts one stateless, read-only web process."""
+def runtime_env(env, framework):
+    """Runtime variables a reviewed release may declare. Values never come from the release: the operator supplies
+    them after deployment, sealed to the server. A static site has none; its configuration is built in."""
+    if not env:
+        return True
+    if not FRAMEWORKS[framework]['runtime_env'] or len(env) > MAX_ENV:
+        return False
+    for name, entry in env.items():
+        if name.startswith(BUILD_TIME_ENV) or set(entry) - {'supply', 'label', 'required', 'secret', 'profiles'}:
+            return False
+        if entry.get('supply') is not True or entry.get('profiles') != ['demo', 'production']:
+            return False
+    return True
+
+
+def release_manifest(repository, sha, image, raw, framework='nextjs'):
+    """Phase 6 accepts one stateless, read-only web process (Next.js or a static site server)."""
     try:
         manifest = package.validate(raw)
     except (TypeError, ValueError, KeyError, AttributeError) as error:
@@ -185,10 +227,14 @@ def next_manifest(repository, sha, image, raw):
             or manifest.get('source', {}).get('revision') != sha or manifest['images'] != {'web': image}
             or set(manifest['services']) != {'web'} or manifest['public'] != {
                 'service': 'web', 'roles': ['app', 'custom'], 'primary': 'app'}
-            or manifest.get('database') or manifest['volumes'] or manifest['jobs'] or manifest['env']
+            or manifest.get('database') or manifest['volumes'] or manifest['jobs']
             or manifest['branding'] or manifest['modules'] or manifest['outbound'] or manifest['login']['mode'] != 'gate'
             or not service.get('read_only') or service.get('tmpfs')
             or not service.get('healthcheck') or service['healthcheck'][0] != 'CMD'
             or not all(limits.get(key) for key in ('mem_limit', 'cpus', 'pids_limit'))):
         raise ControlError('The release needs a stateless web package with a read-only root and CPU, memory and process limits')
+    if not runtime_env(manifest['env'], framework):
+        raise ControlError('Release variables must be operator-supplied runtime values. Static sites and NEXT_PUBLIC_ or '
+                           'VITE_ values are configured in the Mac Studio build.')
     return manifest
+

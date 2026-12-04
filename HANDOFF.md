@@ -3,7 +3,7 @@
 For the operator (Codex on the Mac Studio) who deploys with the existing pinned SSH identity. This repository never
 holds or transfers private keys, and nothing below weakens Cloudflare Access, the agent policy or SSH hardening.
 
-**State when written (December 4, 2026):** production on `deploy.vlyntro.com` has **not** been changed by Phase 6.
+**State (December 4, 2026):** production on `deploy.vlyntro.com` has **not** been changed by Phase 6.
 Its running digest must be read with the probe (step 1); the last recorded cutover (December 1, Phase 5.4) used
 `main` `1b9918f3`. Production readiness of the candidate is **not** claimed until the acceptance below passes.
 
@@ -12,8 +12,8 @@ Its running digest must be read with the probe (step 1); the last recorded cutov
 | Item | Value |
 | --- | --- |
 | Pull requests | [#11](https://github.com/kingnazz/vlyntro-deploy/pull/11) (Phase 6.1) then [#12](https://github.com/kingnazz/vlyntro-deploy/pull/12) (Phase 6.2), merged into `main` in that order. |
-| Candidate commit | The `main` merge commit of #12. |
-| Candidate images | Published by **Build Linux AMD64 images** (`release.yml`) on the push of that commit: `ghcr.io/kingnazz/vlyntro-deploy@sha256:…` and `ghcr.io/kingnazz/vlyntro-backup-server@sha256:…`, listed in the run summary. The exact values are recorded in [Release record](#release-record). |
+| Candidate commit | `a084925c5e8e4d2fa982f57090b72fe152fe4c91` (`main`, merge of #12), version `phase-5.5`. |
+| Candidate images | `ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde`<br>`ghcr.io/kingnazz/vlyntro-backup-server@sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412`<br>Published by **Build Linux AMD64 images** ([run 47296804430](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804430)); each is a manifest list checked to contain `linux/amd64`. |
 | CI | **Verify** on the same `main` commit, on runner `vlyntro-deploy-mac-studio`, all four jobs green. Do not deploy a digest whose commit's Verify run is not green. |
 | Schema | No `user_version` change since `1b9918f3`; Phase 6 adds tables only. The previous image opens the same database. |
 | Compose | `compose.fleet.yaml` gains two controller variables (`VLYNTRO_REPOSITORY_POLICY`, empty means repository hosting is off; `VLYNTRO_APPLICATION_NAMESPACE`, default `apps.vlyntro.com`). |
@@ -24,7 +24,7 @@ Its running digest must be read with the probe (step 1); the last recorded cutov
 | --- | --- |
 | Docker DNS in CI (rootless resolver) | Fixed in #11 (`c9150ad`, `fc74901`); the AMD64 Next.js build passed on the Mac Studio. |
 | PostgreSQL uncertain-commit restore, fail-closed rollback | Independently verified ([review](docs/phase-6/recovery-gate-review.md)); nine real-PostgreSQL cases passed on the Mac Studio. |
-| Verify green on the candidate `main` commit | Check before starting. |
+| Verify green on the candidate `main` commit | Done: run 47296804475, all four jobs green. |
 | Off-host backup of Deploy taken and verified | Step 2. |
 | Staged candidate on a restored copy passes `stage.sh check` | Step 4. |
 | Rollback rehearsed on staging | Step 5. |
@@ -42,7 +42,7 @@ git fetch origin && git checkout --detach origin/main && CANDIDATE_COMMIT=$(git 
 gh run list --repo kingnazz/vlyntro-deploy --workflow verify.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
 gh run list --repo kingnazz/vlyntro-deploy --workflow release.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
 gh run view <release run id> --repo kingnazz/vlyntro-deploy --log | grep -o 'ghcr.io/kingnazz/vlyntro-[a-z-]*@sha256:[0-9a-f]\{64\}' | sort -u
-export CANDIDATE_IMAGE=ghcr.io/kingnazz/vlyntro-deploy@sha256:<from the run summary>
+export CANDIDATE_IMAGE=ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde
 ```
 
 ### 1. Inspect production (read-only)
@@ -190,5 +190,16 @@ See [VlyntroBot hosting](docs/phase-6/vlyntrobot-hosting.md). Before the first r
 
 ## Release record
 
-Filled in after #12 merges and the release run finishes; see the follow-up pull request that records the exact
-digests and run links.
+| Item | Value |
+| --- | --- |
+| Merged | [#11](https://github.com/kingnazz/vlyntro-deploy/pull/11) as `fefd960`, then [#12](https://github.com/kingnazz/vlyntro-deploy/pull/12) as `a084925`, December 4, 2026. |
+| Pre-merge gate | [Run 47294144949](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47294144949) on `9e4e749`, runner `vlyntro-deploy-mac-studio`: Python and packaging, Isolated Compose operations and backup restore, Demo-to-Production acceptance, Backup and disaster recovery acceptance all green. Merging #12 produced the same tree (`0d7c928`). |
+| Verify on `main` | [Run 47296804475](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804475) on `a084925`: all four jobs green on `vlyntro-deploy-mac-studio`. |
+| Release | [Run 47296804430](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804430) on `a084925`, version `phase-5.5`. |
+| `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde` |
+| `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412` |
+| Not yet observed | The rollback target (`PRODUCTION_IMAGE`) is whatever `probe.sh` reports in step 1. |
+
+Fixes found by the Mac Studio gate on the way (all in #12): the static reference's `serve.mjs` was unreadable under
+the runner's umask 0077; a gated app received an empty `Authorization` header (now none unless the client sends
+`X-Vlyntro-Upstream-Authorization`); the static reference's demo memory limit was too small under emulation.

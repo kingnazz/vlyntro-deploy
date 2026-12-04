@@ -30,5 +30,6 @@ done
 if [[ -n $detached ]]; then
   exec nsenter --target "$pid" --user --preserve-credentials --net="$detached" -- "$@"
 fi
-# RootlessKit installs the resolver for this network in its mount namespace.
-exec nsenter --target "$pid" --user --preserve-credentials --net --mount -- "$@"
+# RootlessKit installs the resolver for this network in its mount namespace. Resolve the
+# checkout path after entering it so relative arguments still refer to the checkout.
+exec nsenter --target "$pid" --user --preserve-credentials --net --mount --wdns="$(pwd -P)" -- "$@"

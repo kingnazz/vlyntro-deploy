@@ -75,9 +75,12 @@ class ProxyGateTests(unittest.TestCase):
         for stage in (False, True):
             text = instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', gate, repository_stage=stage)
             # basic_auth precedes reverse_proxy in Caddy's directive order, so the mapping only runs after the gate passed.
-            self.assertIn('\treverse_proxy demo-x-web:8080 {\n'
+            self.assertIn('\t@upstream_credential header X-Vlyntro-Upstream-Authorization *\n'
+                          '\treverse_proxy @upstream_credential demo-x-web:8080 {\n'
                           '\t\theader_up Authorization {http.request.header.X-Vlyntro-Upstream-Authorization}\n'
                           '\t\theader_up -X-Vlyntro-Upstream-Authorization\n\t}\n', text)
+            # Without the application's credential no Authorization header reaches it, not even an empty one.
+            self.assertIn('\treverse_proxy demo-x-web:8080 {\n\t\theader_up -Authorization\n\t}\n', text)
         open_site = instances.site('crm-x', {'app': 'crm.example.com'}, 'crm-x-web:8080', 'production')
         self.assertNotIn('header_up', open_site)  # Without a gate the application's own Authorization passes unchanged.
         with self.assertRaisesRegex(ControlError, 'requires an access gate'):

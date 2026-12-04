@@ -302,11 +302,15 @@ def site(project, hostnames, upstream, profile, gate=None, paused=False, *, repo
     elif repository_stage and not gate:
         raise ControlError('Repository staging requires an access gate')
     elif gate:
-        # The gate's credentials stop at the proxy. Only a request that passed the gate may hand the application its
-        # own credential (for example a release upload token), in UPSTREAM_AUTHORIZATION; it arrives as Authorization.
-        lines += [f'\treverse_proxy {upstream} {{\n',
+        # The gate's credentials stop at the proxy: without UPSTREAM_AUTHORIZATION no Authorization header reaches the
+        # application at all. Only a request that passed the gate (basic_auth runs before reverse_proxy) may hand the
+        # application its own credential, for example a release upload token, in UPSTREAM_AUTHORIZATION; it arrives
+        # as Authorization. Caddy puts the reverse_proxy with a matcher before the one without.
+        lines += [f'\t@upstream_credential header {UPSTREAM_AUTHORIZATION} *\n',
+                  f'\treverse_proxy @upstream_credential {upstream} {{\n',
                   f'\t\theader_up Authorization {{http.request.header.{UPSTREAM_AUTHORIZATION}}}\n',
-                  f'\t\theader_up -{UPSTREAM_AUTHORIZATION}\n', '\t}\n']
+                  f'\t\theader_up -{UPSTREAM_AUTHORIZATION}\n', '\t}\n',
+                  f'\treverse_proxy {upstream} {{\n', '\t\theader_up -Authorization\n', '\t}\n']
     else:
         lines.append(f'\treverse_proxy {upstream}\n')
     lines.append('}\n')

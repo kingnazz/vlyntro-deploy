@@ -68,9 +68,13 @@ For every gated site, Deploy now renders:
 
 ```caddyfile
 basic_auth { <gate user> <bcrypt hash> }
-reverse_proxy <app> {
+@upstream_credential header X-Vlyntro-Upstream-Authorization *
+reverse_proxy @upstream_credential <app> {
 	header_up Authorization {http.request.header.X-Vlyntro-Upstream-Authorization}
 	header_up -X-Vlyntro-Upstream-Authorization
+}
+reverse_proxy <app> {
+	header_up -Authorization
 }
 ```
 
@@ -78,12 +82,14 @@ reverse_proxy <app> {
   already passed the gate. The gate's own credentials never reach the app.
 - A client that passed the gate sends the app's credential in `X-Vlyntro-Upstream-Authorization`; the app receives
   it as `Authorization`, exactly as in production, so the same app code path is tested.
+- Without that header, no `Authorization` header reaches the app at all (not even an empty one). Caddy orders the
+  `reverse_proxy` with a matcher before the one without.
 - Production (no gate) is unchanged: `Authorization` reaches the app untouched. Cloudflare Access on
   `deploy.vlyntro.com` is not involved.
 
 Verified with the pinned Caddy image (`caddy:2.10-alpine@sha256:4c6e91c6…530d`): no credentials 401; a bearer
-token without the gate 401; the upstream header without the gate 401; gate only → app sees an empty
-`Authorization`; gate plus upstream header → app sees `Bearer <token>` and never the extra header. Unit test:
+token without the gate 401; the upstream header without the gate 401; gate only → app receives no
+`Authorization` header; gate plus upstream header → app sees `Bearer <token>` and never the extra header. Unit test:
 `ProxyGateTests.test_gate_credentials_stop_at_the_proxy_and_only_a_gated_request_carries_the_app_credential`.
 
 ### Staging procedure for the first signed release

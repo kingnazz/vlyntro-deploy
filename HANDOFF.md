@@ -38,12 +38,17 @@ alias for vlyntro-core-01; replace it with that alias.
 ### 0. Identify the candidate
 
 ```bash
-git fetch origin && git checkout --detach origin/main && CANDIDATE_COMMIT=$(git rev-parse HEAD)
+CANDIDATE_COMMIT=a084925c5e8e4d2fa982f57090b72fe152fe4c91
+git fetch origin && git checkout --detach "$CANDIDATE_COMMIT"
 gh run list --repo kingnazz/vlyntro-deploy --workflow verify.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
 gh run list --repo kingnazz/vlyntro-deploy --workflow release.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
-gh run view <release run id> --repo kingnazz/vlyntro-deploy --log | grep -o 'ghcr.io/kingnazz/vlyntro-[a-z-]*@sha256:[0-9a-f]\{64\}' | sort -u
+gh run view 47296804430 --repo kingnazz/vlyntro-deploy --log | grep -o 'ghcr.io/kingnazz/vlyntro-[a-z-]*@sha256:[0-9a-f]\{64\}' | sort -u
 export CANDIDATE_IMAGE=ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde
 ```
+
+The candidate is pinned to the recorded release, not to the tip of `main`: every push to `main` publishes new images
+(later commits so far change documentation only), and step 3 requires the image's revision label to equal
+`CANDIDATE_COMMIT`. Deploying a later commit means recording its digests and green Verify run first.
 
 ### 1. Inspect production (read-only)
 

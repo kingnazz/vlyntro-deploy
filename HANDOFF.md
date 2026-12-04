@@ -24,7 +24,7 @@ Its running digest must be read with the probe (step 1); the last recorded cutov
 | --- | --- |
 | Docker DNS in CI (rootless resolver) | Fixed in #11 (`c9150ad`, `fc74901`); the AMD64 Next.js build passed on the Mac Studio. |
 | PostgreSQL uncertain-commit restore, fail-closed rollback | Independently verified ([review](docs/phase-6/recovery-gate-review.md)); nine real-PostgreSQL cases passed on the Mac Studio. |
-| Verify green on the candidate `main` commit | See [Release record](#release-record); the tested tree is identical (PR run 47294144949). |
+| Verify green on the candidate `main` commit | Done: run 47296804475, all four jobs green. |
 | Off-host backup of Deploy taken and verified | Step 2. |
 | Staged candidate on a restored copy passes `stage.sh check` | Step 4. |
 | Rollback rehearsed on staging | Step 5. |
@@ -194,7 +194,7 @@ See [VlyntroBot hosting](docs/phase-6/vlyntrobot-hosting.md). Before the first r
 | --- | --- |
 | Merged | [#11](https://github.com/kingnazz/vlyntro-deploy/pull/11) as `fefd960`, then [#12](https://github.com/kingnazz/vlyntro-deploy/pull/12) as `a084925`, December 4, 2026. |
 | Pre-merge gate | [Run 47294144949](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47294144949) on `9e4e749`, runner `vlyntro-deploy-mac-studio`: Python and packaging, Isolated Compose operations and backup restore, Demo-to-Production acceptance, Backup and disaster recovery acceptance all green. Merging #12 produced the same tree (`0d7c928`). |
-| Verify on `main` | [Run 47296804475](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804475) on `a084925`: running when recorded; its result is on the run page. |
+| Verify on `main` | [Run 47296804475](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804475) on `a084925`: all four jobs green on `vlyntro-deploy-mac-studio`. |
 | Release | [Run 47296804430](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804430) on `a084925`, version `phase-5.5`. |
 | `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde` |
 | `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412` |

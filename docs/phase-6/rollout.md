@@ -1,39 +1,30 @@
 # Deploy rollout to deploy.vlyntro.com
 
-Status on December 3, 2026: **held at the first safety gate.** The running production digest has not been
-observed this session, because the Mac Studio (which holds the pinned SSH identity) was not reachable. Nothing on
-vlyntro-core-01, Cloudflare or DNS was changed.
+**December 4, 2026 — rollout held during preflight.** The pinned SSH probe reached `vlyntro-core-01`.
+The documented rollback rehearsal cannot run with the live image. See [HANDOFF.md](../../HANDOFF.md)
+for the existing rollout procedure and the remaining gates.
 
-## 1. Reconciliation of PRs #6 and #9 (repository evidence)
+## 1. Production and release evidence
 
-| Item | Evidence |
+| Check | Result |
 | --- | --- |
-| PR #6 (Phase 5 control plane, restore fix) | Merged November 29 as `9be4d2b`. [Main verification](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46308522768) passed. |
-| PR #9 (AMD64 images, update recovery fencing) | Merged December 1 as `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, the current `main`. [Exact head verification](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46765733912) and [merged-main verification](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46768904585) passed all four jobs on runner `vlyntro-deploy-mac-studio`. |
-| Release images for `main` | [Build run 46768905760](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46768905760) on `vlyntro-deploy-mac-studio`: `ghcr.io/kingnazz/vlyntro-deploy@sha256:59b0d902f457afece37187b890f44910209de0f90182a0ebf068709cdb3d2598` and `ghcr.io/kingnazz/vlyntro-backup-server@sha256:5244444e789bd80123d5b0a5cb9b442e6b73142090c3948be5fe0152ffe314cb`. |
-| Transfer to Seattle | [Export run 46769657037](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46769657037) pulled both digests, checked `linux/amd64` and revision `1b9918f3…`, and saved archives: `deploy.tar.gz` `62ff454b…e38f`, `backup.tar.gz` `afbe362f…346f`, `deploy.identity` `185cf206…3330`, `backup.identity` `a5d15bf6…08c2`. |
-| Public endpoint | `https://deploy.vlyntro.com/` answered an anonymous request with `302` to the Cloudflare Access login (December 3, 23:19 UTC). The running version is only visible to signed-in users and on the server. |
-
-**Not yet established:** which digest production runs. The Phase 6 plan records a December 1 cutover (Phase 5.4)
-from the Mac Studio's records, which are not in the repository. Run the probe to settle it:
-
-```bash
-ssh <pinned vlyntro-core-01 alias> 'bash -s' < ops/rollout/probe.sh > probe-before.txt
-```
-
-- If the `controller` and `dashboard` repo digests are `sha256:59b0d902…2598` with revision `1b9918f3…`, production
-  already runs the latest merged dashboard. The next candidate is PR #11 plus the Phase 6.2 work, after it merges.
-- If they show an earlier digest, `main` at `1b9918f3` is the candidate below.
+| Live Deploy, pinned SSH at 11:47 a.m. Pacific | Controller, dashboard, `gateway`, and `gateway-production` all reported `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, platform `linux/amd64`, running with zero restarts. |
+| Live image | `vlyntro-phase5-deploy@sha256:6c60c6b1e27d6e02ff60a19e4b5f3015c3db4c41ba3b03d539ea985421bdcfd4`. The December 1 [transfer](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46769657037) exported the corresponding [published release](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46768905760). |
+| Live Compose | Project `vlyntro-deploy-phase5`, working directory `/opt/vlyntro-deploy-phase5`, protected env `/etc/vlyntro-deploy/phase5/fleet.env`. The controller, dashboard and production gateway record the files in this order: `compose.fleet.yaml`, `compose.seattle.yaml`, `compose.prod-agent.yaml`, `compose.prod-dashboard.yaml`. The running tunnel records the first two. |
+| Candidate CI | [Verify run 47296804475](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804475) passed all four jobs on `vlyntro-deploy-mac-studio` at `a084925c5e8e4d2fa982f57090b72fe152fe4c91`. |
+| Candidate registry images | [Release run 47296804430](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804430) pushed and checked both indexes for `linux/amd64`. Deploy `sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde`; backup server `sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412`. The independent target-host pull and label check are pending. |
+| Public baseline | TLS verified. `deploy.vlyntro.com` returned `302` to Cloudflare Access. `crm.vlyntro.com/api/health` reported app and database `ok`, release `1c5308c`. Proposals and Invoice returned `200`; Portal returned `307`. These are preflight observations. |
 
 ## 2. Gates before staging
 
-| Gate | Owner | State |
-| --- | --- | --- |
-| Fresh Mac Studio CI for the candidate commit | Operator | Blocked: runner offline (see the [runner runbook](../ops/mac-studio-runner.md)). `main` itself passed on December 1. |
-| PostgreSQL uncertain-commit restore fix independently verified | Independent reviewer | Verified December 4 ([review](recovery-gate-review.md)); passed on the Mac Studio in runs 47230866164 and 47066872914. |
-| Fail-closed rollback (no start on unverified data) independently verified | Independent reviewer | Verified December 4 ([review](recovery-gate-review.md)). |
-| Deploy's own self-backup is current and restores | Operator | `stage.sh restore` proves it on a copy. |
-| Staging Access application and tunnel route | Owner (Cloudflare) | Needs approval: a separate hostname and AUD, for example `deploy-staging.vlyntro.com`. |
+| Gate | State |
+| --- | --- |
+| PostgreSQL uncertain-commit restore and fail-closed rollback | Verified independently. [Recovery gate review](recovery-gate-review.md) |
+| Fresh off-host backup and restore | Pending. `/root/stage.env` was absent during the pinned probe. Backups, their destination and the escrowed restore input still need verification. |
+| Staging restore and safe rollback | Blocked. `stage.sh` requires a `ghcr.io/kingnazz/vlyntro-deploy@sha256:…` reference for restore and staging. The live image uses a local digest reference. The [live controller source](https://github.com/kingnazz/vlyntro-deploy/blob/1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b/executor.py) predates `--observe-only`, which the staging Compose file passes to both images during the documented rehearsal. |
+| Production and rollback Compose commands | Pending reconciliation with the live project, ordered overlays, `gateway-production` and protected env file. The example commands below are held for this topology. |
+| Staging Access | Owner confirmation pending for a separate hostname and AUD if using the signed-in staging walk-through. |
+| Owner promotion approval | Pending successful backup, staging and rollback gates. |
 
 ## 3. Staging in isolation
 

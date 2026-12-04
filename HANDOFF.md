@@ -3,9 +3,12 @@
 For the operator (Codex on the Mac Studio) who deploys with the existing pinned SSH identity. This repository never
 holds or transfers private keys, and nothing below weakens Cloudflare Access, the agent policy or SSH hardening.
 
-**State (December 4, 2026):** production on `deploy.vlyntro.com` has **not** been changed by Phase 6.
-Its running digest must be read with the probe (step 1); the last recorded cutover (December 1, Phase 5.4) used
-`main` `1b9918f3`. Production readiness of the candidate is **not** claimed until the acceptance below passes.
+**December 4, 2026, 11:47 a.m. Pacific — rollout held before production or staging changes.** A pinned SSH probe
+on `vlyntro-core-01` found `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, on the
+controller, dashboard, and both gateways. The live AMD64 image reference is
+`vlyntro-phase5-deploy@sha256:6c60c6b1e27d6e02ff60a19e4b5f3015c3db4c41ba3b03d539ea985421bdcfd4`.
+The documented staging and rollback commands are incompatible with that target. See [the preflight record](docs/phase-6/rollout.md)
+and **Remaining blockers** before running any of the commands that write to the server.
 
 ## Release
 
@@ -25,9 +28,9 @@ Its running digest must be read with the probe (step 1); the last recorded cutov
 | Docker DNS in CI (rootless resolver) | Fixed in #11 (`c9150ad`, `fc74901`); the AMD64 Next.js build passed on the Mac Studio. |
 | PostgreSQL uncertain-commit restore, fail-closed rollback | Independently verified ([review](docs/phase-6/recovery-gate-review.md)); nine real-PostgreSQL cases passed on the Mac Studio. |
 | Verify green on the candidate `main` commit | Done: run 47296804475, all four jobs green. |
-| Off-host backup of Deploy taken and verified | Step 2. |
-| Staged candidate on a restored copy passes `stage.sh check` | Step 4. |
-| Rollback rehearsed on staging | Step 5. |
+| Off-host backup of Deploy taken and verified | Pending. The pinned probe found no `/root/stage.env`. Fresh controller and CRM recovery points and an off-host restore are still required. |
+| Staged candidate on a restored copy passes `stage.sh check` | Pending. `stage.sh restore` rejects the observed local production image reference. |
+| Rollback rehearsed on staging | Blocked. The live `phase-5.4` controller lacks `--observe-only`, required by `compose.stage.yaml`. |
 | Staging Access application and hostname | Owner: needed only for the signed-in walk-through in step 4. Without it, step 4's automated checks still run and the walk-through happens on production in step 7 with the rollback ready. |
 
 ## Commands
@@ -38,25 +41,33 @@ alias for vlyntro-core-01; replace it with that alias.
 ### 0. Identify the candidate
 
 ```bash
-git fetch origin && git checkout --detach origin/main && CANDIDATE_COMMIT=$(git rev-parse HEAD)
+git fetch origin
+CANDIDATE_COMMIT=a084925c5e8e4d2fa982f57090b72fe152fe4c91
+git merge-base --is-ancestor "$CANDIDATE_COMMIT" origin/main && git checkout --detach "$CANDIDATE_COMMIT"
 gh run list --repo kingnazz/vlyntro-deploy --workflow verify.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
 gh run list --repo kingnazz/vlyntro-deploy --workflow release.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
-gh run view <release run id> --repo kingnazz/vlyntro-deploy --log | grep -o 'ghcr.io/kingnazz/vlyntro-[a-z-]*@sha256:[0-9a-f]\{64\}' | sort -u
+gh run view 47296804430 --repo kingnazz/vlyntro-deploy --log |
+  grep -oE 'ghcr.io/kingnazz/vlyntro-[a-z-]+:[0-9a-f]{40}@sha256:[0-9a-f]{64}' |
+  sed -E 's/:[0-9a-f]{40}@/@/' | sort -u
 export CANDIDATE_IMAGE=ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde
 ```
 
 ### 1. Inspect production (read-only)
 
 ```bash
-ssh core-01 'bash -s' < ops/rollout/probe.sh > probe-before.txt
-ssh core-01 "docker inspect vlyntro-deploy-controller-1 --format \
+ssh core-01 'DEPLOY_PROJECT=vlyntro-deploy-phase5 bash -s' < ops/rollout/probe.sh > probe-before.txt
+ssh core-01 "docker inspect vlyntro-deploy-phase5-controller-1 --format \
   '{{index .Config.Labels \"com.docker.compose.project.working_dir\"}} {{index .Config.Labels \"com.docker.compose.project.config_files\"}} {{index .Config.Labels \"com.docker.compose.project.environment_file\"}}'"
-ssh core-01 "grep '^DEPLOY_IMAGE=' /etc/vlyntro-deploy/fleet.env"
+ssh core-01 "sudo grep '^DEPLOY_IMAGE=' /etc/vlyntro-deploy/phase5/fleet.env"
 ```
 
-Record `PRODUCTION_IMAGE` (the current `DEPLOY_IMAGE`; this is the rollback target), the working directory
-(`DEPLOY_DIR` below) and the env file. If the env file differs from `/etc/vlyntro-deploy/fleet.env`, use the
-recorded one everywhere below.
+Record `PRODUCTION_IMAGE`, the working directory, the ordered Compose files, the project, and the env file. The
+current project is `vlyntro-deploy-phase5` with working directory `/opt/vlyntro-deploy-phase5` and env file
+`/etc/vlyntro-deploy/phase5/fleet.env`. Preserve the overlay order and `gateway-production` when reconciling the
+promotion and rollback commands before resuming.
+
+> **Rollout on hold.** Steps 2–8 below preserve the approved sequence. Resume when the staging and rollback
+> commands have been reconciled with the production layout and exact rollback image recorded above.
 
 ### 2. Off-host backup of Deploy (and the applications)
 
@@ -161,15 +172,22 @@ Proven on disposable infrastructure in CI (`ops/verify-applications.py`, `ops/ve
 | Archive | Paused notice, volumes kept, unarchived behind the same gate. |
 | Persistent storage and backups | Customer volumes in recovery points; staged restore with digests and row counts; fail-closed rollback. |
 
-Not supported yet (each is its own PR):
+### Application hosting limits and rollout status
 
 - **Permanent deletion** of an application from the dashboard (agent `teardown` exists; archive is the supported path).
 - **Application-consistent scheduled backups for SQLite apps** (use Archive → Back up now → Unarchive; see below).
-- A real disposable application on production servers has **not** been deployed from this session.
+- The disposable production demonstrations are pending. Both reference release artifacts identify candidate
+  `a084925c5e8e4d2fa982f57090b72fe152fe4c91` and `linux/amd64`.
+  - Next.js: `ghcr.io/kingnazz/vlyntro-deploy-nextjs-reference@sha256:f994b8b4ad6104e94eab40759e47784b297946bb85e985fe0f69bf6edf2c82b3`. [Next.js release](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804433)
+  - React/Vite: `ghcr.io/kingnazz/vlyntro-deploy-static-reference@sha256:975110e24a8dc67513773f17a6347d3ea9461e414d413edb4e0d1f995ff0b7f0`. [React/Vite release](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804510)
 
 ## VlyntroBot (bot.vlyntro.com)
 
-See [VlyntroBot hosting](docs/phase-6/vlyntrobot-hosting.md). Before the first real deployment:
+The December 4 preflight found VlyntroBot PR #9 open at `389e2ce5` with four passing checks. Its manifest
+still sets `RELEASE_PUBLIC_KEY` as `supply` for production only. The registry allowlist, read-only credentials
+for any private image, and signed release staging remain pending. [PR #9](https://github.com/Vlyntro/VlyntroBot/pull/9)
+
+Before the first deployment, follow [VlyntroBot hosting](docs/phase-6/vlyntrobot-hosting.md).
 
 1. **Image source:** add `ghcr.io/vlyntro/` to `packages.registries` in `/etc/vlyntro/agent-policy.json` and under
    Settings → Server onboarding; read-only `docker login ghcr.io` as `vlyntro-agent` if the image is private.
@@ -183,10 +201,11 @@ See [VlyntroBot hosting](docs/phase-6/vlyntrobot-hosting.md). Before the first r
 
 ## Remaining blockers
 
-- Production steps 1–8 need the pinned SSH identity on the Mac Studio (not available to the cloud session).
-- Staging Access application and hostname for the signed-in staging walk-through (owner, Cloudflare).
-- The escrowed DR files (`DR_DIR`) on the server for `stage.sh restore`.
-- Owner approval for step 6.
+- Reconcile the stage restore image check and rehearse the exact `phase-5.4` rollback target in isolation. The image-name guard requires a GHCR reference, and the old controller cannot run the staging command as written. Preserve the observe-only requirement for the candidate and keep the rollback copy isolated from production.
+- Reconcile steps 3, 6 and 8 with the live project, ordered Compose overlays, four Deploy services and protected env file. Subsequent attempts on the pinned SSH route timed out after the successful baseline probe.
+- Verify fresh off-host controller and CRM recovery points. The root-only `/root/stage.env` was absent. Establish the approved escrow path and use it to verify the restored controller identity and journal.
+- Confirm the separate staging Access application if using the signed-in staging walk-through. Signed-in operator and viewer acceptance remain required for production.
+- Obtain owner approval for step 6 after the backup, staging and rollback gates pass.
 
 ## Release record
 
@@ -198,7 +217,7 @@ See [VlyntroBot hosting](docs/phase-6/vlyntrobot-hosting.md). Before the first r
 | Release | [Run 47296804430](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804430) on `a084925`, version `phase-5.5`. |
 | `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde` |
 | `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412` |
-| Not yet observed | The rollback target (`PRODUCTION_IMAGE`) is whatever `probe.sh` reports in step 1. |
+| Live rollback target | `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, local image `vlyntro-phase5-deploy@sha256:6c60c6b1e27d6e02ff60a19e4b5f3015c3db4c41ba3b03d539ea985421bdcfd4`. Rollback rehearsal pending. |
 
 Fixes found by the Mac Studio gate on the way (all in #12): the static reference's `serve.mjs` was unreadable under
 the runner's umask 0077; a gated app received an empty `Authorization` header (now none unless the client sends

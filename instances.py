@@ -25,6 +25,8 @@ PACKAGE_ACTIONS = {'provision', 'route', 'suspend', 'resume', 'job', 'go-live', 
 BCRYPT = re.compile(r'\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}')
 # The gate user is written into the proxy configuration, so it is held to a strict shape on the agent.
 GATE_USER = re.compile(r'[a-z0-9][a-z0-9-]{0,31}')
+# Behind an access gate, the header that carries the application's own credential past it (see site()).
+UPSTREAM_AUTHORIZATION = 'X-Vlyntro-Upstream-Authorization'
 EDGE_PREFIX = 'vlyntro-edge-'
 # Project names a server's root-owned policy may allow: CRMs, demos, development copies, websites and applications.
 PREFIXES = ('demo-', 'crm-', 'dev-', 'site-', 'app-')
@@ -297,10 +299,14 @@ def site(project, hostnames, upstream, profile, gate=None, paused=False, *, repo
         lines += ['\tbasic_auth {\n', f'\t\t{gate["user"]} {gate["hash"]}\n', '\t}\n']
     if paused:
         lines.append('\trespond "This workspace is paused. Contact Vlyntro to resume it." 503\n')
-    elif repository_stage:
-        if not gate:
-            raise ControlError('Repository staging requires an access gate')
-        lines += [f'\treverse_proxy {upstream} {{\n', '\t\theader_up -Authorization\n', '\t}\n']
+    elif repository_stage and not gate:
+        raise ControlError('Repository staging requires an access gate')
+    elif gate:
+        # The gate's credentials stop at the proxy. Only a request that passed the gate may hand the application its
+        # own credential (for example a release upload token), in UPSTREAM_AUTHORIZATION; it arrives as Authorization.
+        lines += [f'\treverse_proxy {upstream} {{\n',
+                  f'\t\theader_up Authorization {{http.request.header.{UPSTREAM_AUTHORIZATION}}}\n',
+                  f'\t\theader_up -{UPSTREAM_AUTHORIZATION}\n', '\t}\n']
     else:
         lines.append(f'\treverse_proxy {upstream}\n')
     lines.append('}\n')

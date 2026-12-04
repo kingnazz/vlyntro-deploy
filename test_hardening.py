@@ -70,6 +70,19 @@ class ProxyGateTests(unittest.TestCase):
         text = instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', {'user': 'northwind', 'hash': BCRYPT_HASH})
         self.assertIn(f'\t\tnorthwind {BCRYPT_HASH}\n', text)
 
+    def test_gate_credentials_stop_at_the_proxy_and_only_a_gated_request_carries_the_app_credential(self):
+        gate = {'user': 'northwind', 'hash': BCRYPT_HASH}
+        for stage in (False, True):
+            text = instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', gate, repository_stage=stage)
+            # basic_auth precedes reverse_proxy in Caddy's directive order, so the mapping only runs after the gate passed.
+            self.assertIn('\treverse_proxy demo-x-web:8080 {\n'
+                          '\t\theader_up Authorization {http.request.header.X-Vlyntro-Upstream-Authorization}\n'
+                          '\t\theader_up -X-Vlyntro-Upstream-Authorization\n\t}\n', text)
+        open_site = instances.site('crm-x', {'app': 'crm.example.com'}, 'crm-x-web:8080', 'production')
+        self.assertNotIn('header_up', open_site)  # Without a gate the application's own Authorization passes unchanged.
+        with self.assertRaisesRegex(ControlError, 'requires an access gate'):
+            instances.site('demo-x', {'app': 'x.demo.vlyntro.com'}, 'demo-x-web:8080', 'demo', None, repository_stage=True)
+
     def test_the_gate_is_kept_on_the_server_for_resume_and_route(self):
         """Finding 4: resume and route used to drop the gate unless a login came with the command."""
         with tempfile.TemporaryDirectory() as scratch:

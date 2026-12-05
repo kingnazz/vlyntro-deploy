@@ -1,39 +1,30 @@
 # Deploy rollout to deploy.vlyntro.com
 
-Status on December 3, 2026: **held at the first safety gate.** The running production digest has not been
-observed this session, because the Mac Studio (which holds the pinned SSH identity) was not reachable. Nothing on
-vlyntro-core-01, Cloudflare or DNS was changed.
+**December 4, 2026 — rollout held during preflight.** The pinned SSH probe reached `vlyntro-core-01`.
+The rollout scripts handle the installed legacy image and the four-file Compose project. Promotion remains gated
+on live off-host restore and staging evidence. See [HANDOFF.md](../../HANDOFF.md) for the operating procedure.
 
-## 1. Reconciliation of PRs #6 and #9 (repository evidence)
+## 1. Production and release evidence
 
-| Item | Evidence |
+| Check | Result |
 | --- | --- |
-| PR #6 (Phase 5 control plane, restore fix) | Merged November 29 as `9be4d2b`. [Main verification](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46308522768) passed. |
-| PR #9 (AMD64 images, update recovery fencing) | Merged December 1 as `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, the current `main`. [Exact head verification](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46765733912) and [merged-main verification](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46768904585) passed all four jobs on runner `vlyntro-deploy-mac-studio`. |
-| Release images for `main` | [Build run 46768905760](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46768905760) on `vlyntro-deploy-mac-studio`: `ghcr.io/kingnazz/vlyntro-deploy@sha256:59b0d902f457afece37187b890f44910209de0f90182a0ebf068709cdb3d2598` and `ghcr.io/kingnazz/vlyntro-backup-server@sha256:5244444e789bd80123d5b0a5cb9b442e6b73142090c3948be5fe0152ffe314cb`. |
-| Transfer to Seattle | [Export run 46769657037](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46769657037) pulled both digests, checked `linux/amd64` and revision `1b9918f3…`, and saved archives: `deploy.tar.gz` `62ff454b…e38f`, `backup.tar.gz` `afbe362f…346f`, `deploy.identity` `185cf206…3330`, `backup.identity` `a5d15bf6…08c2`. |
-| Public endpoint | `https://deploy.vlyntro.com/` answered an anonymous request with `302` to the Cloudflare Access login (December 3, 23:19 UTC). The running version is only visible to signed-in users and on the server. |
-
-**Not yet established:** which digest production runs. The Phase 6 plan records a December 1 cutover (Phase 5.4)
-from the Mac Studio's records, which are not in the repository. Run the probe to settle it:
-
-```bash
-ssh <pinned vlyntro-core-01 alias> 'bash -s' < ops/rollout/probe.sh > probe-before.txt
-```
-
-- If the `controller` and `dashboard` repo digests are `sha256:59b0d902…2598` with revision `1b9918f3…`, production
-  already runs the latest merged dashboard. The next candidate is PR #11 plus the Phase 6.2 work, after it merges.
-- If they show an earlier digest, `main` at `1b9918f3` is the candidate below.
+| Live Deploy, pinned SSH at 11:47 a.m. Pacific | Controller, dashboard, `gateway`, and `gateway-production` all reported `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, platform `linux/amd64`, running with zero restarts. |
+| Live image | `vlyntro-phase5-deploy@sha256:6c60c6b1e27d6e02ff60a19e4b5f3015c3db4c41ba3b03d539ea985421bdcfd4`. The December 1 [transfer](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46769657037) exported the corresponding [published release](https://github.com/kingnazz/vlyntro-deploy/actions/runs/46768905760). |
+| Live Compose | Project `vlyntro-deploy-phase5`, working directory `/opt/vlyntro-deploy-phase5`, protected env `/etc/vlyntro-deploy/phase5/fleet.env`. The controller, dashboard and production gateway record the files in this order: `compose.fleet.yaml`, `compose.seattle.yaml`, `compose.prod-agent.yaml`, `compose.prod-dashboard.yaml`. The running tunnel records the first two. |
+| Candidate CI | [Verify run 47296804475](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804475) passed all four jobs on `vlyntro-deploy-mac-studio` at `a084925c5e8e4d2fa982f57090b72fe152fe4c91`. |
+| Candidate registry images | [Release run 47296804430](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47296804430) pushed and checked both indexes for `linux/amd64`. Deploy `sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde`; backup server `sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412`. The independent target-host pull and label check are pending. |
+| Public baseline | TLS verified. `deploy.vlyntro.com` returned `302` to Cloudflare Access. `crm.vlyntro.com/api/health` reported app and database `ok`, release `1c5308c`. Proposals and Invoice returned `200`; Portal returned `307`. These are preflight observations. |
 
 ## 2. Gates before staging
 
-| Gate | Owner | State |
-| --- | --- | --- |
-| Fresh Mac Studio CI for the candidate commit | Operator | Blocked: runner offline (see the [runner runbook](../ops/mac-studio-runner.md)). `main` itself passed on December 1. |
-| PostgreSQL uncertain-commit restore fix independently verified | Independent reviewer | Verified December 4 ([review](recovery-gate-review.md)); passed on the Mac Studio in runs 47230866164 and 47066872914. |
-| Fail-closed rollback (no start on unverified data) independently verified | Independent reviewer | Verified December 4 ([review](recovery-gate-review.md)). |
-| Deploy's own self-backup is current and restores | Operator | `stage.sh restore` proves it on a copy. |
-| Staging Access application and tunnel route | Owner (Cloudflare) | Needs approval: a separate hostname and AUD, for example `deploy-staging.vlyntro.com`. |
+| Gate | State |
+| --- | --- |
+| PostgreSQL uncertain-commit restore and fail-closed rollback | Verified independently. [Recovery gate review](recovery-gate-review.md) |
+| Fresh off-host backup and restore | Blocked. Production points to `vlyntro-phase5-lab-backup` on the same VPS. There is no configured secondary or `/root/stage.env`. The latest controller point was recorded at 01:00:50 UTC on Dec 4 and is unverified. |
+| Staging restore and safe rollback | Pending an off-host restore. The staging script validates the installed rollback image and rehearses legacy controller startup with all networking disabled. |
+| Production and rollback Compose commands | `switch.sh` uses the live project, protected env file, ordered Compose files, and exactly four services. Run its read-only configuration check before asking for approval. |
+| Staging Access | Owner confirmation pending for a separate hostname and AUD if using the signed-in staging walk-through. |
+| Owner promotion approval | Pending successful backup, staging and rollback gates. |
 
 ## 3. Staging in isolation
 
@@ -46,7 +37,7 @@ gateway, tunnel and hostname are never named.
 ```bash
 sudo -i                                  # on vlyntro-core-01, with the escrowed DR files in a root-only directory
 set -a; . /root/stage.env; set +a        # CANDIDATE_IMAGE, PRODUCTION_IMAGE, DR_DIR and the staging Access values
-ops/rollout/stage.sh restore             # expect "journal chain verified" and "controller identity restored"
+ops/rollout/stage.sh restore             # uses the verified off-host RESTORE_SNAPSHOT
 ops/rollout/stage.sh up
 ops/rollout/stage.sh check
 ```
@@ -65,18 +56,15 @@ dashboard refused an anonymous request with 401.
 7. `stage.sh check` passes, including *production containers unchanged*.
 8. `probe.sh` before and after shows the same production CRM containers, images and states.
 
-## 4. Promote and roll back
+## 4. Rehearse, promote and roll back
 
-Only after every gate above passes and the owner approves the promotion:
+Run `ops/rollout/stage.sh rollback` after candidate staging passes. It shuts down staging and starts the exact installed
+rollback image against the migrated copy. The legacy launcher uses the image's real fleet controller initialization and
+Unix request handler, without starting a worker or agent listener. The rehearsal is isolated with `--network none`, an
+in-container Unix socket, a read-only root filesystem, and only the staging state volume. It verifies the controller
+journal and identity and checks that production containers stayed unchanged. Destroy the staging copy after the check.
 
-1. **Backups → Back up Deploy now** on production, and confirm it in the *Vlyntro Deploy itself* panel.
-2. Record the current `DEPLOY_IMAGE` from the protected `.env` (this is the rollback target).
-3. Set `DEPLOY_IMAGE` to the candidate digest and `DEPLOYED_AT` to the current UTC time, then
-   `docker compose -p vlyntro-deploy -f compose.fleet.yaml up -d dashboard controller gateway`.
-   The CRMs are separate Compose projects managed by the host agent and are not restarted.
-4. Confirm the footer version, agent reports within two minutes, and the acceptance list against production.
-5. Roll back by restoring the recorded digest and repeating step 3. The PR #11 and Phase 6.2 schema additions are
-   new tables only (no `user_version` change), so an earlier image opens the same database. A candidate that bumps
-   `user_version` (for example PR #10's v9) needs a restore of the step 1 backup instead.
-
-Finish with `stage.sh destroy`: the staging copy holds the controller identity and must not outlive acceptance.
+Use `ops/rollout/switch.sh check`, then request owner approval. `switch.sh promote` switches only the dashboard,
+controller and both gateways through the four-file production project. The tunnel and CRM services remain outside that
+command. Use `switch.sh rollback` with the checksummed pair if post-promotion checks fail. See
+[HANDOFF.md](../../HANDOFF.md) for the 15-minute acceptance window and recovery procedure.

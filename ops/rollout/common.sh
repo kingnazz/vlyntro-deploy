@@ -18,8 +18,8 @@ check_image() {
     rollback) [[ $ref =~ ^(${local_release}|${registry})@sha256:[a-f0-9]{64}$ ]] || die 'rollback must use a pinned Deploy image' ;;
     *) die 'unknown image role' ;;
   esac
-  row=$(docker image inspect --format '{{.Id}}|{{.Os}}/{{.Architecture}}|{{index .Config.Labels "org.opencontainers.image.revision"}}|{{join .RepoDigests " "}}' "$ref") ||
-    die "$role image is missing locally"
+  row=$(docker image inspect --format '{{.Id}}|{{.Os}}/{{.Architecture}}|{{index .Config.Labels "org.opencontainers.image.revision"}}|{{range .RepoDigests}}{{.}} {{end}}' "$ref") ||
+    die "could not inspect the local $role image"
   IFS='|' read -r id platform label digests <<< "$row"
   [[ $id =~ ^sha256:[a-f0-9]{64}$ && $platform == linux/amd64 && $label == "$revision" ]] ||
     die "$role image ID, platform or OCI revision does not match"

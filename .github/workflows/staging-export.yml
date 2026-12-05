@@ -18,9 +18,9 @@ jobs:
     runs-on: vlyntro-deploy-mac-studio-linux-arm64
     timeout-minutes: 12
     env:
-      DEPLOY: ghcr.io/kingnazz/vlyntro-deploy@sha256:59b0d902f457afece37187b890f44910209de0f90182a0ebf068709cdb3d2598
-      BACKUP: ghcr.io/kingnazz/vlyntro-backup-server@sha256:5244444e789bd80123d5b0a5cb9b442e6b73142090c3948be5fe0152ffe314cb
-      REVISION: 1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b
+      DEPLOY: ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde
+      BACKUP: ghcr.io/kingnazz/vlyntro-backup-server@sha256:30a5e3a29dd9fa25fa4300e7fbe4091e9d1af2eb720f5f679a857069cd73a412
+      REVISION: a084925c5e8e4d2fa982f57090b72fe152fe4c91
     steps:
       - name: Export the private release
         env:

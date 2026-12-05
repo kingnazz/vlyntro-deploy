@@ -7,8 +7,8 @@ holds or transfers private keys, and nothing below weakens Cloudflare Access, th
 on `vlyntro-core-01` found `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, on the
 controller, dashboard, and both gateways. The live AMD64 image reference is
 `vlyntro-phase5-deploy@sha256:6c60c6b1e27d6e02ff60a19e4b5f3015c3db4c41ba3b03d539ea985421bdcfd4`.
-The documented staging and rollback commands are incompatible with that target. See [the preflight record](docs/phase-6/rollout.md)
-and **Remaining blockers** before running any of the commands that write to the server.
+The remediation below preserves the candidate image and uses the exact live image for rollback. See the
+[preflight record](docs/phase-6/rollout.md) for gate evidence before changing the server.
 
 ## Release
 
@@ -28,22 +28,24 @@ and **Remaining blockers** before running any of the commands that write to the 
 | Docker DNS in CI (rootless resolver) | Fixed in #11 (`c9150ad`, `fc74901`); the AMD64 Next.js build passed on the Mac Studio. |
 | PostgreSQL uncertain-commit restore, fail-closed rollback | Independently verified ([review](docs/phase-6/recovery-gate-review.md)); nine real-PostgreSQL cases passed on the Mac Studio. |
 | Verify green on the candidate `main` commit | Done: run 47296804475, all four jobs green. |
-| Off-host backup of Deploy taken and verified | Pending. The pinned probe found no `/root/stage.env`. Fresh controller and CRM recovery points and an off-host restore are still required. |
-| Staged candidate on a restored copy passes `stage.sh check` | Pending. `stage.sh restore` rejects the observed local production image reference. |
-| Rollback rehearsed on staging | Blocked. The live `phase-5.4` controller lacks `--observe-only`, required by `compose.stage.yaml`. |
+| Off-host backup of Deploy taken and verified | Blocked. The configured repository is the lab backup container on core-01. No secondary is configured and `/root/stage.env` is absent. |
+| Staged candidate on a restored copy passes `stage.sh check` | Pending a verified off-host restore. |
+| Rollback rehearsed on staging | Pending. `stage.sh rollback` uses the exact local image in a detached network namespace with only the migrated copy mounted. |
 | Staging Access application and hostname | Owner: needed only for the signed-in walk-through in step 4. Without it, step 4's automated checks still run and the walk-through happens on production in step 7 with the rollback ready. |
 
 ## Commands
 
-Run from a checkout of the candidate `main` commit on the Mac Studio. `core-01` stands for the existing pinned SSH
-alias for vlyntro-core-01; replace it with that alias.
+Run from the reviewed rollout checkout on the Mac Studio. `core-01` stands for the existing pinned SSH
+connection to `vlyntro-core-01`. The rollout checkout supplies the scripts and the candidate Compose file. The
+published candidate image remains pinned to `a084925c`.
 
 ### 0. Identify the candidate
 
 ```bash
 git fetch origin
 CANDIDATE_COMMIT=a084925c5e8e4d2fa982f57090b72fe152fe4c91
-git merge-base --is-ancestor "$CANDIDATE_COMMIT" origin/main && git checkout --detach "$CANDIDATE_COMMIT"
+git merge-base --is-ancestor "$CANDIDATE_COMMIT" origin/main
+git diff --exit-code "$CANDIDATE_COMMIT" HEAD -- compose.fleet.yaml
 gh run list --repo kingnazz/vlyntro-deploy --workflow verify.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
 gh run list --repo kingnazz/vlyntro-deploy --workflow release.yml --commit "$CANDIDATE_COMMIT" --json databaseId,conclusion
 gh run view 47296804430 --repo kingnazz/vlyntro-deploy --log |
@@ -52,9 +54,8 @@ gh run view 47296804430 --repo kingnazz/vlyntro-deploy --log |
 export CANDIDATE_IMAGE=ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde
 ```
 
-The candidate is pinned to the recorded release, not to the tip of `main`: every push to `main` publishes new images
-(later commits so far change documentation only), and step 3 requires the image's revision label to equal
-`CANDIDATE_COMMIT`. Deploying a later commit means recording its digests and green Verify run first.
+The rollout scripts run from the reviewed checkout. Step 3 requires the image's OCI revision to equal
+`CANDIDATE_COMMIT`. Deploying a later candidate requires its own digests and green Verify run.
 
 ### 1. Inspect production (read-only)
 
@@ -65,73 +66,98 @@ ssh core-01 "docker inspect vlyntro-deploy-phase5-controller-1 --format \
 ssh core-01 "sudo grep '^DEPLOY_IMAGE=' /etc/vlyntro-deploy/phase5/fleet.env"
 ```
 
-Record `PRODUCTION_IMAGE`, the working directory, the ordered Compose files, the project, and the env file. The
-current project is `vlyntro-deploy-phase5` with working directory `/opt/vlyntro-deploy-phase5` and env file
-`/etc/vlyntro-deploy/phase5/fleet.env`. Preserve the overlay order and `gateway-production` when reconciling the
-promotion and rollback commands before resuming.
-
-> **Rollout on hold.** Steps 2–8 below preserve the approved sequence. Resume when the staging and rollback
-> commands have been reconciled with the production layout and exact rollback image recorded above.
+Record `PRODUCTION_IMAGE` and `PRODUCTION_REVISION` from the live probe. For the observed rollback image, the
+local digest is also the full Docker image ID. Validation checks the full reference, local image ID, OCI revision,
+`linux/amd64`, and the running image of all four Deploy services.
 
 ### 2. Off-host backup of Deploy (and the applications)
 
-1. Dashboard → **Backups → Back up Deploy now**. In **Vlyntro Deploy itself**, confirm a new snapshot with today's
-   time and a verified journal.
-2. For every production application (the CRMs), confirm a recovery point from the last 24 hours, or **Back up now**.
-3. Prove the controller backup restores (this is also step 4's input):
+1. Confirm the repository is hosted independently of `vlyntro-core-01`. The lab container on core-01 does not meet
+   this gate. Use the approved [Synology destination](docs/phase-4/runbook-synology.md) or an already approved
+   off-host repository. The root-only escrow stays on the target host.
+2. Dashboard → **Backups → Back up Deploy now**. Confirm a fresh snapshot in **Vlyntro Deploy itself**. Record its
+   recovery point ID as `RESTORE_SNAPSHOT` after verifying it exists in the off-host repository.
+3. Verify each production CRM's off-host recovery point from the last 24 hours. Use its established backup runbook
+   for a CRM that is managed separately from Deploy.
+4. Verify the controller point by restoring it into fresh staging with the checked rollout files from step 3.
+   Run the following as root in `/root/vlyntro-phase6-rollout`.
 
 ```bash
-ssh core-01 'sudo -i bash -c "cd $DEPLOY_DIR && set -a && . /root/stage.env && set +a && ops/rollout/stage.sh restore"'
+set -a; . /root/stage.env; set +a
+ops/rollout/stage.sh restore
 ```
 
-Expect `journal chain verified` and `controller identity restored`. `/root/stage.env` (mode 0600) sets
-`CANDIDATE_IMAGE`, `PRODUCTION_IMAGE`, `DR_DIR` (root-only directory with the escrowed `repository` and `password`
-files), and the staging Access values `ACCESS_TEAM`, `STAGE_ACCESS_AUDIENCE`, `ACCESS_VIEWERS`, `ACCESS_OPERATORS`,
-`STAGE_ORIGIN`, `STAGE_CSRF_SECRET` (and optionally `STAGE_TUNNEL_TOKEN_FILE`).
+Expect `PASS journal chain verified` and `PASS controller identity restored and matches live production`.
+`/root/stage.env` (root-owned, mode 0600) sets `CANDIDATE_IMAGE`, `CANDIDATE_COMMIT`, `PRODUCTION_IMAGE`,
+`PRODUCTION_REVISION`, `RESTORE_SNAPSHOT`, and `DR_DIR`. Use a root-owned mode 0700 `DR_DIR` with escrowed
+`repository` and `password` files (mode 0600 or 0400). It also sets `ACCESS_TEAM`, `STAGE_ACCESS_AUDIENCE`,
+`ACCESS_VIEWERS`, `ACCESS_OPERATORS`, `STAGE_ORIGIN`, `STAGE_CSRF_SECRET` and, for a separate staging tunnel,
+`STAGE_TUNNEL_TOKEN_FILE`. The restore passes credentials over stdin to the unprivileged container and verifies
+its restored controller identity against the live public key.
 
 ### 3. Put the candidate files and image on the server
 
+Copy the reviewed `compose.fleet.yaml`, `compose.stage.yaml`, and `ops/rollout/` into a separate root-owned 0700
+checkout tree at `/root/vlyntro-phase6-rollout`. Leave the live Compose files in `/opt/vlyntro-deploy-phase5` in place.
+Pull the digest using authorized read-only GHCR access (or the approved December 1 artifact transfer path with
+verified release identity). The imported reference must resolve to the published digest, OCI revision and platform.
+Prepare the optional staging-only tunnel image locally before starting staging with `--pull never`.
+
 ```bash
-ssh core-01 "cd $DEPLOY_DIR && cp -p compose.fleet.yaml compose.fleet.yaml.pre-phase6"
-scp compose.fleet.yaml compose.stage.yaml core-01:$DEPLOY_DIR/
-scp -r ops/rollout core-01:$DEPLOY_DIR/ops/
-ssh core-01 "docker pull $CANDIDATE_IMAGE && docker image inspect $CANDIDATE_IMAGE \
-  --format '{{index .Config.Labels \"org.opencontainers.image.revision\"}} {{.Os}}/{{.Architecture}}'"
+ssh core-01 "docker image inspect $CANDIDATE_IMAGE --format \
+  '{{index .Config.Labels \"org.opencontainers.image.revision\"}} {{.Os}}/{{.Architecture}}'"
 ```
 
-The revision must equal `CANDIDATE_COMMIT` and the platform `linux/amd64`. If the server cannot pull from GHCR, use the
-transfer route used on December 1 (`staging-export.yml`) and check the same two values after `docker load`.
+From the reviewed checkout on the server with `/root/stage.env` exported, run `ops/rollout/switch.sh check`.
+It verifies the exact Docker images, the running service labels, and the four-file Compose configuration without
+changing production. Run the step 2 restore with these files before staging.
 
 ### 4. Stage on the restored copy
 
+Run from `/root/vlyntro-phase6-rollout` with `/root/stage.env` exported.
+
 ```bash
-ssh core-01 'sudo -i bash -c "cd $DEPLOY_DIR && set -a && . /root/stage.env && set +a && ops/rollout/stage.sh up && ops/rollout/stage.sh check"'
+ops/rollout/stage.sh up
+ops/rollout/stage.sh check
 ```
 
-Every line must read `PASS` (`runs_candidate`, `observe_only`, `clean_start`, `anonymous_refused`,
-`production_unchanged`). With a staging Access application, also walk the acceptance list below at `STAGE_ORIGIN`;
-any change there must be refused with "observe-only staging controller".
+Expect `PASS` for `runs_candidate`, `observe_only`, `clean_start`, `anonymous_refused`, and
+`production_unchanged`. With a separate staging Access application, also walk the signed-in acceptance list in
+[the rollout record](docs/phase-6/rollout.md). Mutations must be refused with "observe-only staging controller".
+Without that application, run the automated checks with distinct staging settings and no tunnel. Signed-in operator
+and viewer acceptance remains part of step 7.
 
 ### 5. Rehearse rollback on staging
 
 ```bash
-ssh core-01 'sudo -i bash -c "cd $DEPLOY_DIR && set -a && . /root/stage.env && set +a && CANDIDATE_IMAGE=$PRODUCTION_IMAGE ops/rollout/stage.sh up && CANDIDATE_IMAGE=$PRODUCTION_IMAGE ops/rollout/stage.sh check"'
+ops/rollout/stage.sh rollback
+ops/rollout/stage.sh destroy
 ```
 
-The previous image must start cleanly on the database the candidate just opened (proves the schema is backward
-compatible). Then `stage.sh destroy` (type `DESTROY vlyntro-deploy-stage`): the copy holds the controller identity.
+`rollback` first checks that the candidate opened the copied database, then stops only the staging project. The exact
+live image initializes the old fleet controller against the migrated database in a one-shot container with `--network
+none`, no worker, no agent listener and no published RPC. It verifies the database, journal, identity, anonymous refusal,
+and unchanged production containers. All rollback checks must pass. Then type `DESTROY vlyntro-deploy-stage` to remove
+the staging copy and its production-derived identity. If a check fails, stop the rollout and clean up the copy.
 
 ### 6. Promote (owner approval required)
 
+From `/root/vlyntro-phase6-rollout` with `/root/stage.env` exported, after all previous gates and owner approval:
+
 ```bash
-ssh core-01 "sudo cp -p /etc/vlyntro-deploy/fleet.env /etc/vlyntro-deploy/fleet.env.pre-phase6"
-ssh core-01 "sudo sed -i -e 's#^DEPLOY_IMAGE=.*#DEPLOY_IMAGE=$CANDIDATE_IMAGE#' -e \"s#^DEPLOYED_AT=.*#DEPLOYED_AT=\$(date -u +%Y-%m-%dT%H:%M:%SZ)#\" /etc/vlyntro-deploy/fleet.env"
-ssh core-01 "cd $DEPLOY_DIR && sudo docker compose -p vlyntro-deploy --env-file /etc/vlyntro-deploy/fleet.env -f compose.fleet.yaml config --quiet"
-ssh core-01 "cd $DEPLOY_DIR && sudo docker compose -p vlyntro-deploy --env-file /etc/vlyntro-deploy/fleet.env -f compose.fleet.yaml up -d --no-build --pull never dashboard controller gateway"
-ssh core-01 'bash -s' < ops/rollout/probe.sh > probe-after.txt
+ops/rollout/switch.sh promote
 ```
 
-Only `dashboard`, `controller` and `gateway` are recreated. The tunnel and every CRM Compose project are left alone.
+The script preserves a checksummed copy of the environment and base Compose file at
+`/etc/vlyntro-deploy/phase5/phase6-rollback`. It uses project `vlyntro-deploy-phase5` with the live protected
+environment and these files in order: `compose.fleet.yaml`, `compose.seattle.yaml`, `compose.prod-agent.yaml`,
+`compose.prod-dashboard.yaml`. It starts only `dashboard`, `controller`, `gateway`, and `gateway-production` with
+`--no-deps --no-build --pull never`. An unsuccessful switch restores the saved files and restarts the previous image.
+Take the after probe from the Mac Studio.
+
+```bash
+ssh core-01 'DEPLOY_PROJECT=vlyntro-deploy-phase5 bash -s' < ops/rollout/probe.sh > probe-after.txt
+```
 
 ### 7. Acceptance on production (within 15 minutes, else roll back)
 
@@ -142,21 +168,21 @@ Only `dashboard`, `controller` and `gateway` are recreated. The tunnel and every
 4. **Servers**: every server Online, fresh reports within two minutes, same capabilities as in `probe-before.txt`.
 5. **Applications**: every CRM shows the same status, version, domains and history; their health checks pass.
 6. **Backups**: latest recovery points and the Deploy self-backup listed as before.
-7. `diff <(grep -v '^# probe' probe-before.txt) <(grep -v '^# probe' probe-after.txt)`: only the `vlyntro-deploy`
-   dashboard, controller and gateway lines change; every CRM container, image and state is identical.
+7. `diff <(grep -v '^# probe' probe-before.txt) <(grep -v '^# probe' probe-after.txt)`: only the four `vlyntro-deploy-phase5`
+   services change. The tunnel and every CRM container, image and state are identical.
 
 ### 8. Rollback
 
+From `/root/vlyntro-phase6-rollout` with `/root/stage.env` exported:
+
 ```bash
-ssh core-01 "sudo cp -p /etc/vlyntro-deploy/fleet.env.pre-phase6 /etc/vlyntro-deploy/fleet.env"
-ssh core-01 "cd $DEPLOY_DIR && sudo cp -p compose.fleet.yaml.pre-phase6 compose.fleet.yaml"
-ssh core-01 "cd $DEPLOY_DIR && sudo docker compose -p vlyntro-deploy --env-file /etc/vlyntro-deploy/fleet.env -f compose.fleet.yaml up -d --no-build --pull never dashboard controller gateway"
-ssh core-01 'bash -s' < ops/rollout/probe.sh > probe-rollback.txt
+ops/rollout/switch.sh rollback
 ```
 
-The rollback is a digest swap: no data change is needed (no schema version change). Repeat the acceptance list
-against `PRODUCTION_IMAGE`. Only if the controller database itself were damaged: restore it from the step 2 snapshot
-with `backups.py restore-controller` per the [disaster recovery runbook](docs/phase-3/runbook-disaster-recovery.md).
+The script checks the saved files, restores the previous image on all four services through the same Compose overlays,
+and verifies the running image. Take `probe-rollback.txt` with `DEPLOY_PROJECT=vlyntro-deploy-phase5` and repeat step 7
+against `PRODUCTION_IMAGE`. If the controller database itself is damaged, follow the
+[disaster recovery runbook](docs/phase-3/runbook-disaster-recovery.md) with the verified off-host snapshot.
 
 ## Application hosting: what is proven and what is not
 
@@ -203,13 +229,14 @@ Before the first deployment, follow [VlyntroBot hosting](docs/phase-6/vlyntrobot
 4. Deploy **only signed, approved** releases. Do not deploy VlyntroBot PR #9 until it is merged and its image digest
    is published by its own CI.
 
-## Remaining blockers
+## Remaining gates
 
-- Reconcile the stage restore image check and rehearse the exact `phase-5.4` rollback target in isolation. The image-name guard requires a GHCR reference, and the old controller cannot run the staging command as written. Preserve the observe-only requirement for the candidate and keep the rollback copy isolated from production.
-- Reconcile steps 3, 6 and 8 with the live project, ordered Compose overlays, four Deploy services and protected env file. Subsequent attempts on the pinned SSH route timed out after the successful baseline probe.
-- Verify fresh off-host controller and CRM recovery points. The root-only `/root/stage.env` was absent. Establish the approved escrow path and use it to verify the restored controller identity and journal.
-- Confirm the separate staging Access application if using the signed-in staging walk-through. Signed-in operator and viewer acceptance remain required for production.
-- Obtain owner approval for step 6 after the backup, staging and rollback gates pass.
+- Confirm fresh off-host controller and CRM recovery points. The current controller backup points to the same VPS,
+  and a separate destination and root-only escrow are needed for the restore.
+- Verify the candidate digest on the target, pass staging acceptance and rehearse the exact rollback image. If using a
+  staging Access application, confirm its separate hostname and audience.
+- Obtain owner approval only after the backup, staging and rollback gates pass. Signed-in operator and viewer
+  acceptance remains required within the production window.
 
 ## Release record
 

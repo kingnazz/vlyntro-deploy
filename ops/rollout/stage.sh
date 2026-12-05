@@ -1,99 +1,167 @@
 #!/usr/bin/env bash
-# Stage a Deploy release beside production on vlyntro-core-01 without touching production.
-#
-#   stage.sh restore   Restore Deploy's latest self-backup into the staging volume (proves the backup restores).
-#   stage.sh up        Start the candidate dashboard and an observe-only controller on that copy.
-#   stage.sh check     Anonymous denial, migration on the copy, no agent socket, production unchanged.
-#   stage.sh down      Stop staging (volumes kept).
-#   stage.sh destroy   Remove staging containers and volumes. Requires typing DESTROY vlyntro-deploy-stage.
-#
-# Only ever operates on Compose project vlyntro-deploy-stage. Production (project vlyntro-deploy), its volumes,
-# the agent socket directory, the gateway and the production tunnel are never named or mounted.
-# Environment (in a root-only file sourced by the operator, never committed):
-#   CANDIDATE_IMAGE   ghcr.io/kingnazz/vlyntro-deploy@sha256:...  (the release under test)
-#   PRODUCTION_IMAGE  the digest production runs now (from probe.sh); used for the restore
-#   DR_DIR            root-only directory holding the escrowed 'repository' and 'password' files
-#   ACCESS_TEAM, STAGE_ACCESS_AUDIENCE, ACCESS_VIEWERS, ACCESS_OPERATORS, STAGE_ORIGIN, STAGE_CSRF_SECRET
-#   STAGE_TUNNEL_TOKEN_FILE (optional; a staging-only tunnel)
+# Stage a Deploy release with no production mounts, agent credentials or published ports.
+#   stage.sh restore   Restore the pinned off-host snapshot into a fresh stage volume.
+#   stage.sh up        Start the candidate dashboard and native observe-only controller.
+#   stage.sh check     Check staging and verify production containers remain unchanged.
+#   stage.sh rollback  Stop staging and rehearse the exact live image on the migrated copy.
+#   stage.sh destroy   Delete only the staging copy after explicit confirmation.
 set -euo pipefail
+umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+source ops/rollout/common.sh
 project=vlyntro-deploy-stage
-digest='^ghcr\.io/kingnazz/vlyntro-deploy@sha256:[a-f0-9]{64}$'
+state_volume="${project}_controller-state"
+working=/run/vlyntro-deploy-stage
+baseline=$working/production-baseline
+restored=$working/restored-snapshot
 compose=(docker compose --project-name "$project" -f compose.stage.yaml)
 profiles=()
 [[ -n ${STAGE_TUNNEL_TOKEN_FILE:-} ]] && profiles=(--profile tunnel)
-state_volume="${project}_controller-state"
 
-die() { echo "stage: $*" >&2; exit 1; }
-need_image() { [[ ${!1:-} =~ $digest ]] || die "$1 must be a digest-pinned Deploy image"; }
-production() { bash ops/rollout/probe.sh | sed -n '/^## Every Compose project/,/^## Vlyntro services/p' | grep -v "^$project "; }
+production() {
+  docker ps --all --no-trunc --format '{{.Label "com.docker.compose.project"}}|{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}' |
+    awk -F '|' -v stage="$project" '$1 != stage' | LC_ALL=C sort
+}
 
-case "${1:-}" in
-  restore)
-    need_image PRODUCTION_IMAGE
-    [[ -d ${DR_DIR:-} && -r $DR_DIR/repository && -r $DR_DIR/password ]] || die "DR_DIR needs the escrowed repository and password files"
-    [[ $(stat -c %a "$DR_DIR") =~ ^7[0-5]0$|^700$ ]] || die "DR_DIR must not be world-readable"
-    if docker volume inspect "$state_volume" >/dev/null 2>&1; then
-      die "$state_volume already exists. Run destroy first for a fresh restore."
-    fi
-    docker volume create --label "com.docker.compose.project=$project" --label com.docker.compose.volume=controller-state \
-      "$state_volume" >/dev/null
-    docker run --rm --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-      -v "$state_volume:/state" -v "$DR_DIR:/dr:ro" "$PRODUCTION_IMAGE" \
-      python backups.py restore-controller --repository-file /dr/repository --password-file /dr/password --target /state
-    echo "stage: restored into $state_volume (expect 'journal chain verified' and 'controller identity restored' above)"
-    ;;
-  up)
-    need_image CANDIDATE_IMAGE
-    docker volume inspect "$state_volume" >/dev/null 2>&1 || die "run restore first"
-    production > "${TMPDIR:-/tmp}/vlyntro-stage-baseline.txt"
-    "${compose[@]}" "${profiles[@]}" config --quiet
-    "${compose[@]}" "${profiles[@]}" up -d --no-build --pull always
-    ;;
-  check)
-    need_image CANDIDATE_IMAGE
-    controller=$("${compose[@]}" ps -q controller)
-    dashboard=$("${compose[@]}" ps -q dashboard)
-    [[ -n $controller && -n $dashboard ]] || die "staging is not running"
-    runs_candidate() { [[ $(docker inspect --format '{{.Config.Image}}' "$controller" "$dashboard" | sort -u) == "$CANDIDATE_IMAGE" ]]; }
-    observe_only() {
-      local command mounts
-      command=$(docker inspect --format '{{json .Config.Cmd}}' "$controller")
-      mounts=$(docker inspect --format '{{range .Mounts}}{{.Source}} {{end}}' "$controller")
-      [[ $command == *--observe-only* && $command != *--agent-socket* && $mounts != */run/vlyntro-deploy* ]]
-    }
-    clean_start() { [[ $(docker inspect --format '{{.State.Status}}' "$controller") == running ]] &&
-                    ! docker logs "$controller" 2>&1 | grep -Eiq 'traceback|error|database is locked'; }
-    anonymous_refused() {
-      local code
-      code=$("${compose[@]}" exec -T dashboard python -c 'import urllib.request, urllib.error
+production_unchanged() {
+  local current
+  [[ -f $baseline ]] || return 1
+  current=$(production) || return 1
+  diff "$baseline" <(printf '%s\n' "$current")
+}
+
+rollback_image() {
+  local id
+  id=$(check_image rollback "${PRODUCTION_IMAGE:-}" "${PRODUCTION_REVISION:-}") || return 1
+  check_live_image "$PRODUCTION_IMAGE" "$id"
+  printf '%s\n' "$id"
+}
+
+check_candidate() {
+  local image controller dashboard command mounts logs code service id
+  image=$(check_image candidate "${CANDIDATE_IMAGE:-}" "${CANDIDATE_COMMIT:-}") || return 1
+  controller=$("${compose[@]}" ps -q controller) || return 1
+  dashboard=$("${compose[@]}" ps -q dashboard) || return 1
+  [[ -n $controller && -n $dashboard ]] || die 'staging is not running'
+  for service in "$controller" "$dashboard"; do
+    id=$(docker inspect --format '{{.Config.Image}}|{{.Image}}|{{.State.Running}}' "$service") || return 1
+    [[ $id == "$CANDIDATE_IMAGE|$image|true" ]] || die 'staging did not start the verified candidate'
+  done
+  echo 'PASS runs_candidate'
+  command=$(docker inspect --format '{{json .Config.Cmd}}' "$controller") || return 1
+  mounts=$(docker inspect --format '{{range .Mounts}}{{if not (and (eq .Type "tmpfs") (eq .Destination "/tmp"))}}{{.Type}}:{{.Name}}:{{.Destination}} {{end}}{{end}}' "$controller") || return 1
+  [[ $command == '["python","executor.py","--state","/state","--socket","/control/worker.sock","--observe-only"]' &&
+     $mounts == *"volume:${project}_control-socket:/control "* && $mounts == *"volume:$state_volume:/state "* &&
+     $(wc -w <<< "$mounts") -eq 2 ]] || die 'staging is not isolated in native observe-only mode'
+  echo 'PASS observe_only'
+  logs=$(docker logs "$controller" 2>&1) || return 1
+  if grep -Eiq 'traceback|error|database is locked' <<< "$logs"; then die 'staging controller startup reported errors'; fi
+  "${compose[@]}" exec -T controller python -c 'import socket, time
+for attempt in range(10):
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(1)
+            connection.connect("/control/worker.sock")
+        break
+    except OSError:
+        time.sleep(1)
+else:
+    raise SystemExit("Controller Unix socket did not become ready")' || die 'staging controller did not open its control socket'
+  echo 'PASS clean_start'
+  code=$("${compose[@]}" exec -T dashboard python -c 'import urllib.request, urllib.error
 try:
     urllib.request.urlopen("http://127.0.0.1:8080/", timeout=5); print(200)
 except urllib.error.HTTPError as error:
-    print(error.code)')
-      [[ $code == 401 || $code == 403 ]]
-    }
-    production_unchanged() {
-      local fields='{print $1, $2, $3, $NF}'
-      diff <(awk "$fields" "${TMPDIR:-/tmp}/vlyntro-stage-baseline.txt") <(production | awk "$fields")
-    }
-    failed=0
-    for test in runs_candidate observe_only clean_start anonymous_refused production_unchanged; do
-      if "$test"; then echo "PASS $test"; else echo "FAIL $test"; failed=1; fi
+    print(error.code)') || return 1
+  [[ $code == 401 || $code == 403 ]] || die 'staging dashboard did not refuse an anonymous request'
+  echo 'PASS anonymous_refused'
+  production_unchanged || die 'non-staging containers changed during staging'
+  echo 'PASS production_unchanged'
+}
+
+case "${1:-}" in
+  restore|up|check|rollback|down|destroy) ;;
+  *) sed -n '2,7p' "$0"; exit 2 ;;
+esac
+install -d -m 0700 "$working"
+exec 9>"$working/lock"
+flock -n 9 || die 'another staging operation is running'
+
+case $1 in
+  restore)
+    image=$(rollback_image)
+    [[ ${RESTORE_SNAPSHOT:-} =~ ^([a-f0-9]{8}|[a-f0-9]{64})$ ]] || die 'set the verified off-host snapshot ID'
+    [[ -d ${DR_DIR:-} && ! -L $DR_DIR && $(stat -c '%u:%a' "$DR_DIR") == 0:700 ]] ||
+      die 'DR_DIR must be a root-owned 0700 directory'
+    for name in repository password; do
+      file=$DR_DIR/$name
+      [[ -f $file && ! -L $file && $(stat -c '%u:%a' "$file") =~ ^0:[46]00$ ]] ||
+        die 'recovery credentials must be regular root-owned 0600 or 0400 files'
     done
-    echo "Next: sign in at $STAGE_ORIGIN through its Access application and walk the acceptance list in docs/phase-6/rollout.md."
-    exit $failed
+    identity=$(docker exec "$production_project-controller-1" python -c \
+      'from executor import controller_identity; from pathlib import Path; p = Path("/state/controller-identity.json"); assert p.is_file(); print(controller_identity(p).sign_public)')
+    [[ $identity =~ ^[A-Za-z0-9_+/=-]+$ ]] || die 'could not read the live public controller identity'
+    if docker volume inspect "$state_volume" >/dev/null 2>&1; then
+      die "$state_volume already exists; destroy the old staging copy first"
+    fi
+    docker volume create --label "com.docker.compose.project=$project" --label com.docker.compose.volume=controller-state \
+      "$state_volume" >/dev/null
+    if ! { cat -- "$DR_DIR/repository" && printf '\0' && cat -- "$DR_DIR/password"; } |
+      docker run --rm -i --pull never --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+        --memory 512m --cpus 1 --pids-limit 128 --mount "type=volume,source=$state_volume,target=/state" "$image" \
+        python -c "$(cat ops/rollout/restore_stage.py)" "$RESTORE_SNAPSHOT" "$identity"; then
+      docker volume rm "$state_volume" >/dev/null
+      die 'the off-host restore gate failed'
+    fi
+    printf '%s\n' "$RESTORE_SNAPSHOT" > "$restored"
+    ;;
+  up)
+    check_image candidate "${CANDIDATE_IMAGE:-}" "${CANDIDATE_COMMIT:-}" >/dev/null
+    [[ -f $restored && $(<"$restored") == "${RESTORE_SNAPSHOT:-}" ]] || die 'restore the selected snapshot first'
+    [[ $(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$state_volume") == "$project" ]] ||
+      die 'run restore first'
+    [[ ${STAGE_ORIGIN:-} =~ ^https://[a-z0-9.-]+$ && $STAGE_ORIGIN != https://deploy.vlyntro.com ]] ||
+      die 'set a distinct HTTPS staging origin'
+    production_audience=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$production_project-dashboard-1" |
+      sed -n 's/^ACCESS_AUDIENCE=//p')
+    [[ -n $production_audience && -n ${STAGE_ACCESS_AUDIENCE:-} && $STAGE_ACCESS_AUDIENCE != "$production_audience" ]] ||
+      die 'set a staging-only Access audience'
+    if [[ ! -e $baseline ]]; then
+      observed=$(production)
+      printf '%s\n' "$observed" > "$baseline"
+    fi
+    "${compose[@]}" "${profiles[@]}" config --quiet
+    "${compose[@]}" "${profiles[@]}" up -d --no-build --pull never
+    ;;
+  check)
+    check_candidate
+    ;;
+  rollback)
+    check_candidate
+    image=$(rollback_image)
+    "${compose[@]}" --profile tunnel stop
+    docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+      --tmpfs /tmp --memory 256m --cpus 1 --pids-limit 128 \
+      --mount "type=volume,source=$state_volume,target=/state" "$image" python - < ops/rollout/legacy_rehearsal.py
+    production_unchanged || die 'non-staging containers changed during the rollback rehearsal'
+    echo 'PASS rollback_production_unchanged'
     ;;
   down)
     "${compose[@]}" --profile tunnel stop
     ;;
   destroy)
     read -r -p "Type DESTROY $project to remove staging containers and volumes: " answer
-    [[ $answer == "DESTROY $project" ]] || die "not confirmed"
+    [[ $answer == "DESTROY $project" ]] || die 'not confirmed'
+    for suffix in controller-state dashboard-data control-socket; do
+      volume=${project}_$suffix
+      if owner=$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$volume" 2>/dev/null); then
+        [[ $owner == "$project" ]] || die 'refusing to delete a volume that does not belong to staging'
+      fi
+    done
     "${compose[@]}" --profile tunnel down --volumes --remove-orphans
-    docker volume rm "$state_volume" 2>/dev/null || true
-    ;;
-  *)
-    sed -n '2,9p' "$0"; exit 2
+    if docker volume inspect "$state_volume" >/dev/null 2>&1; then
+      docker volume rm "$state_volume" >/dev/null
+    fi
+    rm -f -- "$baseline" "$restored"
     ;;
 esac

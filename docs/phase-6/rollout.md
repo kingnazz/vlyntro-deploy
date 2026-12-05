@@ -1,8 +1,8 @@
 # Deploy rollout to deploy.vlyntro.com
 
 **December 4, 2026 — rollout held during preflight.** The pinned SSH probe reached `vlyntro-core-01`.
-The documented rollback rehearsal cannot run with the live image. See [HANDOFF.md](../../HANDOFF.md)
-for the existing rollout procedure and the remaining gates.
+The rollout scripts handle the installed legacy image and the four-file Compose project. Promotion remains gated
+on live off-host restore and staging evidence. See [HANDOFF.md](../../HANDOFF.md) for the operating procedure.
 
 ## 1. Production and release evidence
 
@@ -20,9 +20,9 @@ for the existing rollout procedure and the remaining gates.
 | Gate | State |
 | --- | --- |
 | PostgreSQL uncertain-commit restore and fail-closed rollback | Verified independently. [Recovery gate review](recovery-gate-review.md) |
-| Fresh off-host backup and restore | Pending. `/root/stage.env` was absent during the pinned probe. Backups, their destination and the escrowed restore input still need verification. |
-| Staging restore and safe rollback | Blocked. `stage.sh` requires a `ghcr.io/kingnazz/vlyntro-deploy@sha256:…` reference for restore and staging. The live image uses a local digest reference. The [live controller source](https://github.com/kingnazz/vlyntro-deploy/blob/1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b/executor.py) predates `--observe-only`, which the staging Compose file passes to both images during the documented rehearsal. |
-| Production and rollback Compose commands | Pending reconciliation with the live project, ordered overlays, `gateway-production` and protected env file. The example commands below are held for this topology. |
+| Fresh off-host backup and restore | Blocked. Production points to `vlyntro-phase5-lab-backup` on the same VPS. There is no configured secondary or `/root/stage.env`. The latest controller point was recorded at 01:00:50 UTC on Dec 4 and is unverified. |
+| Staging restore and safe rollback | Pending an off-host restore. The staging script validates the installed rollback image and rehearses legacy controller startup with all networking disabled. |
+| Production and rollback Compose commands | `switch.sh` uses the live project, protected env file, ordered Compose files, and exactly four services. Run its read-only configuration check before asking for approval. |
 | Staging Access | Owner confirmation pending for a separate hostname and AUD if using the signed-in staging walk-through. |
 | Owner promotion approval | Pending successful backup, staging and rollback gates. |
 
@@ -37,7 +37,7 @@ gateway, tunnel and hostname are never named.
 ```bash
 sudo -i                                  # on vlyntro-core-01, with the escrowed DR files in a root-only directory
 set -a; . /root/stage.env; set +a        # CANDIDATE_IMAGE, PRODUCTION_IMAGE, DR_DIR and the staging Access values
-ops/rollout/stage.sh restore             # expect "journal chain verified" and "controller identity restored"
+ops/rollout/stage.sh restore             # uses the verified off-host RESTORE_SNAPSHOT
 ops/rollout/stage.sh up
 ops/rollout/stage.sh check
 ```
@@ -56,18 +56,15 @@ dashboard refused an anonymous request with 401.
 7. `stage.sh check` passes, including *production containers unchanged*.
 8. `probe.sh` before and after shows the same production CRM containers, images and states.
 
-## 4. Promote and roll back
+## 4. Rehearse, promote and roll back
 
-Only after every gate above passes and the owner approves the promotion:
+Run `ops/rollout/stage.sh rollback` after candidate staging passes. It shuts down staging and starts the exact installed
+rollback image against the migrated copy. The legacy launcher uses the image's real fleet controller initialization and
+Unix request handler, without starting a worker or agent listener. The rehearsal is isolated with `--network none`, an
+in-container Unix socket, a read-only root filesystem, and only the staging state volume. It verifies the controller
+journal and identity and checks that production containers stayed unchanged. Destroy the staging copy after the check.
 
-1. **Backups → Back up Deploy now** on production, and confirm it in the *Vlyntro Deploy itself* panel.
-2. Record the current `DEPLOY_IMAGE` from the protected `.env` (this is the rollback target).
-3. Set `DEPLOY_IMAGE` to the candidate digest and `DEPLOYED_AT` to the current UTC time, then
-   `docker compose -p vlyntro-deploy -f compose.fleet.yaml up -d dashboard controller gateway`.
-   The CRMs are separate Compose projects managed by the host agent and are not restarted.
-4. Confirm the footer version, agent reports within two minutes, and the acceptance list against production.
-5. Roll back by restoring the recorded digest and repeating step 3. The PR #11 and Phase 6.2 schema additions are
-   new tables only (no `user_version` change), so an earlier image opens the same database. A candidate that bumps
-   `user_version` (for example PR #10's v9) needs a restore of the step 1 backup instead.
-
-Finish with `stage.sh destroy`: the staging copy holds the controller identity and must not outlive acceptance.
+Use `ops/rollout/switch.sh check`, then request owner approval. `switch.sh promote` switches only the dashboard,
+controller and both gateways through the four-file production project. The tunnel and CRM services remain outside that
+command. Use `switch.sh rollback` with the checksummed pair if post-promotion checks fail. See
+[HANDOFF.md](../../HANDOFF.md) for the 15-minute acceptance window and recovery procedure.

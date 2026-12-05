@@ -47,5 +47,102 @@ jobs:
             grep -Eq "^sha256:[a-f0-9]{64} linux/amd64 $REVISION$" "${component,,}.identity"
             docker save "$tag" | gzip -1 > "${component,,}.tar.gz"
           done
-          sha256sum ./*.tar.gz ./*.identity > SHA256SUMS
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import tarfile
+          import tempfile
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          ACCEPT = ', '.join((
+              'application/vnd.oci.image.index.v1+json',
+              'application/vnd.oci.image.manifest.v1+json',
+              'application/vnd.docker.distribution.manifest.list.v2+json',
+              'application/vnd.docker.distribution.manifest.v2+json',
+          ))
+
+          class SecureRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if urlsplit(newurl).scheme != 'https':
+                      raise ValueError('Refusing a non-HTTPS registry redirect')
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          opener = build_opener(SecureRedirect())
+          actor = os.environ['GITHUB_ACTOR']
+          revision = os.environ['REVISION']
+          credential = base64.b64encode(f'{actor}:{os.environ["GHCR_TOKEN"]}'.encode()).decode()
+
+
+          def request(path, authorization, accept=None):
+              query = Request(f'https://ghcr.io{path}')
+              query.add_unredirected_header('Authorization', authorization)
+              if accept:
+                  query.add_header('Accept', accept)
+              return opener.open(query, timeout=60)
+
+
+          def export(component):
+              reference = os.environ[component]
+              repository, digest = reference.removeprefix('ghcr.io/').split('@', 1)
+              parameters = urlencode({'service': 'ghcr.io', 'scope': f'repository:{repository}:pull'})
+              with request('/token?' + parameters, 'Basic ' + credential) as response:
+                  token = json.load(response)['token']
+              published = Path(component.lower() + '.oci.tar')
+              with tempfile.TemporaryDirectory(dir='.') as tmp:
+                  layout = Path(tmp)
+                  storage = layout / 'blobs' / 'sha256'
+                  storage.mkdir(parents=True)
+
+                  def download(descriptor, kind):
+                      digest = descriptor['digest']
+                      if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
+                          raise ValueError('Unexpected descriptor digest')
+                      path = storage / digest[7:]
+                      if not path.is_file():
+                          with request(f'/v2/{repository}/{kind}/{digest}', f'Bearer {token}',
+                                       ACCEPT if kind == 'manifests' else None) as response, path.open('wb') as output:
+                              shutil.copyfileobj(response, output, length=1024 * 1024)
+                      with path.open('rb') as source:
+                          assert hashlib.file_digest(source, 'sha256').hexdigest() == digest[7:]
+                      assert path.stat().st_size == descriptor.get('size', path.stat().st_size)
+                      return path
+
+                  root = download({'digest': digest}, 'manifests')
+                  index = json.loads(root.read_bytes())
+                  platforms = []
+                  for descriptor in index['manifests']:
+                      manifest = json.loads(download(descriptor, 'manifests').read_bytes())
+                      config = json.loads(download(manifest['config'], 'blobs').read_bytes())
+                      for layer in manifest['layers']:
+                          download(layer, 'blobs')
+                      if descriptor.get('platform') == {'architecture': 'amd64', 'os': 'linux'}:
+                          assert config['os'] == 'linux' and config['architecture'] == 'amd64'
+                          assert config['config']['Labels']['org.opencontainers.image.revision'] == revision
+                          expected = Path(component.lower() + '.identity').read_text().split()[0]
+                          assert manifest['config']['digest'] == expected
+                          platforms.append(descriptor['digest'])
+                  assert len(platforms) == 1
+
+                  (layout / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}\n')
+                  (layout / 'index.json').write_text(json.dumps({'schemaVersion': 2, 'manifests': [{
+                      'mediaType': index['mediaType'], 'digest': digest, 'size': root.stat().st_size,
+                      'annotations': {'io.containerd.image.name': reference, 'org.opencontainers.image.ref.name': reference},
+                  }]}) + '\n')
+                  staged = layout / 'complete.tar'
+                  with tarfile.open(staged, 'w') as archive:
+                      for name in ('oci-layout', 'index.json', 'blobs'):
+                          archive.add(layout / name, arcname=name)
+                  staged.replace(published)
+              print(f'Verified portable OCI archive for {reference}')
+
+          for component in ('DEPLOY', 'BACKUP'):
+              export(component)
+          PY
+          sha256sum ./*.tar.gz ./*.oci.tar ./*.identity > SHA256SUMS
           cat SHA256SUMS

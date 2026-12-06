@@ -92,7 +92,7 @@ Expect `PASS journal chain verified` and `PASS controller identity restored and 
 `PRODUCTION_REVISION`, `RESTORE_SNAPSHOT`, and `DR_DIR`. Use a root-owned mode 0700 `DR_DIR` with escrowed
 `repository` and `password` files (mode 0600 or 0400). It also sets `ACCESS_TEAM`, `STAGE_ACCESS_AUDIENCE`,
 `ACCESS_VIEWERS`, `ACCESS_OPERATORS`, `STAGE_ORIGIN`, `STAGE_CSRF_SECRET` and, for a separate staging tunnel,
-`STAGE_TUNNEL_TOKEN_FILE`. The restore passes credentials over stdin to the unprivileged container and verifies
+`STAGE_TUNNEL_TOKEN_FILE`. When the off-host repository is a tailnet name (TITAN), set `STAGE_RESTORE_NETWORK` to a non-internal user-defined bridge network such as `vlyntro-backup-egress`: Docker's default `bridge` cannot resolve MagicDNS names. The restore passes credentials over stdin to the unprivileged container and verifies
 its restored controller identity against the live public key.
 
 ### 3. Put the candidate files and image on the server

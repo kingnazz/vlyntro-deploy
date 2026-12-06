@@ -29,6 +29,26 @@ check_image "$1" "$2" "$3"
     def metadata(self, ref, image_id=IMAGE_ID, platform='linux/amd64', revision=REVISION):
         return f'{image_id}|{platform}|{revision}|{ref}'
 
+    def network(self, value, inspect='bridge false'):
+        env = {'PATH': '/usr/bin:/bin'} | ({'STAGE_RESTORE_NETWORK': value} if value is not None else {})
+        return subprocess.run(['bash', '-c', '''
+source ops/rollout/common.sh
+docker() { [[ $1 == network ]] || exit 9; [[ -n $INSPECT ]] && printf '%s\n' "$INSPECT"; }
+restore_network
+'''], cwd=ROOT, text=True, capture_output=True, env=env | {'INSPECT': inspect})
+
+    def test_restore_network_defaults_to_bridge_and_accepts_a_named_bridge(self):
+        self.assertEqual(self.network(None).stdout.strip(), 'bridge')
+        self.assertEqual(self.network('vlyntro-backup-egress').stdout.strip(), 'vlyntro-backup-egress')
+
+    def test_restore_network_refuses_host_none_internal_missing_or_malformed(self):
+        for value, inspect in (('host', 'host false'), ('none', 'null false'), ('lab', 'bridge true'), ('gone', ''),
+                               ('bad name', 'bridge false'), ('-x', 'bridge false')):
+            with self.subTest(value=value):
+                result = self.network(value, inspect)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('STAGE_RESTORE_NETWORK', result.stderr)
+
     def test_local_config_digest_is_accepted_only_for_rollback(self):
         result = self.check('rollback', LOCAL, self.metadata(LOCAL))
         self.assertEqual((result.returncode, result.stdout.strip()), (0, IMAGE_ID))

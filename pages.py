@@ -57,6 +57,30 @@ OK_MESSAGES = {
     'updating': 'Started. A recovery point is taken first; the result appears under History.',
     'archiving': 'Archiving. The application stops and shows a paused notice; its data is kept.',
 }
+# Navigation icons: 24-unit strokes drawn inline (the CSP allows no image or font icons from elsewhere).
+_ICON_PATHS = {
+    '/': '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/>'
+         '<rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+    '/servers': '<rect x="3.5" y="4" width="17" height="6.5" rx="1.5"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.5"/>'
+                '<path d="M7.5 7.25h.01M7.5 16.75h.01"/>',
+    '/applications': '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9h17M7 6.75h.01M9.5 6.75h.01"/>',
+    '/customers': '<circle cx="9" cy="8.5" r="3.25"/><path d="M3.5 19.5c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/>'
+                  '<path d="M15.5 5.6a3.25 3.25 0 0 1 0 5.8M17 14.7c2 .6 3.2 2.2 3.5 4.8"/>',
+    '/deployments': '<path d="M12 15.5V4.5M7.5 9 12 4.5 16.5 9"/><path d="M4.5 14.5v3a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3"/>',
+    '/backups': '<ellipse cx="12" cy="6" rx="7.5" ry="2.5"/><path d="M4.5 6v6c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5V6"/>'
+                '<path d="M4.5 12v6c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5v-6"/>',
+    '/activity': '<path d="M3.5 12h3.5l2.5-6.5 5 13 2.5-6.5h3.5"/>',
+    '/settings': '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+    '/more': '<path d="M4.5 7h15M4.5 12h15M4.5 17h15"/>',
+}
+
+
+def icon(href):
+    """A decorative navigation icon; the link's text names it."""
+    return ('<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" '
+            f'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">{_ICON_PATHS.get(href, "")}</svg>')
+
+
 IDENT = ' autocapitalize="none" autocorrect="off" spellcheck="false"'
 _ids = itertools.count(1)
 
@@ -170,9 +194,10 @@ def journey(stage, compact=False):
 
 def layout(title, active, body, notice='', identity='', mode='read-only', refresh=False):
     active = SECTION.get(active, active)
-    nav = ''.join(f'<a href="{href}"{" aria-current=page" if href == active else ""}>{esc(label)}</a>' for label, href in NAV)
+    # The label comes first in the markup; CSS draws the icon before it.
+    nav = ''.join(f'<a href="{href}"{" aria-current=page" if href == active else ""}>{esc(label)}{icon(href)}</a>' for label, href in NAV)
     tabs = ''.join(f'<a href="{href}"{" aria-current=page" if href == active or (href == "/more" and active not in [h for _, h in TABS]) else ""}>'
-                   f'<span class="tab-icon tab-{esc(href.strip("/") or "overview")}" aria-hidden="true"></span>{esc(label)}</a>' for label, href in TABS)
+                   f'<span class="tab-icon tab-{esc(href.strip("/") or "overview")}" aria-hidden="true">{icon(href)}</span>{esc(label)}</a>' for label, href in TABS)
     failed = notice.startswith('!')
     banner = (f'<div class="notice {"notice-error" if failed else "notice-ok"}" role="{"alert" if failed else "status"}">{esc(notice.lstrip("!"))}</div>'
               if notice else '')

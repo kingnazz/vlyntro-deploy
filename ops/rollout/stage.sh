@@ -90,6 +90,7 @@ flock -n 9 || die 'another staging operation is running'
 case $1 in
   restore)
     image=$(rollback_image)
+    network=$(restore_network) || exit 1
     [[ ${RESTORE_SNAPSHOT:-} =~ ^([a-f0-9]{8}|[a-f0-9]{64})$ ]] || die 'set the verified off-host snapshot ID'
     [[ -d ${DR_DIR:-} && ! -L $DR_DIR && $(stat -c '%u:%a' "$DR_DIR") == 0:700 ]] ||
       die 'DR_DIR must be a root-owned 0700 directory'
@@ -107,8 +108,8 @@ case $1 in
     docker volume create --label "com.docker.compose.project=$project" --label com.docker.compose.volume=controller-state \
       "$state_volume" >/dev/null
     if ! { cat -- "$DR_DIR/repository" && printf '\0' && cat -- "$DR_DIR/password"; } |
-      docker run --rm -i --pull never --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-        --memory 512m --cpus 1 --pids-limit 128 --mount "type=volume,source=$state_volume,target=/state" "$image" \
+      docker run --rm -i --pull never --network "$network" --read-only --tmpfs /tmp --cap-drop ALL \
+        --security-opt no-new-privileges --memory 512m --cpus 1 --pids-limit 128 --mount "type=volume,source=$state_volume,target=/state" "$image" \
         python -c "$(cat ops/rollout/restore_stage.py)" "$RESTORE_SNAPSHOT" "$identity"; then
       docker volume rm "$state_volume" >/dev/null
       die 'the off-host restore gate failed'

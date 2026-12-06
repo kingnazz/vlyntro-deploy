@@ -30,6 +30,17 @@ check_image() {
   printf '%s\n' "$id"
 }
 
+restore_network() {
+  # The off-host repository may be a tailnet name that Docker's default bridge cannot resolve; a user-defined
+  # network uses Docker's embedded DNS, which forwards to the host resolver.
+  local network=${STAGE_RESTORE_NETWORK:-bridge}
+  [[ $network =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ && $network != host && $network != none ]] ||
+    die 'STAGE_RESTORE_NETWORK must name a Docker bridge network'
+  [[ $(docker network inspect --format '{{.Driver}} {{.Internal}}' "$network") == 'bridge false' ]] ||
+    die 'STAGE_RESTORE_NETWORK must be an existing non-internal bridge network'
+  printf '%s\n' "$network"
+}
+
 check_live_image() {
   local ref=$1 id=$2 service row
   for service in "${production_services[@]}"; do

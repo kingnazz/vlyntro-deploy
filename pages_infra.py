@@ -214,7 +214,7 @@ def purchase(row, provisions_data, token, operator, providers_data=None):
 
 # Server detail additions ----------------------------------------------------------------
 
-def server_management(item, customers, providers_data, token, operator):
+def server_management(item, customers, providers_data, token, operator, back=None):
     """Ownership, cost, provider link, maintenance and power for one server."""
     if not item:
         return ''
@@ -228,7 +228,7 @@ def server_management(item, customers, providers_data, token, operator):
                    if item['maintenance'] else '')
     if not operator:
         return f'<section class="panel" id="manage"><h2>Ownership and cost</h2>{maintenance}<dl class="facts">{dl}</dl></section>'
-    back = f'/servers/{item["host"]}'
+    back = back or f'/servers/{item["host"]}'
     edit = form('server-profile', token, {'host': item['host']},
                 '<div class="grid-2">' + select('Owner', 'owner', [('vlyntro', 'Vlyntro'), ('customer', 'Customer')], item['owner'])
                 + select('Customer', 'customer', customer_options(customers), item['customer']) + '</div>'
@@ -330,7 +330,7 @@ def economics_summary(infrastructure):
     return f'<section class="band"><h2>Monthly hosting</h2><div class="figures">{cells}</div><p class="muted">Estimates: shared servers are split evenly between the customers on them.</p></section>'
 
 
-def customer_hosting(infrastructure, customer_id, token, operator):
+def customer_hosting(infrastructure, customer_id, token, operator, back=None):
     entry = next((item for item in (infrastructure.get('economics') or {}).get('customers', []) if item['id'] == customer_id), None)
     if not operator or entry is None:
         return ''
@@ -347,7 +347,7 @@ def customer_hosting(infrastructure, customer_id, token, operator):
                 '<div class="grid-2">' + field('Monthly revenue', 'monthly_revenue', entry['revenue'], attrs='inputmode="decimal"')
                 + field('Currency', 'currency', entry['currency'] or 'USD', ident=True, attrs='maxlength="3"') + '</div>'
                 + field('Renewal date', 'renewal', entry['renewal'], 'date') + f'<div class="actions">{button("Save", "secondary")}</div>',
-                f'/customers/{customer_id}', 'stack')
+                back or f'/customers/{customer_id}', 'stack')
     dedicated = any(item['dedicated'] for item in entry['servers'])
     move = ('' if dedicated or entry['stage'] not in ('won', 'paid', 'onboarding', 'live') else
             f'<p>Ready for a dedicated server? <a class="text-link" href="/servers/new/buy?customer={esc(customer_id)}">Buy one for this customer</a>, '

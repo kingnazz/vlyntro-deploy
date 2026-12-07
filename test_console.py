@@ -206,7 +206,8 @@ class ConsoleTests(unittest.TestCase):
         server = self.fetch('/servers/northwind-prod')[1]
         self.assertIn('Review bootstrap', server)
         self.assertNotIn('Fetch host key', server)
-        self.assertIn('Ownership and cost', server)
+        self.assertNotIn('Ownership and cost', server)
+        self.assertIn('Ownership and cost', self.fetch('/servers/northwind-prod/settings')[1])
 
     def test_navigation_has_the_eight_sections(self):
         body = self.fetch('/')[1]
@@ -215,6 +216,57 @@ class ConsoleTests(unittest.TestCase):
                          [part.split('>', 1)[1].split('<', 1)[0] for part in rail.split('<a ')[1:]])
         self.assertIn('href="/activity" aria-current=page', self.fetch('/audit')[1])
         self.assertIn('href="/servers" aria-current=page', self.fetch('/resources')[1])
+
+    def test_detail_pages_have_real_tabs_breadcrumbs_and_search(self):
+        for path, current in (('/servers/vlyntro-core-01', 'Overview'), ('/servers/vlyntro-core-01/metrics', 'Metrics'),
+                              ('/servers/vlyntro-core-01/settings', 'Settings')):
+            for email in (OP, VIEW):
+                with self.subTest(path, email=email):
+                    status, body, _ = self.fetch(path, email)
+                    self.assertEqual(status, 200)
+                    tabs = body.split('<nav class="tabbar"', 1)[1].split('</nav>', 1)[0]
+                    self.assertIn(f'aria-current=page>{current}</a>', tabs)
+                    self.assertIn('<nav class="breadcrumbs" aria-label="Breadcrumb">', body)
+        for path in ('/servers/vlyntro-core-01/overview', '/servers/vlyntro-core-01/nope', '/servers/vlyntro-core-01/settings/x'):
+            with self.subTest(path):
+                self.assertEqual(self.fetch(path)[0], 404)
+        settings = self.fetch('/servers/vlyntro-core-01/settings')[1]
+        self.assertIn('action="/control/server-maintenance"', settings)
+        self.assertIn('name="back" value="/servers/vlyntro-core-01/settings"', settings)
+        self.assertNotIn('action="/control/server-maintenance"', self.fetch('/servers/vlyntro-core-01')[1])
+        self.assertNotIn('action="/control/server-maintenance"', self.fetch('/servers/vlyntro-core-01/settings', VIEW)[1])
+        status, _, headers = self.fetch('/control/server-maintenance', data={
+            'csrf': self.csrf(), 'back': '/servers/vlyntro-core-01/settings', 'host': 'vlyntro-core-01', 'state': 'on', 'reason': 'Disk swap'})
+        self.assertEqual((303, '/servers/vlyntro-core-01/settings?ok=saved'), (status, headers['Location']))
+        status, _, headers = self.fetch('/control/server-maintenance', data={
+            'csrf': self.csrf(), 'back': '/servers/other-host/settings', 'host': 'vlyntro-core-01', 'state': 'off'})
+        self.assertEqual((303, '/servers/vlyntro-core-01?ok=saved'), (status, headers['Location']))
+        status, _, headers = self.fetch('/control/customer-create', data={'csrf': self.csrf(), 'back': '/customers', 'company': 'Northwind Glass'})
+        customer = headers['Location'].split('/')[2].split('?')[0]
+        for tab in ('', '/activity', '/settings'):
+            with self.subTest(tab):
+                self.assertEqual(self.fetch(f'/customers/{customer}{tab}')[0], 200)
+        self.assertEqual(self.fetch(f'/customers/{customer}/billing')[0], 404)
+        found = self.fetch('/search?q=northwind')[1]
+        self.assertIn(f'href="/customers/{customer}"', found)
+        self.assertIn('value="northwind"', found)
+        self.assertIn('href="/servers/vlyntro-core-01"', self.fetch('/search?q=CORE-01', VIEW)[1])
+        status, body, _ = self.fetch('/search?q=%3Cscript%3Ex%3C%2Fscript%3E')
+        self.assertEqual(status, 200)
+        self.assertNotIn('<script>x', body)
+        self.assertIn('Nothing found', body)
+        self.assertEqual(self.fetch('/search')[0], 200)
+
+    def test_row_menus_offer_actions_by_role(self):
+        servers = self.fetch('/servers')[1]
+        self.assertIn('<details class="row-menu"><summary><span class="sr-only">Actions for', servers)
+        self.assertIn('href="/servers/vlyntro-core-01/settings"', servers)
+        import pages
+        row = {'server': 'alpha-vps', 'project': 'crm-alpha'}
+        self.assertIn('action="/control/backup-now"', pages.backup_menu(row, 'Alpha', 'csrf', True))
+        viewer = pages.backup_menu(row, 'Alpha', 'csrf', False)
+        self.assertNotIn('/control/', viewer)
+        self.assertNotIn('<li></li>', viewer)
 
     def test_server_ids_used_by_routes_are_reserved(self):
         for host in ('new', 'purchases'):

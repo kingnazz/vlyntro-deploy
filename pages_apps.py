@@ -1,6 +1,6 @@
 """Applications: the list, the deployment wizard and the management page. Server-rendered, no JavaScript."""
 from charts import esc
-from pages import button, check, empty, field, form, phrase_field, radios, select, status, when
+from pages import APP_TABS, button, check, empty, field, form, menu_link, phrase_field, pick, radios, row_menu, select, status, tab_bar, when
 
 CATEGORY = {'crm': 'CRM', 'website': 'Website', 'app': 'Application'}
 ENVIRONMENT = {'production': 'Production', 'demo': 'Demo', 'development': 'Development'}
@@ -25,11 +25,21 @@ def app_list(data, operator, other=''):
     apps = data.get('apps', [])
     labels = data.get('servers', {})
     action = '<div class="actions"><a class="button button-primary" href="/applications/new">Deploy an application</a></div>' if operator else ''
-    rows = ''.join(f'''<li class="app-row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app.get("name") or app["company"])}</strong>
-        <span>{esc(CATEGORY.get(app["category"], "Application"))} · {esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))}</span></a>
-        <span class="app-meta">{esc(domain(app) or "No domain")} · {esc(labels.get(app["server"], app["server"]))}</span>
-        <span class="app-state">{status(app["status"])}{health_word(app["health"])}</span></li>''' for app in apps)
-    listing = (f'<ul class="apps">{rows}</ul>' if rows else
+    def actions(app):
+        host = domain(app)
+        base = f'/applications/{app["id"]}'
+        return row_menu(app.get('name') or app['company'], [
+            menu_link('Open', base), menu_link('Visit site', f'https://{host}', True) if host else '',
+            menu_link('Settings', f'{base}/settings') if operator else '', menu_link('Activity', f'{base}/activity'),
+            menu_link('Server', f'/servers/{app["server"]}')])
+    rows = ''.join(f'''<tr><th scope="row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app.get("name") or app["company"])}</strong>
+        <span>{esc(app.get("project", ""))}</span></a></th>
+        <td>{esc(CATEGORY.get(app["category"], "Application"))}</td><td>{esc(KIND_WORDS.get(app["kind"], app["kind"].capitalize()))}</td>
+        <td class="cell-mono">{esc(domain(app) or "—")}</td><td>{esc(labels.get(app["server"], app["server"]))}</td>
+        <td><span class="app-state">{status(app["status"])}{health_word(app["health"])}</span></td><td class="cell-menu">{actions(app)}</td></tr>''' for app in apps)
+    listing = (f'<div class="table-card"><table class="resources"><thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Environment</th>'
+               f'<th scope="col">Domain</th><th scope="col">Server</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>'
+               f'<tbody>{rows}</tbody></table></div>' if rows else
                empty('Nothing deployed yet', 'Deploy a CRM, a website or an application from a package.',
                      '<a class="button button-primary" href="/applications/new">Deploy an application</a>' if operator else ''))
     others = (f'<details class="band"><summary>Everything running on your servers</summary><p>What each server reports, including software '
@@ -228,11 +238,13 @@ def steps_list(deployment):
     return f'<ol class="deploy-steps">{items}</ol>'
 
 
-def app_page(data, token, operator):
+def app_page(data, token, operator, tab=None):
+    """One application. tab picks Overview, Settings or Activity; None shows every section."""
     app = data['app']
     host = domain(app)
     name = app['project'].removeprefix('dev-') if data.get('repository') else app['company']
-    back = f'/applications/{app["id"]}'
+    base = f'/applications/{app["id"]}'
+    back = base
     running = next((item for item in data['deployments'] if item['kind'] == 'deploy' and item['status'] == 'running'), None)
     failed = next((item for item in data['deployments'][:1] if item['status'] in ('failed', 'needs review')), None)
     progress = ''
@@ -250,19 +262,26 @@ def app_page(data, token, operator):
              ('Backups', esc(f'Every {data["backups"]["every"] // 3600} h, last {when(data["backups"]["latest"])}') if data['backups']['every']
               else status('unprotected', 'Off') if app['kind'] == 'production' else 'Off')]
     dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
-    controls = ''
+    launch, controls = '', ''
     if operator and app['status'] in ('active', 'staged', 'suspended', 'archived'):
-        controls = management(data, token, back)
+        launch = go_live(data, token, back)
+        controls = management(data, token, f'{base}/settings' if tab else back)
+    if tab == 'settings' and not controls:
+        controls = empty('Nothing to change here', 'Operators can change settings, versions and the application’s state.')
     history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
                       f'<td>{status(STEP_TONES.get(item["status"], item["status"]), item["status"].capitalize())}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
                       for item in data['deployments'])
+    sections = [('overview', progress), ('overview', f'<dl class="facts facts-band">{dl}</dl>'),
+                ('overview', release_section(data, token, operator) if data.get('repository') else ''), ('overview', domains_section(data)),
+                ('overview', launch), ('settings', controls),
+                ('activity', f'''<section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>''')]
+    tabs = tab_bar(base, APP_TABS, tab) if tab else ''
     return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(name)}</h1>
-      <p class="lede">{esc(data["title"])} · {link}</p></section>{progress}
-      <dl class="facts facts-band">{dl}</dl>{release_section(data, token, operator) if data.get('repository') else ''}{domains_section(data)}{controls}
-      <section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>'''
+      <p class="lede">{esc(data["title"])} · {link}</p>{tabs}</section>{pick(sections, tab)}'''
 
 
-def management(data, token, back):
+def go_live(data, token, back):
+    """The step that takes a staged application live: on the Overview tab, where the operator looks first."""
     app = data['app']
     instance = {'instance': app['id']}
     blocks = []
@@ -273,10 +292,17 @@ def management(data, token, back):
     elif app['status'] == 'staged':
         missing = [item['label'] for item in data['secrets'] if item['required'] and not item['set']]
         blocks.append('<section class="panel panel-accent"><h2>Go live</h2>'
-                      + (f'<p>Set these first: {esc(", ".join(missing))}.</p>' if missing else
+                      + (f'<p>Set these first: {esc(", ".join(missing))}. <a class="text-link" href="{esc(back)}/settings">Open settings</a></p>' if missing else
                          '<p>Email, background jobs and webhooks start. A recovery point is taken first.</p>'
                          + form('app-go-live', token, instance, phrase_field(f'GO LIVE {app["project"]}', 'go live') + button('Go live'), back, 'stack'))
                       + '</section>')
+    return ''.join(blocks)
+
+
+def management(data, token, back):
+    app = data['app']
+    instance = {'instance': app['id']}
+    blocks = []
     if data['secrets']:
         rows = ''.join(field(f'{item["label"]}{" (required)" if item["required"] else ""}', f'secret.{item["name"]}', '', 'password',
                              hint=('Set. Enter a new value to replace it.' if item['set'] else 'Not set'), ident=True, attrs='autocomplete="off"')

@@ -14,11 +14,11 @@ const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 
 const phone = await browser.newContext({ ...devices['iPhone 15'], extraHTTPHeaders: headers });
 const page = await desktop.newPage();
 await page.goto(base + '/customers');
-const customers = await page.$$eval('.customer-card > a', (links) => links.filter((link) => link.textContent.includes('Northwind')).map((link) => link.getAttribute('href')));
+const customers = await page.$$eval('.customer-card .card-head > a', (links) => links.filter((link) => link.textContent.includes('Northwind')).map((link) => link.getAttribute('href')));
 await page.goto(base + '/');
 const plan = await page.$eval('a[href^="/promotions/"]', (link) => link.getAttribute('href')).catch(() => null);
 const targets = [['overview', '/'], ['customers', '/customers'], ['customer', customers[0]], ['promotion', plan],
-  ['new-demo', '/customers/new-demo'], ['new-demo-form', '/customers/new-demo?template=vlyntro-crm'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'],
+  ['new-demo', '/customers/new-demo'], ['new-demo-form', '/customers/new-demo?template=vlyntro-crm'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'], ['server-settings', '/servers/vlyntro-core-01/settings'], ['search', '/search?q=crm'],
   ['onboarding', '/servers/harbor-vps'], ['resources', '/resources'], ['audit', '/audit'], ['backups', '/backups'],
   ['backup', '/backups/vlyntro-core-01/crm-pine-pixel'], ['backup-failing', '/backups/vlyntro-dev/vlyntro-crm']].filter(([, path]) => path);
 for (const [name, path] of targets) {

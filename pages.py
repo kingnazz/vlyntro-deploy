@@ -12,8 +12,14 @@ NAV = [('Overview', '/'), ('Servers', '/servers'), ('Applications', '/applicatio
        ('Deployments', '/deployments'), ('Backups', '/backups'), ('Activity', '/activity'), ('Settings', '/settings')]
 # Short labels: five tabs share a 320-pixel screen.
 TABS = [('Overview', '/'), ('Servers', '/servers'), ('Apps', '/applications'), ('Customers', '/customers'), ('More', '/more')]
+# Sidebar groups, by product area: the heading shown before each entry that starts a group. NAV keeps its order.
+NAV_GROUPS = {'/servers': 'Infrastructure', '/customers': 'Business', '/deployments': 'Operations', '/settings': 'Account'}
 # Pages without their own navigation entry are shown under the section they belong to.
 SECTION = {'/resources': '/servers', '/alerts': '/', '/audit': '/activity'}
+# Detail pages: one URL per tab. The first tab is the bare path.
+SERVER_TABS = [('overview', 'Overview'), ('metrics', 'Metrics'), ('settings', 'Settings')]
+APP_TABS = [('overview', 'Overview'), ('settings', 'Settings'), ('activity', 'Activity')]
+CUSTOMER_TABS = [('overview', 'Overview'), ('activity', 'Activity'), ('settings', 'Settings')]
 JOURNEY = [('prospect', 'Prospect'), ('demo', 'Demo'), ('proposal', 'Proposal'), ('won', 'Won'), ('paid', 'Paid'),
            ('onboarding', 'Onboarding'), ('live', 'Live')]
 TONES = {
@@ -72,13 +78,44 @@ _ICON_PATHS = {
     '/activity': '<path d="M3.5 12h3.5l2.5-6.5 5 13 2.5-6.5h3.5"/>',
     '/settings': '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
     '/more': '<path d="M4.5 7h15M4.5 12h15M4.5 17h15"/>',
+    'search': '<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/>',
+    'menu': '<path d="M6 12h.01M12 12h.01M18 12h.01"/>',
 }
 
 
 def icon(href):
     """A decorative navigation icon; the link's text names it."""
-    return ('<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" '
+    width = '2.6' if href == 'menu' else '1.7'
+    return (f'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="{width}" '
             f'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">{_ICON_PATHS.get(href, "")}</svg>')
+
+
+def tab_bar(base, tabs, current):
+    """Links to a detail page's tabs. Each tab is its own URL, so forms on a tab return to it."""
+    links = ''.join(f'<a href="{esc(base)}{"" if key == "overview" else "/" + key}"{" aria-current=page" if key == current else ""}>{esc(label)}</a>'
+                    for key, label in tabs)
+    return f'<nav class="tabbar" aria-label="Page sections">{links}</nav>'
+
+
+def pick(sections, tab):
+    """The sections of one tab, or of every tab when tab is None (one long page)."""
+    if tab is None:
+        return ''.join(html for key, html in sections)
+    return ''.join(html for key, html in sections if key == tab)
+
+
+def row_menu(label, items):
+    """A row's quick actions without JavaScript: links, or one-click forms that need no confirmation."""
+    items = [item for item in items if item]
+    if not items:
+        return ''
+    entries = ''.join(f'<li>{item}</li>' for item in items)
+    return (f'<details class="row-menu"><summary><span class="sr-only">Actions for {esc(label)}</span>{icon("menu")}</summary>'
+            f'<ul class="row-menu-list">{entries}</ul></details>')
+
+
+def menu_link(label, href, external=False):
+    return f'<a href="{esc(href)}"{" rel=noopener" if external else ""}>{esc(label)}</a>'
 
 
 IDENT = ' autocapitalize="none" autocorrect="off" spellcheck="false"'
@@ -192,10 +229,22 @@ def journey(stage, compact=False):
     return f'<ol class="journey{" journey-compact" if compact else ""}" aria-label="Customer journey">{"".join(items)}</ol>{line}{off}'
 
 
-def layout(title, active, body, notice='', identity='', mode='read-only', refresh=False):
+def layout(title, active, body, notice='', identity='', mode='read-only', refresh=False, crumbs=None, search=''):
+    """crumbs: [(label, href or None)] for the top bar; by default the section, then the title."""
     active = SECTION.get(active, active)
     # The label comes first in the markup; CSS draws the icon before it.
-    nav = ''.join(f'<a href="{href}"{" aria-current=page" if href == active else ""}>{esc(label)}{icon(href)}</a>' for label, href in NAV)
+    nav = ''.join((f'<span class="nav-group">{esc(NAV_GROUPS[href])}</span>' if href in NAV_GROUPS else '')
+                  + f'<a href="{href}"{" aria-current=page" if href == active else ""}>{esc(label)}{icon(href)}</a>' for label, href in NAV)
+    # Breadcrumbs: the section, then the page, then the tab. The last one is where you are.
+    section = next((label for label, href in NAV if href == active), None)
+    if crumbs is None:
+        crumbs = ([(section, active)] if section and section != title else []) + [(title, None)]
+    trail = ''.join('<li>' + (f'<a href="{esc(href)}">{esc(label)}</a>' if href else f'<span aria-current="page">{esc(label)}</span>') + '</li>'
+                    for label, href in crumbs)
+    topbar = (f'<div class="topbar"><nav class="breadcrumbs" aria-label="Breadcrumb"><ol>{trail}</ol></nav>'
+              f'<form class="search" role="search" method="get" action="/search">{icon("search")}<label class="sr-only" for="site-search">Search</label>'
+              f'<input id="site-search" type="search" name="q" value="{esc(search)}" maxlength="80" autocomplete="off" '
+              f'placeholder="Search servers, applications, customers"{IDENT}></form></div>')
     tabs = ''.join(f'<a href="{href}"{" aria-current=page" if href == active or (href == "/more" and active not in [h for _, h in TABS]) else ""}>'
                    f'<span class="tab-icon tab-{esc(href.strip("/") or "overview")}" aria-hidden="true">{icon(href)}</span>{esc(label)}</a>' for label, href in TABS)
     failed = notice.startswith('!')
@@ -224,7 +273,7 @@ def layout(title, active, body, notice='', identity='', mode='read-only', refres
 <header class="rail"><a class="brand" href="/"><img src="/brand.svg" width="34" height="34" alt="">
 <span class="brand-name">vlyntro<span aria-hidden="true">.</span><strong>Deploy</strong></span></a>
 <nav class="rail-nav" aria-label="Sections">{nav}</nav>{who}</header>
-<main id="main" class="page">{banner}{body}{release}</main>
+<div class="workspace">{topbar}<main id="main" class="page">{banner}{body}{release}</main></div>
 <nav class="tabs" aria-label="Sections">{tabs}</nav></body></html>'''
 
 
@@ -366,7 +415,9 @@ def server_rows(servers, level=2):
         rows.append(f'''<li class="server-row"><a class="server-name" href="/servers/{esc(row["host"])}"><strong>{esc(row["label"])}</strong>
           <span>{esc(place or row["host"])}</span></a>{status(row["presence"])}
           <div class="server-meters">{meters or '<p class="muted">Waiting for the first report.</p>'}</div>
-          <div class="server-trend">{charts.sparkline(row.get("cpu", []), f'{row["label"]} CPU')}<span class="muted">CPU, 24 h</span></div></li>''')
+          <div class="server-trend">{charts.sparkline(row.get("cpu", []), f'{row["label"]} CPU')}<span class="muted">CPU, 24 h</span></div>
+          {row_menu(row["label"], [menu_link("Open", f'/servers/{row["host"]}'), menu_link("Metrics", f'/servers/{row["host"]}/metrics'),
+                                   menu_link("Settings", f'/servers/{row["host"]}/settings')])}</li>''')
     return f'<ul class="servers">{"".join(rows)}</ul>'
 
 
@@ -397,8 +448,10 @@ def customers(data):
         members = [row for row in people if row['stage'] == key]
         if not members and key in ('lost', 'churned', 'paused'):
             continue
-        cards = ''.join(f'''<li class="customer-card"><a href="/customers/{esc(row["id"])}"><strong>{esc(row["company"])}</strong>
-            <span>{esc(row["contact"] or row["email"] or "No contact yet")}</span></a>
+        cards = ''.join(f'''<li class="customer-card"><div class="card-head"><a href="/customers/{esc(row["id"])}"><strong>{esc(row["company"])}</strong>
+            <span>{esc(row["contact"] or row["email"] or "No contact yet")}</span></a>{row_menu(row["company"], [
+                menu_link("Open", f'/customers/{row["id"]}'), menu_link("Activity", f'/customers/{row["id"]}/activity'),
+                menu_link("Create a demo", f'/customers/new-demo?customer={row["id"]}')])}</div>
             <ul class="instances">{"".join(instance_line(item, False) for item in row["instances"][:2])}</ul></li>''' for row in members)
         columns.append(f'''<section class="stage-column" id="stage-{key}" aria-labelledby="stage-{key}-h">
           <h2 id="stage-{key}-h">{esc(label)} <span class="count">{len(members)}</span></h2>
@@ -474,9 +527,11 @@ def new_demo(data, token, chosen='', template_name='', values=None):
             + form('demo-create', token, {'template': template_name, 'version': template['version']}, body, '/customers/new-demo', 'wizard'))
 
 
-def customer(data, token, operator, values=None):
+def customer(data, token, operator, values=None, tab=None, hosting=''):
+    """One customer. tab picks Overview, Activity or Settings (hosting joins Settings); None shows every section."""
     values = values or {}
     row = data['customer']
+    settings_back = f'/customers/{row["id"]}/settings' if tab else f'/customers/{row["id"]}'
     demos = [item for item in row['instances'] if item['kind'] == 'demo']
     production = [item for item in row['instances'] if item['kind'] == 'production']
     panels = []
@@ -551,20 +606,26 @@ def customer(data, token, operator, values=None):
                        + form('promotion-start', token, {'instance': active_demo['id']}, controls, f'/customers/{row["id"]}', 'stack') + '</section>')
     stage_form = ''
     if operator:
-        stage_form = ('<details class="manual"><summary>Change stage manually</summary><p>Stages usually follow Vlyntro CRM events. '
+        stage_form = ('<section class="panel"><h2>Customer stage</h2><p>Stages usually follow Vlyntro CRM events. '
                       'A manual change needs a reason for the audit log.</p>'
                       + form('customer-stage', token, {'customer': row['id']},
                              '<div class="grid-2">' + select('Stage', 'stage', [(key, label) for key, label in JOURNEY] + [('lost', 'Lost'), ('paused', 'Paused')], values.get('stage', row['stage']))
                              + field('Reason', 'reason', values.get('reason', ''), required=True) + '</div>' + button('Update stage', 'secondary'),
-                             f'/customers/{row["id"]}', 'stack') + '</details>')
+                             settings_back, 'stack') + '</section>')
     history = ''.join(f'<li><span class="activity-what">{esc(item["event"].capitalize())}: {esc(item["action"])}'
                       f'{" — " + esc(item["detail"]) if item.get("detail") else ""}</span><span class="activity-when">{esc(when(item["at"]))}</span></li>'
                       for item in data.get('history', [])[:20])
     contact = ', '.join(filter(None, (row['contact'], row['email'])))
+    settings = stage_form + hosting
+    if tab == 'settings' and not settings:
+        settings = empty('Nothing to change here', 'Operators can change the stage and record revenue.')
+    sections = [('overview', f'''<div class="columns">{"".join(panels) or empty("No demo yet", "Create a branded demo for this customer.", f'<a class="button button-primary" href="/customers/new-demo?customer={esc(row["id"])}">Create a demo</a>')}{promote}</div>'''),
+                ('activity', f'<section class="band"><h2>History</h2><ul class="activity">{history or "<li>No history yet.</li>"}</ul></section>'),
+                ('settings', settings)]
+    tabs = tab_bar(f'/customers/{row["id"]}', CUSTOMER_TABS, tab) if tab else ''
     return f'''<section class="hero"><p class="crumb"><a href="/customers">Customers</a></p><h1>{esc(row["company"])}</h1>
-      <p class="lede">{esc(contact or "No contact recorded")}</p>{journey(row["stage"])}</section>
-      <div class="columns">{"".join(panels) or empty("No demo yet", "Create a branded demo for this customer.", f'<a class="button button-primary" href="/customers/new-demo?customer={esc(row["id"])}">Create a demo</a>')}{promote}</div>
-      <section class="band"><h2>History</h2><ul class="activity">{history or "<li>No history yet.</li>"}</ul>{stage_form}</section>'''
+      <p class="lede">{esc(contact or "No contact recorded")}</p>{journey(row["stage"]) if tab in (None, 'overview') else ''}{tabs}</section>
+      {pick(sections, tab)}'''
 
 
 def credentials(data, back):
@@ -738,7 +799,8 @@ def onboarding_panel(server, record, settings, fingerprint, token, operator):
     return f'<section class="panel panel-accent"><h2>Onboarding</h2><p>Controller fingerprint <code>{esc(fingerprint)}</code></p><ol class="steps">{"".join(steps)}</ol></section>'
 
 
-def server(detail, onboarding_data, token, operator):
+def server(detail, onboarding_data, token, operator, tab=None, manage=''):
+    """One server. tab picks Overview, Metrics or Settings (manage is the Settings content); None shows every section."""
     row, summary = detail['server'], detail.get('summary') or {}
     record = next((item for item in onboarding_data.get('onboarding', []) if item['server'] == row['host']), None)
     ranges = ''.join(f'<a href="?range={key}"{" aria-current=true" if detail.get("range") == key else ""}>{label}</a>'
@@ -776,10 +838,17 @@ def server(detail, onboarding_data, token, operator):
         <td>{sum(m.get("restart_count") or 0 for m in members)}</td></tr>''' for name, members in sorted(projects.items()))
     apps = f'''<section class="band"><h2>Applications</h2><div class="scroll"><table><thead><tr><th scope="col">Project</th><th scope="col">Running</th>
       <th scope="col">Memory</th><th scope="col">Isolation</th><th scope="col">Restarts</th></tr></thead><tbody>{rows}</tbody></table></div></section>''' if rows else ''
+    onboarding = (onboarding_panel(row, record, onboarding_data.get("settings", {}), onboarding_data.get("controller_fingerprint", ""), token, operator)
+                  if row["status"] != "enrolled" else "")
+    if tab == 'metrics' and not charts_html:
+        charts_html = empty('No metrics yet', 'Charts appear once the agent sends its first report.')
+    sections = [('overview', onboarding), ('overview', f'<section class="panel"><dl class="facts">{dl}</dl>{outlook}</section>'),
+                ('metrics', charts_html), ('overview', apps), ('settings', manage)]
+    if tab == 'settings' and not manage:
+        sections.append(('settings', empty('Nothing to set here', 'Ownership, cost and maintenance appear once the server is registered.')))
+    tabs = tab_bar(f'/servers/{row["host"]}', SERVER_TABS, tab) if tab else ''
     return f'''<section class="hero"><p class="crumb"><a href="/servers">Servers</a></p><h1>{esc(row["label"])}</h1>
-      <p class="lede">{esc(row.get("purpose") or row["host"])}</p></section>
-      {onboarding_panel(row, record, onboarding_data.get("settings", {}), onboarding_data.get("controller_fingerprint", ""), token, operator) if row["status"] != "enrolled" else ""}
-      <section class="panel"><dl class="facts">{dl}</dl>{outlook}</section>{charts_html}{apps}'''
+      <p class="lede">{esc(row.get("purpose") or row["host"])}</p>{tabs}</section>{pick(sections, tab)}'''
 
 
 def isolation_word(findings):
@@ -906,6 +975,14 @@ def restore_word(test):
     return status(test['status']) + f'<span class="cell-note">{esc(since(test["at"]))}</span>'
 
 
+def backup_menu(row, name, token, operator):
+    """Quick actions for one protected CRM. Backing up needs no confirmation; restores stay on the detail page."""
+    target = f'/backups/{row["server"]}/{row["project"]}'
+    now = (form('backup-now', token, {'server': row['server'], 'project': row['project']}, '<button class="menu-item">Back up now</button>',
+                '/backups', 'menu-form') if operator else '')
+    return row_menu(name, [menu_link('Open', target), now, menu_link('Server', f'/servers/{row["server"]}')])
+
+
 def backups(data, token, operator):
     if not data.get('configured'):
         action = '<a class="button button-primary" href="/settings#backups">Connect the backup server</a>' if operator else ''
@@ -957,7 +1034,7 @@ def backups(data, token, operator):
                    if state == 'failing' and policy.get('detail') else '')
         items.append(f'<li class="backup-row"><div class="backup-name"><a href="/backups/{esc(row["server"])}/{esc(row["project"])}">'
                      f'<strong>{esc(name)}</strong></a><span>{esc(row["project"])} on {esc(row["server"])}</span></div>{status(state)}'
-                     f'<dl class="backup-facts">{dl}</dl>{problem}</li>')
+                     f'<dl class="backup-facts">{dl}</dl>{problem}{backup_menu(row, name, token, operator)}</li>')
     protected = (f'<section class="band"><h2>Protected CRMs</h2><ul class="backups">{"".join(items)}</ul></section>' if items else '')
     unprotected = ''
     if data.get('unprotected'):
@@ -1186,6 +1263,45 @@ def settings(lifecycle_data, onboarding_data, token, operator):
       <h2>Server onboarding</h2><p>Controller fingerprint <code>{esc(onboarding_data.get("controller_fingerprint", ""))}</code></p>{onboarding_form}
       <h2>Vlyntro CRM events</h2><p>Vlyntro CRM sends signed events to <code>/v1/crm-events</code> on the agents hostname:
       <code>proposal.sent</code>, <code>proposal.accepted</code>, <code>invoice.paid</code>, <code>customer.lost</code>. The shared secret lives in the controller’s state directory.</p></details>'''
+
+
+def search(query, servers, apps, customers):
+    """Find servers, applications and customers by name, host, domain or contact. Plain substring match, case ignored."""
+    needle = ' '.join(query.split()).casefold()
+    hero = ('<section class="hero"><h1>Search</h1>'
+            + (f'<p class="lede">Results for “{esc(query)}”.</p>' if needle else
+               '<p class="lede">Find a server, an application or a customer by name, host, domain, address or contact.</p>') + '</section>')
+    if not needle:
+        return hero
+
+    def hit(*values):
+        return any(needle in str(value or '').casefold() for value in values)
+
+    groups = []
+    found = [row for row in servers if hit(row.get('host'), row.get('label'), row.get('provider'), row.get('location'),
+                                           row.get('address'), row.get('purpose'))]
+    if found:
+        groups.append(('Servers', ''.join(
+            f'<li><a href="/servers/{esc(row["host"])}"><strong>{esc(row["label"])}</strong>'
+            f'<span>{esc(", ".join(filter(None, (row["host"], row.get("provider"), row.get("location")))))}</span></a>{status(row["presence"])}</li>'
+            for row in found[:20])))
+    found = [app for app in apps if hit(app.get('name'), app.get('company'), app.get('project'), app.get('server'),
+                                        *(app.get('hostnames') or {}).values())]
+    if found:
+        groups.append(('Applications', ''.join(
+            f'<li><a href="/applications/{esc(app["id"])}"><strong>{esc(app.get("name") or app["company"])}</strong>'
+            f'<span>{esc(" · ".join(filter(None, (app.get("project"), next(iter((app.get("hostnames") or {}).values()), ""), app.get("server")))))}</span></a>'
+            f'{status(app["status"])}</li>' for app in found[:20])))
+    found = [row for row in customers if hit(row.get('company'), row.get('contact'), row.get('email'),
+                                             *(host for item in row.get('instances', []) for host in item['hostnames'].values()))]
+    if found:
+        groups.append(('Customers', ''.join(
+            f'<li><a href="/customers/{esc(row["id"])}"><strong>{esc(row["company"])}</strong>'
+            f'<span>{esc(", ".join(filter(None, (row.get("contact"), row.get("email")))) or "No contact yet")}</span></a>{status(row["stage"])}</li>'
+            for row in found[:20])))
+    if not groups:
+        return hero + empty('Nothing found', 'Try part of a name, a hostname, a domain or an email address.')
+    return hero + ''.join(f'<section class="band"><h2>{label}</h2><ul class="plain-list">{items}</ul></section>' for label, items in groups)
 
 
 def more():

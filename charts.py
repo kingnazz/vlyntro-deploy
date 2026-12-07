@@ -181,3 +181,30 @@ def segmented(parts, total, label):
                      for name, value, css in parts)
     return (f'<div class="segmented"><svg viewBox="0 0 600 8" preserveAspectRatio="none" role="img" aria-label="{esc(label)}">'
             f'<rect class="seg seg-rest" width="600" height="8" rx="4"/>{"".join(out)}</svg><ul class="legend">{legend}</ul></div>')
+
+
+def uptime_strip(days, label):
+    """Thirty days as bars: reporting all day, partly, not at all, or no data yet. Every bar carries its own words."""
+    import datetime
+    width, gap, height = 10, 3, 34
+    bars, counts = [], {'up': 0, 'partial': 0, 'down': 0}
+    for index, day in enumerate(days):
+        fraction = day['fraction']
+        state = 'none' if fraction is None else 'up' if fraction >= 0.995 else 'partial' if fraction >= 0.5 else 'down'
+        if state in counts:
+            counts[state] += 1
+        words = {'none': 'no data', 'up': 'reporting all day', 'partial': 'reporting part of the day',
+                 'down': 'mostly not reporting'}[state]
+        name = datetime.datetime.fromtimestamp(day['at'], datetime.timezone.utc).strftime('%-d %b')
+        share = '' if fraction is None else f' ({fraction * 100:.1f}%)'
+        bars.append(f'<rect class="day day-{state}" x="{index * (width + gap)}" y="0" width="{width}" height="{height}" rx="2">'
+                    f'<title>{esc(name)}: {esc(words)}{esc(share)}</title></rect>')
+    total = len(days) * (width + gap) - gap
+    parts = [f'{counts["up"]} full day{"s" if counts["up"] != 1 else ""}']
+    if counts['partial']:
+        parts.append(f'{counts["partial"]} partial')
+    if counts['down']:
+        parts.append(f'{counts["down"]} down')
+    summary = f'{label}, last 30 days: ' + ', '.join(parts)
+    return (f'<svg class="uptime" viewBox="0 0 {total} {height}" preserveAspectRatio="none" role="img" aria-label="{esc(summary)}">'
+            f'<title>{esc(summary)}</title>{"".join(bars)}</svg>')

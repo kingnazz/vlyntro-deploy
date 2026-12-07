@@ -6,6 +6,7 @@ confirmation, executed by an agent or by the controller itself).
 """
 import json
 import re
+import time
 
 import isolation
 from control import ControlError
@@ -84,8 +85,86 @@ def server_view(executor, actor, operator, request):
         snapshot = dict(snapshot or {})
         snapshot.pop('services', None)
     return {'server': row, 'snapshot': snapshot, 'policy': policy, 'telemetry_at': at, 'summary': summary,
+            'uptime': uptime(metrics, host, 'host', 'cpu'),
             'series': series, 'forecasts': forecasts, 'isolation': findings, 'jobs': jobs,
             'range': next((key for key, value in RANGES.items() if value == seconds), '24h')}
+
+
+USAGE_RANGES = ('24h', '7d', '30d')
+
+
+def uptime(metrics, server, scope, metric, now=None):
+    """Thirty days of reporting coverage and the overall share, from samples already stored."""
+    days = metrics.coverage(server, scope, metric, 30, now)
+    known = [fraction for _, fraction in days if fraction is not None]
+    return {'days': [{'at': at, 'fraction': fraction} for at, fraction in days],
+            'percent': round(sum(known) / len(known) * 100, 2) if known else None}
+
+
+def usage_range(request):
+    chosen = text(request, 'range', 4)
+    return chosen if chosen in USAGE_RANGES else '24h'
+
+
+def combine(groups, mode):
+    """Merge [(bucket, avg, peak)] lists from several servers: 'sum' adds them, 'mean' averages the servers reporting."""
+    merged = {}
+    for rows in groups:
+        for at, avg, peak in rows:
+            entry = merged.setdefault(at, [0.0, 0.0, 0])
+            entry[0] += avg
+            entry[1] += peak
+            entry[2] += 1
+    if mode == 'mean':
+        return [(at, avg / count, peak / count) for at, (avg, peak, count) in sorted(merged.items())]
+    return [(at, avg, peak) for at, (avg, peak, count) in sorted(merged.items())]
+
+
+def usage_view(executor, actor, operator, request):
+    """Fleet-wide resource use over 24 hours, 7 or 30 days, the busiest servers, 30-day uptime and success rates."""
+    chosen = usage_range(request)
+    seconds, now = RANGES[chosen], int(time.time())
+    metrics = executor.fleet.metrics
+    reporting = [row for row in executor.fleet.servers() if row['status'] == 'enrolled']
+    per = {row['host']: {name: metrics.query(row['host'], 'host', name, seconds, 96, now)
+                         for name in ('cpu', 'mem_used', 'disk_used', 'net_rx', 'net_tx')} for row in reporting}
+    capacity = {'memory_total': 0, 'disk_total': 0}
+    for row in reporting:
+        summary = host_summary(executor.fleet.snapshot(row['host'])[0])
+        for key in capacity:
+            capacity[key] += summary.get(key) or 0
+    series = {'cpu': combine([per[host]['cpu'] for host in per], 'mean')}
+    for name in ('mem_used', 'disk_used', 'net_rx', 'net_tx'):
+        series[name] = combine([per[host][name] for host in per], 'sum')
+
+    def mean(rows, index=1):
+        return sum(row[index] for row in rows) / len(rows) if rows else None
+    busiest = sorted(({'host': row['host'], 'label': row['label'], 'cpu': mean(per[row['host']]['cpu']),
+                       'cpu_peak': max((peak for _, _, peak in per[row['host']]['cpu']), default=None),
+                       'mem': mean(per[row['host']]['mem_used']), 'net_rx': mean(per[row['host']]['net_rx']),
+                       'net_tx': mean(per[row['host']]['net_tx'])} for row in reporting),
+                     key=lambda item: -(item['cpu'] or 0))
+    since = now - 30 * 86400
+    with executor.store.connection() as db:
+        deploys = dict(db.execute("SELECT status, count(*) FROM deployments WHERE created >= ? AND status IN ('succeeded','failed') "
+                                  'GROUP BY status', (since,)).fetchall())
+        saved = dict(db.execute("SELECT status, count(*) FROM jobs WHERE action='backup-offsite' AND updated >= ? "
+                                "AND status IN ('succeeded','failed') GROUP BY status", (since,)).fetchall())
+    return {'range': chosen, 'servers': len(reporting), 'series': series, 'capacity': capacity, 'busiest': busiest[:5],
+            'uptime': [{'host': row['host'], 'label': row['label'], **uptime(metrics, row['host'], 'host', 'cpu', now)}
+                       for row in reporting],
+            'rates': {'deploys': {'succeeded': deploys.get('succeeded', 0), 'failed': deploys.get('failed', 0)},
+                      'backups': {'succeeded': saved.get('succeeded', 0), 'failed': saved.get('failed', 0)}}}
+
+
+def app_usage_view(executor, actor, operator, request):
+    """One application's CPU and memory (all its containers together) and 30 days of running coverage."""
+    import lifecycle
+    row = lifecycle.instance_row(executor, text(request, 'instance', 16))
+    chosen = usage_range(request)
+    metrics, scope = executor.fleet.metrics, 'p:' + row['project']
+    series = {name: metrics.query(row['server'], scope, name, RANGES[chosen], 96) for name in ('cpu', 'mem')}
+    return {'range': chosen, 'series': series, 'uptime': uptime(metrics, row['server'], scope, 'cpu')}
 
 
 def issue_code(executor, actor, request):
@@ -157,7 +236,8 @@ def backups_view(executor, actor, operator, request):
 
 
 def install(executor, state_dir):
-    executor.views.update(fleet=fleet_view, server=server_view, job=job_view, audit=audit_view, backups=backups_view)
+    executor.views.update(fleet=fleet_view, server=server_view, job=job_view, audit=audit_view, backups=backups_view,
+                          usage=usage_view, **{'app-usage': app_usage_view})
     executor.operator_routes.update({'enroll-code': issue_code, 'remote-logs': remote_logs,
                                      'server-update': lambda executor, actor, request: executor.fleet.update(actor, request)})
     for action in REMOTE_COMPOSE:

@@ -12,7 +12,7 @@ SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'ne
           '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
           '/alerts': 'alerts', '/audit': 'activity', '/activity': 'activity', '/settings': 'settings', '/more': 'more',
           '/servers/new': 'add-server', '/servers/new/buy': 'buy-server', '/servers/new/existing': 'existing-server',
-          '/applications/new': 'new-app'}
+          '/applications/new': 'new-app', '/search': 'search'}
 # Fields never echoed back into a re-rendered form after an error.
 SECRET_FIELDS = ('confirmation', 'csrf', 'supply.')
 # route: (allowed exact fields, allowed field prefixes, maximum body bytes)
@@ -107,7 +107,27 @@ def page(handler, path, query, values=None):
     values are the fields of a form that just failed, so the page can show them again."""
     values = {key: value for key, value in (values or {}).items() if not key.startswith(SECRET_FIELDS)}
     found = _page(handler, path, query, values)
-    return found if found is None or len(found) == 4 else (*found, False)
+    return found if found is None or len(found) >= 4 else (*found, False)
+
+
+def usage_range(query):
+    """The ?range= of a usage chart: 24h, 7d or 30d."""
+    chosen = query.get('range', ['24h'])[0]
+    return chosen if chosen in ('24h', '7d', '30d') else '24h'
+
+
+def tab_of(parts, tabs):
+    """The tab named by a detail path's third part ('overview' for none), or None for an unknown tab."""
+    key = parts[2] if len(parts) == 3 else 'overview'
+    return key if key in dict(tabs) and (len(parts) == 2 or key != 'overview') else None
+
+
+def crumbs(section, label, base, tabs, tab):
+    """Breadcrumbs for a detail page: section, item, and the tab when it is not the first."""
+    names = dict(tabs)
+    if tab == 'overview':
+        return [section, (label, None)]
+    return [section, (label, base), (names[tab], None)]
 
 
 def _page(handler, path, query, values):
@@ -118,8 +138,10 @@ def _page(handler, path, query, values):
     if key == 'overview':
         infrastructure = view(handler, 'infrastructure')
         extra = pages_infra.attention_items(view(handler, 'provisions'), infrastructure, view(handler, 'providers')) if operator else []
+        usage = view(handler, 'usage', range=usage_range(query))
         return 'Overview', '/', pages.overview(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'),
-                                               view(handler, 'overview'), view(handler, 'backups'), extra, pages_infra.renewals_list(infrastructure))
+                                               view(handler, 'overview'), view(handler, 'backups'), extra, pages_infra.renewals_list(infrastructure),
+                                               usage)
     if key == 'customers':
         return 'Customers', '/customers', (pages.customers(view(handler, 'customers'))
                                            + (pages_infra.economics_summary(view(handler, 'infrastructure')) if operator else ''))
@@ -157,10 +179,18 @@ def _page(handler, path, query, values):
     if len(parts) == 3 and parts[:2] == ['applications', 'new'] and operator:
         data = view(handler, 'repository_review', review=parts[2])
         return 'Review GitHub release', '/applications', pages_apps.repository_confirm(data, token, values)
-    if len(parts) == 2 and parts[0] == 'applications':
+    if len(parts) in (2, 3) and parts[0] == 'applications' and parts[1] != 'new':
+        tab = tab_of(parts, pages.APP_TABS)
+        if tab is None:
+            return None
         data = view(handler, 'app', instance=parts[1])
+        if tab in ('overview', 'metrics'):
+            data['usage'] = view(handler, 'app-usage', instance=parts[1], range=usage_range(query))
         busy = any(item['status'] == 'running' for item in data['deployments']) or data['app']['status'] in ('provisioning', 'waiting for server')
-        return f'{data["app"]["company"]}: {data["title"]}', '/applications', pages_apps.app_page(data, token, operator), busy and not values
+        name = data['app'].get('company') or data['app']['project']
+        trail = crumbs(('Applications', '/applications'), name, f'/applications/{parts[1]}', pages.APP_TABS, tab)
+        return (f'{data["app"]["company"]}: {data["title"]}', '/applications', pages_apps.app_page(data, token, operator, tab),
+                busy and not values and tab == 'overview', trail)
     if key == 'resources':
         return 'Resources', '/resources', pages.resources(view(handler, 'resources'), token, operator)
     if key == 'deployments':
@@ -188,28 +218,47 @@ def _page(handler, path, query, values):
                                          + pages_apps.sources_settings(view(handler, 'apps'), token, operator)
                                          + pages_apps.zones_settings(view(handler, 'apps'), token, operator)
                                          + pages.backup_settings(view(handler, 'backups'), token, operator))
+    if key == 'search':
+        text = query.get('q', [''])[0][:80]
+        apps = view(handler, 'apps').get('apps', []) if text.strip() else []
+        servers = view(handler, 'fleet').get('servers', []) if text.strip() else []
+        people = view(handler, 'customers').get('customers', []) if text.strip() else []
+        return 'Search', '/search', pages.search(text, servers, apps, people), False, None, text
     if key == 'more':
         return 'More', '/more', pages.more()
-    if len(parts) == 2 and parts[0] == 'customers':
+    if len(parts) in (2, 3) and parts[0] == 'customers' and parts[1] != 'new-demo':
+        tab = tab_of(parts, pages.CUSTOMER_TABS)
+        if tab is None:
+            return None
         data = view(handler, 'customer', customer=parts[1])
         provisioning = any(item['status'] == 'provisioning' for item in data['customer']['instances'])
-        hosting = pages_infra.customer_hosting(view(handler, 'infrastructure'), parts[1], token, operator)
-        return data['customer']['company'], '/customers', pages.customer(data, token, operator, values) + hosting, provisioning and not values
+        hosting = (pages_infra.customer_hosting(view(handler, 'infrastructure'), parts[1], token, operator, f'/customers/{parts[1]}/settings')
+                   if tab == 'settings' else '')
+        trail = crumbs(('Customers', '/customers'), data['customer']['company'], f'/customers/{parts[1]}', pages.CUSTOMER_TABS, tab)
+        return (data['customer']['company'], '/customers', pages.customer(data, token, operator, values, tab, hosting),
+                provisioning and not values and tab == 'overview', trail)
     if len(parts) == 2 and parts[0] == 'promotions':
         plan = view(handler, 'promotion', plan=parts[1])
         return 'Promote to production', '/customers', pages.promotion(plan, token, operator), pages.promotion_running(plan) and not values
-    if len(parts) == 2 and parts[0] == 'servers':
+    if len(parts) in (2, 3) and parts[0] == 'servers' and parts[1] not in ('new', 'purchases'):
+        tab = tab_of(parts, pages.SERVER_TABS)
+        if tab is None:
+            return None
         chosen = query.get('range', ['24h'])[0]
         detail = view(handler, 'server', server=parts[1], range=chosen if chosen in ('1h', '24h', '7d', '30d') else '24h')
         onboarding = view(handler, 'onboarding')
         record = next((item for item in onboarding.get('onboarding', []) if item['server'] == parts[1]), None)
         # Bootstrapped but not reporting yet: the only open step is waiting, so refreshing loses nothing.
         waiting = bool(record and record['status'] == 'bootstrapped' and detail['server']['presence'] == 'awaiting first report')
-        infrastructure = view(handler, 'infrastructure')
-        item = next((entry for entry in infrastructure['servers'] if entry['host'] == parts[1]), None)
-        manage = pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
-                                               token, operator)
-        return detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator) + manage, waiting
+        manage = ''
+        if tab == 'settings':
+            infrastructure = view(handler, 'infrastructure')
+            item = next((entry for entry in infrastructure['servers'] if entry['host'] == parts[1]), None)
+            manage = pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
+                                                   token, operator, f'/servers/{parts[1]}/settings')
+        trail = crumbs(('Servers', '/servers'), detail['server']['label'], f'/servers/{parts[1]}', pages.SERVER_TABS, tab)
+        return (detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator, tab, manage),
+                waiting and tab == 'overview', trail)
     return None
 
 
@@ -227,9 +276,15 @@ def get(handler, path, query, notice='', status=200, values=None):
         status = 503
     if found is None:
         return handler.respond(404, 'Not found', 'text/plain')
-    title, active, body, refresh = found
+    title, active, body, refresh, *extra = found
+    trail, text = (list(extra) + [None, ''])[:2]
     mode = 'Operator' if handler.is_operator() else 'Viewer'
-    handler.respond(status, pages.layout(title, active, body, notice, handler.actor or '', mode, refresh))
+    handler.respond(status, pages.layout(title, active, body, notice, handler.actor or '', mode, refresh, trail, text))
+
+
+def within(back, base):
+    """The tab of base the form came from (back), or base itself."""
+    return back if back and back.startswith(base + '/') else base
 
 
 def destination(route, fields, result):
@@ -266,7 +321,7 @@ def destination(route, fields, result):
     if route == 'spending-settings':
         return '/settings?ok=saved'
     if route.startswith('server-'):
-        return f'/servers/{fields["host"]}?ok=saved'
+        return within(fields.get('back'), '/servers/' + fields['host']) + '?ok=saved'
     if route == 'repository-review':
         return f'/applications/new/{result["review"]}'
     if route in ('app-deploy', 'repository-deploy'):
@@ -282,7 +337,7 @@ def destination(route, fields, result):
     if route in ('source-connect', 'source-refresh', 'zone-connect'):
         return '/settings?ok=saved'
     if route == 'customer-account':
-        return f'/customers/{fields["customer"]}?ok=saved'
+        return within(fields.get('back'), '/customers/' + fields['customer']) + '?ok=saved'
     if route.startswith('onboard-') and fields.get('server'):
         return f'/servers/{fields["server"]}?ok=saved'
     if route == 'template-register':

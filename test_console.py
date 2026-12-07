@@ -257,6 +257,37 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('Nothing found', body)
         self.assertEqual(self.fetch('/search')[0], 200)
 
+    def test_overview_and_applications_show_usage_and_uptime(self):
+        for email in (OP, VIEW):
+            body = self.fetch('/', email)[1]
+            self.assertIn('Fleet usage', body)
+            self.assertIn('Health, last 30 days', body)
+            self.assertIn('id="fleet-cpu"', body)
+            self.assertIn('class="uptime"', body)
+            self.assertIn('href="/servers/vlyntro-core-01/metrics"', body)
+        self.assertIn('<a href="?range=7d#usage" aria-current=true>7 days</a>', self.fetch('/?range=7d')[1])
+        self.assertIn('<a href="?range=24h#usage" aria-current=true>24 hours</a>', self.fetch('/?range=1y')[1])
+        self.assertIn('Uptime', self.fetch('/servers/vlyntro-core-01')[1])
+        status, _, headers = self.fetch('/control/demo-create', data={'csrf': self.csrf(), 'back': '/customers/new-demo',
+                                                                      'company': 'Northwind Glass', 'template': 'reference-crm'})
+        self.assertEqual(status, 303)
+        app = self.h.request('apps')['apps'][0]
+        path = f'/applications/{app["id"]}/metrics'
+        status, body, _ = self.fetch(path, VIEW)
+        self.assertEqual(status, 200)
+        self.assertIn('No samples in this range yet', body)
+        self.assertIn('aria-current=page>Metrics</a>', body)
+        self.h.executor.fleet.metrics.record(app['server'], int(time.time()), [('p:' + app['project'], 'cpu', 7.5),
+                                                                                ('p:' + app['project'], 'mem', 150 * 2 ** 20)])
+        body = self.fetch(path)[1]
+        self.assertIn('id="app-cpu"', body)
+        self.assertIn('id="app-mem"', body)
+        body = self.fetch(path + '?range=30d')[1]  # Longer ranges read rollups, which do not hold this minute yet.
+        self.assertIn('<a href="?range=30d" aria-current=true>30 days</a>', body)
+        self.assertIn('No samples in this range yet', body)
+        self.assertIn('running, last 30 days', self.fetch(f'/applications/{app["id"]}')[1])
+        self.assertIn(f'href="/applications/{app["id"]}/metrics"', self.fetch('/applications')[1])
+
     def test_row_menus_offer_actions_by_role(self):
         servers = self.fetch('/servers')[1]
         self.assertIn('<details class="row-menu"><summary><span class="sr-only">Actions for', servers)

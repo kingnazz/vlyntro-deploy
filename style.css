@@ -290,7 +290,7 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .status-progress { background: var(--progress-tint); border-color: transparent; }
 
 /* Buttons ------------------------------------------------------------- */
-.app .button, .app button { -webkit-tap-highlight-color: transparent; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 7px 14px; border-radius: var(--radius); font: 650 13.5px/1.2 inherit; font-family: inherit; text-decoration: none; cursor: pointer; border: 1px solid transparent; white-space: nowrap; color: var(--ink); background: var(--surface);
+.app .button, .app button { -webkit-tap-highlight-color: transparent; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 7px 14px; border-radius: var(--radius); font-family: inherit; font-size: 13.5px; font-weight: 600; line-height: 1.2; text-decoration: none; cursor: pointer; border: 1px solid transparent; white-space: nowrap; color: var(--ink); background: var(--surface);
   transition: transform var(--motion-quick) ease-out, background-color var(--motion-quick) ease-out, border-color var(--motion-quick) ease-out, box-shadow var(--motion-quick) ease-out; }
 .app .button-primary { background: var(--primary); color: var(--on-primary); box-shadow: var(--shadow-sm); }
 .app .button-primary:hover { background: var(--primary-hover); }
@@ -692,7 +692,42 @@ html:has(> body.app) { scroll-padding-top: 72px; }
 .app table.resources .app-name span { font: 11.5px/1.4 var(--mono); white-space: nowrap; }
 .app table.resources .app-state { justify-content: flex-start; }
 .app .cell-mono { font: 12.5px/1.4 var(--mono); color: var(--muted); }
+.app table.metrics-table th, .app table.metrics-table td { vertical-align: middle; padding-block: 9px; }
+.app table.metrics-table tbody th { font-weight: 650; }
 .app .cell-menu { width: 48px; text-align: right; }
+
+/* Usage and health ------------------------------------------------------ */
+.app .band-note { margin: -4px 0 14px; color: var(--muted); font-size: 13.5px; }
+.app .sub-head { margin: 24px 0 10px; font-size: 14px; font-weight: 720; }
+.app th.num, .app td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.app td.num { font: 12.5px/1.4 var(--mono); color: var(--ink); }
+.app .figures-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 16px; }
+.app .figure-note { font-size: 12.5px; color: var(--muted); }
+.app .uptime { display: block; width: 100%; height: 28px; }
+.app .uptime .day-up { fill: var(--good); }
+.app .uptime .day-partial { fill: var(--warn-fill); }
+.app .uptime .day-down { fill: var(--bad); }
+.app .uptime .day-none { fill: var(--grid); }
+.app .uptime rect:hover { opacity: .75; }
+.app .uptime-list { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); }
+.app .uptime-list li { display: grid; grid-template-columns: minmax(140px, 220px) minmax(0, 1fr) 72px; align-items: center; gap: 20px; padding: 12px 20px; }
+.app .uptime-list li + li { border-top: 1px solid var(--line); }
+.app .uptime-list a { font-weight: 650; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app .uptime-list a:hover { text-decoration: underline; text-underline-offset: .2em; }
+.app .uptime-share { text-align: right; font: 600 12.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
+.app .uptime-legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12.5px; color: var(--muted); }
+.app .uptime-legend .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-left: 8px; }
+.app .uptime-legend .key:first-child { margin-left: 0; }
+.app .uptime-legend .day-up { background: var(--good); }
+.app .uptime-legend .day-partial { background: var(--warn-fill); }
+.app .uptime-legend .day-down { background: var(--bad); }
+.app .uptime-legend .day-none { background: var(--grid); }
+.app .uptime-panel { display: grid; gap: 10px; }
+.app .uptime-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+.app .uptime-head h2 { margin: 0; }
+.app .uptime-head p { margin: 0; color: var(--muted); font-size: 13.5px; }
+.app .uptime-head strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.app .uptime-axis { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--faint); }
 
 /* Responsive ---------------------------------------------------------- */
 @media (max-width: 1080px) {
@@ -708,6 +743,17 @@ html:has(> body.app) { scroll-padding-top: 72px; }
   /* Static on phones: the bar only holds the logo, and a sticky one hides anchored headings and focused fields. */
   .app .rail { position: static; height: auto; overflow: visible; flex-direction: row; align-items: center; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; border-bottom: 1px solid var(--line); background: var(--rail-bg); }
   .app .rail-nav, .app .identity { display: none; }
+  .app .uptime-list li { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; padding: 12px 16px; }
+  .app table.metrics-table, .app table.metrics-table tbody, .app table.metrics-table tr, .app table.metrics-table td, .app table.metrics-table tbody th { display: block; }
+  .app table.metrics-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .app table.metrics-table tr { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .app table.metrics-table tr:last-child { border-bottom: 0; }
+  .app table.metrics-table tbody th { border: 0; padding: 0 0 4px; }
+  .app table.metrics-table td { display: flex; justify-content: space-between; gap: 12px; border: 0; padding: 2px 0; }
+  .app table.metrics-table td::before { content: attr(data-label); font: 13px/1.4 Manrope, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--muted); }
+  .app .band-head:has(.uptime-legend) { flex-wrap: wrap; }
+  .app .uptime-list .uptime { grid-column: 1 / -1; grid-row: 2; }
+  .app .figures-2 { grid-template-columns: 1fr; }
   .app .topbar { position: static; padding: 10px 16px; min-height: 0; background: var(--bg); }
   .app .breadcrumbs { display: none; }
   .app .search { flex: 1 1 auto; }

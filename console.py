@@ -110,6 +110,12 @@ def page(handler, path, query, values=None):
     return found if found is None or len(found) >= 4 else (*found, False)
 
 
+def usage_range(query):
+    """The ?range= of a usage chart: 24h, 7d or 30d."""
+    chosen = query.get('range', ['24h'])[0]
+    return chosen if chosen in ('24h', '7d', '30d') else '24h'
+
+
 def tab_of(parts, tabs):
     """The tab named by a detail path's third part ('overview' for none), or None for an unknown tab."""
     key = parts[2] if len(parts) == 3 else 'overview'
@@ -132,8 +138,10 @@ def _page(handler, path, query, values):
     if key == 'overview':
         infrastructure = view(handler, 'infrastructure')
         extra = pages_infra.attention_items(view(handler, 'provisions'), infrastructure, view(handler, 'providers')) if operator else []
+        usage = view(handler, 'usage', range=usage_range(query))
         return 'Overview', '/', pages.overview(view(handler, 'fleet'), view(handler, 'customers'), view(handler, 'promotions'),
-                                               view(handler, 'overview'), view(handler, 'backups'), extra, pages_infra.renewals_list(infrastructure))
+                                               view(handler, 'overview'), view(handler, 'backups'), extra, pages_infra.renewals_list(infrastructure),
+                                               usage)
     if key == 'customers':
         return 'Customers', '/customers', (pages.customers(view(handler, 'customers'))
                                            + (pages_infra.economics_summary(view(handler, 'infrastructure')) if operator else ''))
@@ -176,6 +184,8 @@ def _page(handler, path, query, values):
         if tab is None:
             return None
         data = view(handler, 'app', instance=parts[1])
+        if tab in ('overview', 'metrics'):
+            data['usage'] = view(handler, 'app-usage', instance=parts[1], range=usage_range(query))
         busy = any(item['status'] == 'running' for item in data['deployments']) or data['app']['status'] in ('provisioning', 'waiting for server')
         name = data['app'].get('company') or data['app']['project']
         trail = crumbs(('Applications', '/applications'), name, f'/applications/{parts[1]}', pages.APP_TABS, tab)

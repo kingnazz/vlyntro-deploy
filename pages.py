@@ -18,7 +18,7 @@ NAV_GROUPS = {'/servers': 'Infrastructure', '/customers': 'Business', '/deployme
 SECTION = {'/resources': '/servers', '/alerts': '/', '/audit': '/activity'}
 # Detail pages: one URL per tab. The first tab is the bare path.
 SERVER_TABS = [('overview', 'Overview'), ('metrics', 'Metrics'), ('settings', 'Settings')]
-APP_TABS = [('overview', 'Overview'), ('settings', 'Settings'), ('activity', 'Activity')]
+APP_TABS = [('overview', 'Overview'), ('metrics', 'Metrics'), ('settings', 'Settings'), ('activity', 'Activity')]
 CUSTOMER_TABS = [('overview', 'Overview'), ('activity', 'Activity'), ('settings', 'Settings')]
 JOURNEY = [('prospect', 'Prospect'), ('demo', 'Demo'), ('proposal', 'Proposal'), ('won', 'Won'), ('paid', 'Paid'),
            ('onboarding', 'Onboarding'), ('live', 'Live')]
@@ -95,6 +95,74 @@ def tab_bar(base, tabs, current):
     links = ''.join(f'<a href="{esc(base)}{"" if key == "overview" else "/" + key}"{" aria-current=page" if key == current else ""}>{esc(label)}</a>'
                     for key, label in tabs)
     return f'<nav class="tabbar" aria-label="Page sections">{links}</nav>'
+
+
+USAGE_RANGES = (('24h', '24 hours'), ('7d', '7 days'), ('30d', '30 days'))
+RANGE_SECONDS = {'1h': 3600, '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400}
+
+
+def range_picker(current, choices=USAGE_RANGES, anchor=''):
+    """Time range as plain links: the page reloads with ?range=, so it needs no JavaScript."""
+    links = ''.join(f'<a href="?range={key}{anchor}"{" aria-current=true" if current == key else ""}>{label}</a>'
+                    for key, label in choices)
+    return f'<div class="range" role="group" aria-label="Time range">{links}</div>'
+
+
+def share_text(percent):
+    """99.95 → '99.95%', 100.0 → '100%', None → 'No data'."""
+    return 'No data' if percent is None else f'{percent:.2f}'.rstrip('0').rstrip('.') + '%'
+
+
+def uptime_panel(data, label, what='reporting'):
+    """A 30-day strip with its share in words. data is {'days', 'percent'} from the controller."""
+    if not data or data.get('percent') is None:
+        return ''
+    return (f'<section class="panel uptime-panel"><div class="uptime-head"><h2>Uptime</h2><p><strong>{esc(share_text(data["percent"]))}</strong> {esc(what)}, last 30 days</p></div>'
+            f'{charts.uptime_strip(data["days"], label)}<div class="uptime-axis"><span>30 days ago</span><span>Today</span></div></section>')
+
+
+def rate_figure(label, counts):
+    total = counts['succeeded'] + counts['failed']
+    value = f'{counts["succeeded"] / total * 100:.0f}%' if total else '—'
+    detail = f'{counts["succeeded"]} of {total} succeeded' if total else 'None in the last 30 days'
+    return (f'<div class="figure"><span class="figure-label">{esc(label)}</span><strong>{esc(value)}</strong>'
+            f'<span class="figure-note">{esc(detail)}</span></div>')
+
+
+def fleet_usage(usage):
+    """Overview: the whole fleet's resource use, the busiest servers, and 30 days of uptime."""
+    if not usage or not usage.get('servers'):
+        return ''
+    chosen, series, capacity = usage['range'], usage['series'], usage['capacity']
+    seconds = RANGE_SECONDS[chosen]
+    count = usage['servers']
+    grid = (charts.area_chart('fleet-cpu', 'CPU, average across servers', series.get('cpu', []), seconds)
+            + charts.area_chart('fleet-mem', 'Memory, all servers', series.get('mem_used', []), seconds, 'bytes',
+                                capacity=capacity.get('memory_total') or None)
+            + charts.area_chart('fleet-in', 'Network in', series.get('net_rx', []), seconds, 'rate')
+            + charts.area_chart('fleet-out', 'Network out', series.get('net_tx', []), seconds, 'rate'))
+    columns = (('CPU average', 'cpu', charts.percent), ('CPU peak', 'cpu_peak', charts.percent), ('Memory average', 'mem', size),
+               ('Network in', 'net_rx', charts.rate), ('Network out', 'net_tx', charts.rate))
+    rows = ''.join(
+        f'<tr><th scope="row"><a href="/servers/{esc(row["host"])}/metrics">{esc(row["label"])}</a></th>'
+        + ''.join(f'<td class="num" data-label="{label}">{esc(fmt(row[key]) if row[key] is not None else "—")}</td>' for label, key, fmt in columns)
+        + '</tr>' for row in usage.get('busiest', []))
+    head = ''.join(f'<th scope="col" class="num">{label}</th>' for label, _, _ in columns)
+    busiest = (f'<h3 class="sub-head">Busiest servers</h3><div class="table-card"><table class="metrics-table"><thead><tr><th scope="col">Server</th>'
+               f'{head}</tr></thead><tbody>{rows}</tbody></table></div>') if rows else ''
+    strips = ''.join(
+        f'<li><a href="/servers/{esc(row["host"])}">{esc(row["label"])}</a>{charts.uptime_strip(row["days"], row["label"])}'
+        f'<span class="uptime-share">{esc(share_text(row["percent"]))}</span></li>'
+        for row in usage.get('uptime', []))
+    rates = usage.get('rates', {})
+    figures = (rate_figure('Deploy success', rates.get('deploys', {'succeeded': 0, 'failed': 0}))
+               + rate_figure('Backup success', rates.get('backups', {'succeeded': 0, 'failed': 0})))
+    return f'''<section class="band" id="usage"><div class="band-head"><h2>Fleet usage</h2>{range_picker(chosen, anchor='#usage')}</div>
+      <p class="band-note">{count} server{"s" if count != 1 else ""} reporting. Memory is plotted against their combined total.</p>
+      <div class="chart-grid">{grid}</div>{busiest}</section>
+      <section class="band"><div class="band-head"><h2>Health, last 30 days</h2><span class="uptime-legend" aria-hidden="true"><span class="key day-up"></span>Reporting all day<span class="key day-partial"></span>Part of the day<span class="key day-down"></span>Mostly down<span class="key day-none"></span>No data</span></div>
+      <div class="figures figures-2">{figures}</div>
+      <ul class="uptime-list">{strips}</ul></section>'''
 
 
 def pick(sections, tab):
@@ -359,7 +427,7 @@ def attention_list(items, limit=8, level=3):
 
 # Overview --------------------------------------------------------------------
 
-def overview(fleet, customers, promotions, ops, backups_data=None, extra=(), upcoming_html=''):
+def overview(fleet, customers, promotions, ops, backups_data=None, extra=(), upcoming_html='', usage=None):
     order = {'critical': 0, 'action': 1, 'warning': 2}
     items = sorted(attention(fleet, customers, promotions, ops, backups_data) + list(extra), key=lambda item: order[item[0]])
     servers = fleet.get('servers', [])
@@ -393,7 +461,7 @@ def overview(fleet, customers, promotions, ops, backups_data=None, extra=(), upc
       <section class="band"><div class="band-head"><h2>Customer pipeline</h2><a href="/customers/new-demo" class="button button-{"secondary" if lead else "primary"}">Create a demo</a></div>
       <ol class="pipeline">{pipeline}</ol></section>
       <section class="band"><div class="band-head"><h2>Servers</h2><a href="/servers" class="text-link">All servers</a></div>{fleet_rows}</section>
-      {upcoming_html}<section class="band"><div class="band-head"><h2>Recent activity</h2><a href="/activity" class="text-link">All activity</a></div>
+      {fleet_usage(usage)}{upcoming_html}<section class="band"><div class="band-head"><h2>Recent activity</h2><a href="/activity" class="text-link">All activity</a></div>
       <ul class="activity">{activity or "<li>No activity yet.</li>"}</ul></section>'''
 
 
@@ -843,6 +911,7 @@ def server(detail, onboarding_data, token, operator, tab=None, manage=''):
     if tab == 'metrics' and not charts_html:
         charts_html = empty('No metrics yet', 'Charts appear once the agent sends its first report.')
     sections = [('overview', onboarding), ('overview', f'<section class="panel"><dl class="facts">{dl}</dl>{outlook}</section>'),
+                ('overview', uptime_panel(detail.get('uptime'), row['label'])),
                 ('metrics', charts_html), ('overview', apps), ('settings', manage)]
     if tab == 'settings' and not manage:
         sections.append(('settings', empty('Nothing to set here', 'Ownership, cost and maintenance appear once the server is registered.')))

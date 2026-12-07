@@ -116,6 +116,41 @@ class Metrics:
                                   (step, step, series, tier, start, step))
             return [(int(at), avg, peak) for at, avg, peak in rows]
 
+    def coverage(self, server, scope, metric, days=30, now=None):
+        """Share of 15-minute slots with at least one sample, per UTC day: [(day_start, fraction or None)].
+
+        A day before the series' first sample is None (no data), so a new server is not shown as down.
+        The current day counts only the slots that have started.
+        """
+        now = int(now if now is not None else time.time())
+        slot = 900
+        first_day = now // 86400 * 86400 - (days - 1) * 86400
+        with self.connection() as db:
+            series = self._series(db, server, scope, metric, create=False)
+            if series is None:
+                return [(first_day + day * 86400, None) for day in range(days)]
+            slots = {row[0] for row in db.execute(
+                'SELECT DISTINCT bucket FROM rollups WHERE series=? AND tier=? AND bucket >= ?', (series, slot, first_day))}
+            slots |= {row[0] for row in db.execute(
+                'SELECT DISTINCT at / ? * ? FROM samples WHERE series=? AND at >= ?', (slot, slot, series, first_day))}
+            earliest = db.execute('SELECT min(at) FROM samples WHERE series=?', (series,)).fetchone()[0]
+            rolled = db.execute('SELECT min(bucket) FROM rollups WHERE series=?', (series,)).fetchone()[0]
+        known = [value for value in (earliest, rolled) if value is not None]
+        if not known:
+            return [(first_day + day * 86400, None) for day in range(days)]
+        since = min(known) // slot * slot
+        out = []
+        for day in range(days):
+            start = first_day + day * 86400
+            begin, end = max(start, since), min(start + 86400, now // slot * slot + slot)
+            expected = (end - begin) // slot
+            if expected <= 0:
+                out.append((start, None))
+                continue
+            seen = sum(1 for value in slots if begin <= value < end)
+            out.append((start, min(1.0, seen / expected)))
+        return out
+
     def latest(self, server, scope, metric):
         with self.connection() as db:
             series = self._series(db, server, scope, metric, create=False)

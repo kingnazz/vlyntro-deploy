@@ -272,6 +272,28 @@ def seed_backups(service):
                                                            at - offset * 2400 - 600, at - offset * 2400 - 300, '', 'controller'))
 
 
+def seed_app_metrics(service):
+    """Per-application CPU and memory for the seeded instances, whose projects the fixture snapshots do not run.
+
+    The first one stops for three hours three days ago, so the uptime strip shows a partial day.
+    """
+    import math
+    with service.store.connection() as db:
+        rows = [tuple(row) for row in db.execute("SELECT server, project FROM instances WHERE status IN ('active','staged')")]
+    stamp, metrics = int(time.time()), service.fleet.metrics
+    for index, (server, project) in enumerate(rows):
+        gap = (stamp - 3 * 86400, stamp - 3 * 86400 + 3 * 3600) if index == 0 else (0, 0)
+        for at in list(range(stamp - 7 * 86400, stamp - 2 * 3600, 600)) + list(range(stamp - 2 * 3600, stamp, 60)):
+            if gap[0] <= at < gap[1]:
+                continue
+            wave = math.sin(at / 86400 * 2 * math.pi + index)
+            metrics.record(server, at, [('p:' + project, 'cpu', max(0.5, 6 + index * 2 + 5 * wave)),
+                                        ('p:' + project, 'mem', (180 + index * 40 + 30 * wave) * 1024 * 1024)])
+    with metrics.connection() as db:
+        db.execute('DELETE FROM rollup_cursor')  # Roll the new history up from its start.
+    metrics.rollup()
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--port', type=int, default=8090)
@@ -281,6 +303,7 @@ def main():
     service = executor.build(base, gate, None, base / 'backups', operations=False, local=False)
     request = lambda route, **fields: service.handle({'route': route, 'assertion': token, **fields})
     seed(service, base, request)
+    seed_app_metrics(service)
     control = base / 'control.sock'
     controller = executor.serve(control, executor.RequestHandler, service)
     threading.Thread(target=controller.serve_forever, daemon=True).start()

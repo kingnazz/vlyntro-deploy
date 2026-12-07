@@ -325,6 +325,23 @@ class MetricsTests(unittest.TestCase):
             self.assertAlmostEqual(forecast['days'], (300 - 195) / 5, delta=3)
 
 
+    def test_coverage_counts_reporting_slots_per_day_from_raw_samples_and_rollups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metrics = Metrics(Path(directory, 'metrics.db'))
+            today = NOW // 86400 * 86400
+            slots = list(range(today - 3 * 86400 + 43200, today - 2 * 86400, 900))   # from midday, three days ago
+            slots += list(range(today - 2 * 86400, today - 86400, 900))               # all of the day before yesterday
+            slots += list(range(today - 86400, today - 43200, 900))                   # yesterday morning only
+            slots += list(range(today, NOW // 900 * 900 + 1, 900))                    # today so far
+            for at in slots:
+                metrics.record('core', at, [('host', 'cpu', 5)])
+            expected = [None] * 26 + [1.0, 1.0, 0.5, 1.0]
+            self.assertEqual(expected, [fraction for _, fraction in metrics.coverage('core', 'host', 'cpu', 30, now=NOW)])
+            metrics.rollup(now=NOW)  # Older raw samples are pruned; the 15-minute rollups still count.
+            self.assertEqual(expected, [fraction for _, fraction in metrics.coverage('core', 'host', 'cpu', 30, now=NOW)])
+            self.assertEqual([None] * 30, [fraction for _, fraction in metrics.coverage('core', 'host', 'missing', 30, now=NOW)])
+
+
 class CollectorAndIsolationTests(unittest.TestCase):
     def test_inspect_projection_drops_environment_and_sources(self):
         raw = {'Name': '/app', 'Image': 'sha256:x', 'Created': '2026-11-01T00:00:00Z',

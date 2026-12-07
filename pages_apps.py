@@ -1,6 +1,8 @@
 """Applications: the list, the deployment wizard and the management page. Server-rendered, no JavaScript."""
 from charts import esc
-from pages import APP_TABS, button, check, empty, field, form, menu_link, phrase_field, pick, radios, row_menu, select, status, tab_bar, when
+import charts
+from pages import (APP_TABS, RANGE_SECONDS, button, check, empty, field, form, menu_link, phrase_field, pick, radios, range_picker,
+                   row_menu, select, status, tab_bar, uptime_panel, when)
 
 CATEGORY = {'crm': 'CRM', 'website': 'Website', 'app': 'Application'}
 ENVIRONMENT = {'production': 'Production', 'demo': 'Demo', 'development': 'Development'}
@@ -30,7 +32,7 @@ def app_list(data, operator, other=''):
         base = f'/applications/{app["id"]}'
         return row_menu(app.get('name') or app['company'], [
             menu_link('Open', base), menu_link('Visit site', f'https://{host}', True) if host else '',
-            menu_link('Settings', f'{base}/settings') if operator else '', menu_link('Activity', f'{base}/activity'),
+            menu_link('Metrics', f'{base}/metrics'), menu_link('Settings', f'{base}/settings') if operator else '', menu_link('Activity', f'{base}/activity'),
             menu_link('Server', f'/servers/{app["server"]}')])
     rows = ''.join(f'''<tr><th scope="row"><a class="app-name" href="/applications/{esc(app["id"])}"><strong>{esc(app.get("name") or app["company"])}</strong>
         <span>{esc(app.get("project", ""))}</span></a></th>
@@ -239,7 +241,7 @@ def steps_list(deployment):
 
 
 def app_page(data, token, operator, tab=None):
-    """One application. tab picks Overview, Settings or Activity; None shows every section."""
+    """One application. tab picks Overview, Metrics, Settings or Activity; None shows every section."""
     app = data['app']
     host = domain(app)
     name = app['project'].removeprefix('dev-') if data.get('repository') else app['company']
@@ -271,13 +273,31 @@ def app_page(data, token, operator, tab=None):
     history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
                       f'<td>{status(STEP_TONES.get(item["status"], item["status"]), item["status"].capitalize())}</td><td>{esc(item["detail"])}</td><td>{esc(item.get("actor", ""))}</td></tr>'
                       for item in data['deployments'])
+    usage = data.get('usage')
     sections = [('overview', progress), ('overview', f'<dl class="facts facts-band">{dl}</dl>'),
+                ('overview', uptime_panel((usage or {}).get('uptime'), name, 'running')), ('metrics', usage_section(usage, tab)),
                 ('overview', release_section(data, token, operator) if data.get('repository') else ''), ('overview', domains_section(data)),
                 ('overview', launch), ('settings', controls),
                 ('activity', f'''<section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>''')]
     tabs = tab_bar(base, APP_TABS, tab) if tab else ''
     return f'''<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>{esc(name)}</h1>
       <p class="lede">{esc(data["title"])} · {link}</p>{tabs}</section>{pick(sections, tab)}'''
+
+
+def usage_section(usage, tab):
+    """CPU and memory of every container in the application together, from the samples its server's agent reports."""
+    if not usage:
+        return empty('No metrics yet', 'Charts appear once the application’s containers are running and reporting.') if tab == 'metrics' else ''
+    seconds, series = RANGE_SECONDS[usage['range']], usage['series']
+    head = f'<section class="band"><div class="band-head"><h2>Resource use</h2>{range_picker(usage["range"])}</div>'
+    if not series.get('cpu') and not series.get('mem'):
+        return (head + '<p class="muted">No samples in this range yet. The 7 and 30 day views fill in from 15-minute summaries; '
+                'pick 24 hours for the latest minutes, or check that the application is running.</p></section>')
+    return (head + '<p class="band-note">All of the application’s containers together. Network traffic is measured per server, on the server’s Metrics tab.</p>'
+            '<div class="chart-grid">'
+            + charts.area_chart('app-cpu', 'CPU', series.get('cpu', []), seconds, 'percent')
+            + charts.area_chart('app-mem', 'Memory', series.get('mem', []), seconds, 'bytes')
+            + '</div></section>')
 
 
 def go_live(data, token, back):

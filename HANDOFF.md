@@ -3,6 +3,10 @@
 For the operator (Codex on the Mac Studio) who deploys with the existing pinned SSH identity. This repository never
 holds or transfers private keys, and nothing below weakens Cloudflare Access, the agent policy or SSH hardening.
 
+**December 8, 2026, 06:23 UTC: production runs `phase-5.13`** (commit `360e8f9`), with `phase-5.5` as the
+rollback target. See [Release record: phase-5.13](#release-record-phase-513) at the end of this file. The sections
+below are kept as the Phase 6 procedure; the December 4 note that follows is historical.
+
 **December 4, 2026, 11:47 a.m. Pacific — rollout held before production or staging changes.** A pinned SSH probe
 on `vlyntro-core-01` found `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, on the
 controller, dashboard, and both gateways. The live AMD64 image reference is
@@ -238,7 +242,7 @@ Before the first deployment, follow [VlyntroBot hosting](docs/phase-6/vlyntrobot
 - Obtain owner approval only after the backup, staging and rollback gates pass. Signed-in operator and viewer
   acceptance remains required within the production window.
 
-## Release record
+## Release record: phase-5.5
 
 | Item | Value |
 | --- | --- |
@@ -253,3 +257,37 @@ Before the first deployment, follow [VlyntroBot hosting](docs/phase-6/vlyntrobot
 Fixes found by the Mac Studio gate on the way (all in #12): the static reference's `serve.mjs` was unreadable under
 the runner's umask 0077; a gated app received an empty `Authorization` header (now none unless the client sends
 `X-Vlyntro-Upstream-Authorization`); the static reference's demo memory limit was too small under emulation.
+
+## Release record: phase-5.13
+
+Promoted December 8, 2026 at 06:23 UTC with owner approval, after the gates below. Operator and viewer acceptance
+passed within the 15-minute window.
+
+| Item | Value |
+| --- | --- |
+| Merged | [#17](https://github.com/kingnazz/vlyntro-deploy/pull/17) (dashboard redesign, usage charts and 30-day health) as `279ee1e`, then [#18](https://github.com/kingnazz/vlyntro-deploy/pull/18) (metric rollups from the controller tick) as `360e8f9`. Both commits labelling the reference apps as release 2 (`465aa06`, `d628a1e`) are included. |
+| Verify on `main` | [Run 47994873819](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47994873819) on `360e8f9`: all four jobs green on `vlyntro-deploy-mac-studio`. |
+| Release | [Run 47994873958](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47994873958) on `360e8f9`, version `phase-5.13`. |
+| `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:daca1f97ec17ce8afa84a3fead847fadc37ded5bbd3ad075b9b6579fdd79554f`, checked on the target for OCI revision `360e8f9` and `linux/amd64`. |
+| `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:e0d2a232e02d0984dae503b8e5fcccd9a28af429baf1feaf6566f758d0131b8f` (published; the backup server on TITAN was not changed). |
+| Schema and Compose | No schema change and no Compose file change since `a084925`. |
+| Off-host backup | Fresh controller recovery point `6d2df66d` on the TITAN repository, taken by the owner before staging. The vlyntro-crm off-host dump succeeded at 04:36 UTC the same day. |
+| Staging | `stage.sh restore` passed journal chain (386 entries) and identity. `stage.sh check` passed `runs_candidate`, `observe_only`, `clean_start`, `anonymous_refused` and `production_unchanged`. |
+| Rollback rehearsal | `stage.sh rollback` with the exact `phase-5.5` image passed controller start, journal and identity, anonymous refusal and unchanged production. The staging copy was destroyed. |
+| Promotion | `switch.sh check` then `switch.sh promote`. Only the four Deploy services changed in the probe diff; the tunnel and every application container were identical. Public `302` to Cloudflare Access, certificate valid. All four servers reported within seconds. |
+| Live rollback target | `phase-5.5`, commit `a084925c5e8e4d2fa982f57090b72fe152fe4c91`, `ghcr.io/kingnazz/vlyntro-deploy@sha256:da3369263279aa6e151902bbd5fa1aebea227ae3c412e3a172044992dca06bde`. Saved pair at `/etc/vlyntro-deploy/phase5/phase6-rollback`; the earlier `phase-5.4` pair is kept as `phase6-rollback.phase-5.4-20261206`. |
+
+Found on the way:
+
+- **Metric rollups never ran in production.** Only tests and the preview called `Metrics.rollup()`, so ranges past
+  48 hours were empty and raw samples were never pruned (3.2 million rows over 7.4 days). Fixed in #18. On the
+  first production tick the controller wrote 241,243 rollups and pruned raw samples to 48 hours.
+- **`switch.sh promote` saves a fresh rollback pair only when none exists.** Move the previous release's
+  `phase6-rollback` directory aside before promoting the next release, or the check refuses with "saved environment
+  does not match the recorded rollback reference". The refusal happens before any change.
+- **The controller self-backup holds `control.db` only,** not `metrics.db`, so staging cannot exercise charts. The new
+  usage views were also rendered offline, with the candidate image and `--network none`, against a copy of
+  production's databases; all of them rendered.
+- **The candidate image is private on GHCR.** It was pulled on the target with a short-lived `read:packages` login,
+  and `docker logout` left `/root/.docker/config.json` empty.
+

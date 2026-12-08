@@ -1,4 +1,9 @@
-"""Round-trip a synthetic Compose project on an isolated CI Docker daemon."""
+"""Round-trip a synthetic Compose project on an isolated CI Docker daemon.
+
+Also proves, on the pinned PostgreSQL image a reviewed repository release runs (Phase 8), that the agent's database
+credential rotation changes the role's password through the rendered Compose project: the new password logs in over
+TCP and the previous one no longer does.
+"""
 import hashlib
 import json
 import os
@@ -174,6 +179,53 @@ volumes:
         compose('down', '--volumes', '--timeout', '2')
 
 
+def stateful_database(path):
+    """The agent's own rendering and rotation against the Deploy-pinned PostgreSQL image. Only the db service starts."""
+    import instances
+    import package
+    import resources
+    from test_phase8 import stateful
+    manifest = stateful()
+    project = 'app-ci' + secrets.token_hex(4)
+    section = {'root': str(path / 'packages')}
+    directory = instances.project_dir(section, project)
+    directory.mkdir(parents=True)
+    instance = {'profile': 'production', 'project': project, 'repository_release': True, 'hostnames': {'app': 'app.test'}}
+    generated = {}
+    edge = instances.EDGE_PREFIX + project
+    (directory / 'compose.yaml').write_text(package.render(manifest, instance, edge))
+    (directory / 'compose.resources.yaml').write_text(resources.render({'db': dict(package.DATABASE_LIMITS)}))
+    (directory / 'db.env').write_text(package.env_file(package.database_env(manifest, generated)))
+    (directory / 'app.env').write_text('')
+    previous = generated['__db_password']
+    compose = lambda *args: docker(*runtime.command_prefix(project, instances.files(section, project)), *args)
+
+    def login(password):
+        return subprocess.run([*DOCKER, 'exec', '-e', f'PGPASSWORD={password}', runtime.container_id(project, 'db'),
+                               'psql', '-X', '-At', '-h', '127.0.0.1', '-U', 'app', '-d', 'app', '-c', 'SELECT 1'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60).stdout.strip() == b'1'
+
+    docker('network', 'create', '--internal', edge)
+    try:
+        ensure_image(package.POSTGRES['17'])
+        compose('up', '--detach', '--pull', 'never', '--wait', '--wait-timeout', '120', 'db')
+        for _ in range(45):
+            if login(previous):
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError('The pinned PostgreSQL service did not accept its generated password')
+        fresh = package.GENERATORS['hex32']()
+        instances.set_database_password(section, project, manifest, fresh)
+        assert login(fresh), 'The rotated password does not log in'
+        assert not login(previous), 'The previous password still logs in after rotation'
+        print('Rotated the database password of the pinned PostgreSQL 17 service through the rendered project.', flush=True)
+    finally:
+        subprocess.run([*DOCKER, *runtime.command_prefix(project, instances.files(section, project)), 'down', '--volumes',
+                        '--timeout', '2'], capture_output=True, timeout=120)
+        subprocess.run([*DOCKER, 'network', 'rm', edge], capture_output=True, timeout=30)
+
+
 if __name__ == '__main__':
     hosted = os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('VLYNTRO_RUNNER_ENVIRONMENT') == 'github-hosted'
     if not hosted and os.getenv('VLYNTRO_DISPOSABLE_DOCKER') != '1':
@@ -181,3 +233,5 @@ if __name__ == '__main__':
                  'VLYNTRO_DISPOSABLE_DOCKER=1 (the Mac Studio worker sets it).')
     with tempfile.TemporaryDirectory() as directory:
         run(Path(directory).resolve())
+    with tempfile.TemporaryDirectory() as directory:
+        stateful_database(Path(directory).resolve())

@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+import appspec
 import package
 import providers
 from control import ControlError
@@ -156,6 +157,7 @@ def inspect(get, fetch, repository, branch, root, trusted):
     if framework != trusted['framework']:
         raise ControlError(f'The approved workflow publishes {FRAMEWORKS[trusted["framework"]]["label"]}, '
                            f'but this directory is {FRAMEWORKS[framework]["label"]}')
+    requirements = read_requirements(get, contents + (f'{root}/{appspec.FILE}' if root else appspec.FILE), sha)
     artifact_name = FRAMEWORKS[framework]['artifact']
     workflow = get(contents + trusted['workflow'], {'ref': sha})
     workflow_raw = file_content(workflow)
@@ -205,12 +207,23 @@ def inspect(get, fetch, repository, branch, root, trusted):
             or release.get('root') != root or release.get('framework', 'nextjs') != framework or not isinstance(image, str)
             or not package.DIGEST_IMAGE.fullmatch(image) or image.split('@')[0] != trusted['image']):
         raise ControlError('Release does not match the reviewed source, application root or AMD64 image policy')
-    manifest = release_manifest(repository, sha, image, release.get('manifest'), framework)
+    manifest = release_manifest(repository, sha, image, release.get('manifest'), framework, requirements)
     return {'repository': repository.lower(), 'branch': branch, 'revision': sha, 'root': root, 'framework': framework,
             'run': run_id,
             'job': build['id'], 'artifact': artifact['id'], 'archive': archive_digest, 'image': image,
             'workflow_blob': blob, 'policy_digest': policy_digest(trusted),
             'manifest_digest': package.digest(manifest), 'manifest': manifest}
+
+
+def read_requirements(get, path, sha):
+    """vlyntro.json at the reviewed commit, parsed, or None when the repository has none (a stateless app)."""
+    try:
+        payload = get(path, {'ref': sha})
+    except ControlError as error:
+        if str(error).endswith('has no such resource, or the token cannot see it'):
+            return None
+        raise
+    return appspec.parse(file_content(payload))
 
 
 def runtime_env(env, framework):
@@ -228,8 +241,10 @@ def runtime_env(env, framework):
     return True
 
 
-def release_manifest(repository, sha, image, raw, framework='nextjs'):
-    """Phase 6 accepts one stateless, read-only web process (Next.js or a static site server)."""
+def release_manifest(repository, sha, image, raw, framework='nextjs', requirements=None):
+    """The release workflow publishes one stateless, read-only web process (Next.js or a static site server). Phase 8 adds
+    what vlyntro.json at the same commit declares (database, migration, worker, volumes, runtime names) and checks the
+    result as a reviewed shape, the same check the agent repeats before it runs anything."""
     try:
         manifest = package.validate(raw)
     except (TypeError, ValueError, KeyError, AttributeError) as error:
@@ -250,5 +265,6 @@ def release_manifest(repository, sha, image, raw, framework='nextjs'):
     if not runtime_env(manifest['env'], framework):
         raise ControlError('Release variables must be operator-supplied runtime values. Static sites and NEXT_PUBLIC_ or '
                            'VITE_ values are configured in the Mac Studio build.')
-    return manifest
+    package.check_reviewed(manifest)
+    return appspec.apply(manifest, requirements, framework)
 

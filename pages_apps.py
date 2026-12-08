@@ -189,7 +189,18 @@ def repository_confirm(data, token, values):
             f'<dt>{"New commit" if current else "Commit"}</dt><dd><code translate="no">{esc(data["revision"])}</code></dd>'
             f'<dt>Application directory</dt><dd>{esc(data["root"] or "Repository root")}</dd>'
             f'<dt>Linux AMD64 image</dt><dd><code translate="no">{esc(data["image"])}</code></dd>'
+            f'{review_data(data.get("data") or {})}'
             f'<dt>Build</dt><dd><a class="text-link" href="{link}">Successful Mac Studio run</a></dd></dl>{fields}</section>')
+
+
+def review_data(shape):
+    """What vlyntro.json at the reviewed commit adds: the data it keeps and the migration it runs."""
+    rows = f'<dt>Data</dt><dd>{esc(pages_releases.data_words(shape))}</dd>'
+    if shape.get('migrate'):
+        rows += f'<dt>Migration</dt><dd><code translate="no">{esc(shape["migrate"])}</code></dd>'
+    if shape.get('worker'):
+        rows += f'<dt>Worker</dt><dd><code translate="no">{esc(shape["worker"])}</code></dd>'
+    return rows
 
 
 def domains_section(data):
@@ -350,8 +361,11 @@ def management(data, token, back):
         changes += ('<details><summary>Roll back the last update</summary>'
                     + form('app-rollback', token, instance, phrase_field(f'ROLL BACK {app["project"]}', 'roll back') + button('Roll back', 'secondary'),
                            back, 'stack') + '</details>')
+    shape = data.get('data') or {}
     if changes:
-        explain = ('Rolling back runs the release this application ran before the last update. This application keeps no data.'
+        explain = (('Rolling back runs the release this application ran before the last update. ' +
+                    ('Its database keeps the current schema and data: an older image does not undo a migration.'
+                     if shape.get('database') else 'Data volumes are kept.' if shape.get('volumes') else 'This application keeps no data.'))
                    if data.get('repository') else
                    'Deploy saves a backup first. Rolling back restores the previous version, not the data. '
                    'To bring the data back, restore that backup from Backups.')
@@ -362,6 +376,9 @@ def management(data, token, back):
         if data.get('repository'):
             if data.get('credential_available'):
                 actions.append(form('reveal', token, instance, button('View staging credentials', 'secondary'), back))
+            if (data.get('release_state') or {}).get('production'):
+                actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
+            actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))
         else:
             actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
             actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))
@@ -378,8 +395,35 @@ def management(data, token, back):
         archive = ('<details><summary>Archive</summary><p>Stops the application and shows a paused notice. Data, volumes and backups are kept; '
                    'unarchive to bring it back.</p>' + form('app-archive', token, instance, phrase_field(f'ARCHIVE {app["project"]}', 'archive')
                                                              + button('Archive', 'secondary'), back, 'stack') + '</details>')
+    blocks.append(data_section(data, token, back))
     blocks.append(f'<section class="band"><h2>Manage</h2><div class="actions">{"".join(actions)}</div>{clone}{archive}</section>')
     return ''.join(blocks)
+
+
+def data_section(data, token, back):
+    """What a repository application keeps: its database, data volumes and worker, and the database credentials."""
+    shape, app = data.get('data') or {}, data['app']
+    if not shape.get('stateful'):
+        return ''
+    facts = [('Database', esc(shape['database'] or 'None'))]
+    if shape.get('migrate'):
+        facts.append(('Migration', f'<code translate="no">{esc(shape["migrate"])}</code>'))
+    if shape.get('worker'):
+        facts.append(('Worker', f'<code translate="no">{esc(shape["worker"])}</code>'))
+    if shape.get('volumes'):
+        facts.append(('Data volumes', ', '.join(f'<code translate="no">{esc(name)}</code> at <code translate="no">{esc(path)}</code>'
+                                                for name, path in sorted(shape['volumes'].items()))))
+    dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
+    rotate = ''
+    if shape.get('database') and app['status'] in ('active', 'staged'):
+        rotate = ('<details><summary>Rotate the database credentials</summary><p>A recovery point is taken, the database user gets a '
+                  'new password and the application restarts with the new DATABASE_URL. If it does not come back, the previous '
+                  'password is put back.</p>' + form('app-db-rotate', token, {'instance': app['id']},
+                                                     phrase_field(f'ROTATE {app["project"]}', 'rotate')
+                                                     + button('Rotate credentials', 'secondary'), back, 'stack') + '</details>')
+    return (f'<section class="band" id="data"><h2>Data</h2><p>The database and data volumes are never removed by an update, a '
+            f'rollback or archiving; they are backed up with the application and restored from the Backups page.</p>'
+            f'<dl class="facts">{dl}</dl>{rotate}</section>')
 
 
 # Settings: packages from GitHub and DNS zones ------------------------------------------------------------------
@@ -512,6 +556,8 @@ def github_scan(data, token, operator, base):
                  ('Runtime', esc(scan.get('runtime') or '—')),
                  ('Runtime settings', esc(', '.join(scan.get('env') or [])) or '—'),
                  ('Built in at build time', esc(', '.join(scan.get('build_env') or [])) or '—'),
+                 ('Data', esc(pages_releases.data_words({**scan['data'], 'stateful': True}) if scan.get('data') else
+                              f'Uses {scan["database"]}, not declared' if scan.get('database') else 'None declared')),
                  ('At commit', f'<code translate="no">{esc(scan.get("commit", "")[:12])}</code>')]
         missing = ''.join(f'<li>{esc(item)}</li>' for item in scan.get('missing') or [])
         notes = ''.join(f'<li>{esc(item)}</li>' for item in scan.get('notes') or [])

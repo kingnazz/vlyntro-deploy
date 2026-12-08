@@ -30,6 +30,18 @@ CATEGORIES = ('crm', 'website', 'app')
 SIZES = {'small': 0.5, 'standard': 1.0, 'large': 2.0}
 DATA_CLASSES = ('customer', 'configuration', 'cache')
 JOBS = ('migrate', 'seed-demo', 'create-login', 'export', 'import', 'verify')
+# Phase 8: the PostgreSQL images a reviewed repository application may run. Deploy chooses and pins them; a repository
+# only names a major version in vlyntro.json, so its build can never choose the database image.
+POSTGRES = {
+    '16': 'postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf',
+    '17': 'postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0',
+}
+REVIEWED_DATABASE = {'name': 'app', 'user': 'app'}
+# Per-size defaults for a repository application's database and its one-off migration container.
+DATABASE_LIMITS = {'cpus': 0.5, 'cpu_shares': None, 'mem_limit': 512 * 1024 ** 2, 'mem_reservation': None, 'pids_limit': 256}
+JOB_LIMITS = {'cpus': 0.5, 'mem_limit': 512 * 1024 ** 2, 'pids_limit': 256}
+DATA_ROOT = '/data'
+MAX_REVIEWED_VOLUMES = 4
 GENERATORS = {'hex32': lambda: secrets.token_hex(32), 'hex16': lambda: secrets.token_hex(16),
               'base64-32': lambda: secrets.token_urlsafe(32), 'password': lambda: secrets.token_urlsafe(18)}
 PLACEHOLDER = re.compile(r'\{([a-z][a-z0-9_.]*)\}')
@@ -267,6 +279,65 @@ def check_instance(manifest, instance):
     return instance
 
 
+def postgres_version(image):
+    """The major version of a Deploy-pinned PostgreSQL image, or '' for any other image."""
+    return next((version for version, pinned in POSTGRES.items() if pinned == image), '')
+
+
+def check_reviewed(manifest):
+    """The only shapes a reviewed repository release may take, checked by the controller when it reads the release and
+    again by the agent before it provisions or updates one: a read-only web process, optionally a read-only background
+    worker from the same image, a Deploy-pinned PostgreSQL database with its migration job, and data volumes under /data.
+    Everything has CPU, memory and process limits. Nothing is published: the database is on the project's internal network."""
+    services, public = manifest['services'], manifest['public']
+    check(set(manifest['images']) == {'web'} and 'web' in services and set(services) <= {'web', 'worker'},
+          'A repository release runs one image as a web service and, optionally, a worker')
+    check(public == {'service': 'web', 'roles': ['app', 'custom'], 'primary': 'app'}, 'A repository release serves its web service')
+    check(manifest.get('category') == 'app' and not manifest['branding'] and not manifest['modules'] and not manifest['outbound']
+          and manifest['login']['mode'] == 'gate', 'A repository release is a plain application package')
+    volumes = manifest['volumes']
+    check(len(volumes) <= MAX_REVIEWED_VOLUMES and all(volume == {'class': 'customer'} for volume in volumes.values()),
+          f'A repository release may keep at most {MAX_REVIEWED_VOLUMES} customer data volumes')
+    for name, service in services.items():
+        limits = service.get('resources', {}).get('demo', {})
+        check(service.get('image') == 'web' and service.get('read_only') is True and not service.get('tmpfs')
+              and all(limits.get(key) for key in ('mem_limit', 'cpus', 'pids_limit')),
+              f'The {name} service needs a read-only root and CPU, memory and process limits')
+        mounts = service.get('volumes', {})
+        check(all(path == DATA_ROOT or path.startswith(DATA_ROOT + '/') for path in mounts.values())
+              and len(set(mounts.values())) == len(mounts), f'The {name} service may mount data volumes only under {DATA_ROOT}')
+        if name == 'web':
+            check(service.get('healthcheck') and service['healthcheck'][0] == 'CMD' and not service.get('singleton'),
+                  'The web service needs a health check')
+        else:
+            check(service.get('healthcheck') == ['NONE'] and service.get('singleton') is True and not service.get('port')
+                  and service.get('command'), 'The worker runs its own command once per application and is never served')
+    database = manifest.get('database')
+    if database is None:
+        check(not manifest['jobs'] and 'DATABASE_URL' not in manifest['env'], 'A migration job needs a declared database')
+        return manifest
+    check(postgres_version(database.get('image')) and {key: database.get(key) for key in REVIEWED_DATABASE} == REVIEWED_DATABASE,
+          'The database must be one of the PostgreSQL versions Deploy supports')
+    check(set(manifest['jobs']) == {'migrate'} and manifest['jobs']['migrate'].get('image') == 'web'
+          and not manifest['jobs']['migrate'].get('env'), 'A database release needs exactly one migration job from its own image')
+    check(manifest['env'].get('DATABASE_URL') == {'value': '{db.url}'}, 'The database connection is given as DATABASE_URL')
+    return manifest
+
+
+def compatible(current, updated):
+    """What an update of a reviewed repository application may not change: it never drops a database or a data volume,
+    and it never changes the PostgreSQL major version (a major upgrade needs a dump and restore, which is not automated)."""
+    before, after = current.get('database'), updated.get('database')
+    if before:
+        check(after is not None, 'This update would remove the application’s database. Keep the database in vlyntro.json.')
+        check(postgres_version(after['image']) == postgres_version(before['image']),
+              f'PostgreSQL {postgres_version(before["image"])} cannot change to {postgres_version(after["image"])} in an update. '
+              'Major upgrades need a dump and restore, which Deploy does not automate.')
+    missing = sorted(set(current.get('volumes', {})) - set(updated.get('volumes', {})))
+    check(not missing, 'This update would orphan data volumes: ' + ', '.join(missing))
+    return updated
+
+
 def reviewed_build(instance):
     """Repository builds come from the Mac Studio as linux/amd64 images, staged or released."""
     return bool(instance.get('repository_stage') or instance.get('repository_release'))
@@ -348,7 +419,7 @@ def env_file(env):
 
 
 def _service(name, image, command, networks, mounts, *, tmpfs=(), read_only=False, healthcheck=None, scale=None,
-             env_files=('app.env',), aliases=None, jobs=False, caps=None, shm=None, platform=None):
+             env_files=('app.env',), aliases=None, jobs=False, caps=None, shm=None, platform=None, limits=None):
     out = [f'  {name}:\n', f'    image: "{image}"\n']
     if platform:
         out.append(f'    platform: "{platform}"\n')
@@ -382,6 +453,9 @@ def _service(name, image, command, networks, mounts, *, tmpfs=(), read_only=Fals
         out.append(f'    cap_add: {json.dumps(caps)}\n')
     if shm:
         out.append(f'    shm_size: "{shm}"\n')
+    if limits:
+        # A one-off job's own limits: compose.resources.yaml covers long-running services only.
+        out += [f'    cpus: {limits["cpus"]:g}\n', f'    mem_limit: {limits["mem_limit"]}\n', f'    pids_limit: {limits["pids_limit"]}\n']
     out.append('    security_opt: ["no-new-privileges:true"]\n')
     return out
 
@@ -409,7 +483,9 @@ def render(manifest, instance, edge_network):
     shared = list(dict.fromkeys(mount for service in manifest['services'].values() for mount in service.get('volumes', {}).items()))
     for name, job in manifest['jobs'].items():
         lines += _service(f'job-{name}', manifest['images'][job['image']], None, ('private',),
-                          shared + [('vlyntro-transfer', '/vlyntro/transfer')], jobs=True)
+                          shared + [('vlyntro-transfer', '/vlyntro/transfer')], jobs=True,
+                          platform='linux/amd64' if reviewed_build(instance) else None,
+                          limits=JOB_LIMITS if reviewed_build(instance) else None)
     lines += ['networks:\n', '  private: {internal: true}\n',
               f'  edge: {{external: true, name: "{edge_network}"}}\n', 'volumes:\n']
     names = (['database'] if manifest.get('database') else []) + list(manifest['volumes']) + ['vlyntro-transfer']

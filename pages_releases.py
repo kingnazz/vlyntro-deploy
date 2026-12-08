@@ -10,6 +10,14 @@ STATE_WORDS = {'running': ('in progress', 'In progress'), 'active': ('live', 'Li
 STEP_WORDS = {'done': ('done', 'Done'), 'running': ('in progress', 'In progress'), 'pending': ('pending', 'Waiting'),
               'failed': ('failed', 'Failed'), 'skipped': ('skipped', 'Skipped')}
 KIND_WORDS = {'first': 'First release', 'update': 'Update', 'rollback': 'Rollback'}
+
+
+def data_words(shape):
+    """What a release keeps, in a line: PostgreSQL 17, 2 data volumes and a background worker; or nothing."""
+    parts = [shape.get('database', '')] + ([f'{len(shape["volumes"])} data volume' + ('s' if len(shape['volumes']) > 1 else '')]
+                                           if shape.get('volumes') else []) + (['a background worker'] if shape.get('worker') else [])
+    parts = [part for part in parts if part]
+    return (', '.join(parts[:-1]) + ' and ' + parts[-1]) if len(parts) > 1 else (parts[0] if parts else 'No data (stateless)')
 SIZES = [('small', 'Small', 'Half the release’s CPU and memory limits'), ('standard', 'Standard', 'The release’s own limits'),
          ('large', 'Large', 'Twice the limits')]
 
@@ -52,9 +60,13 @@ def promote_page(data, token, values):
         label = item['label'] + ('' if item['presence'] == 'online' else f' ({item["presence"]})')
         options.append((item['host'], label, hint))
     existing = data['existing']
+    shape = data.get('shape') or {}
+    after = ('Before its migration a recovery point is taken and proved to restore; an unhealthy release is not rolled back '
+             'automatically, because an older image does not undo a migration.' if shape.get('database') else
+             'An unhealthy release is rolled back automatically.')
     targets = ([('', 'A new production application', 'Creates it, routes its domain, checks health, then activates it.')] +
-               [(item['id'], f'Update {item["project"]}', f'Runs {item["version"][:12]} on {item["server"]}. Stop-first replacement; '
-                 'an unhealthy release is rolled back automatically.') for item in existing])
+               [(item['id'], f'Update {item["project"]}', f'Runs {item["version"][:12]} on {item["server"]}. Stop-first replacement. '
+                 + after) for item in existing])
     choose = (f'<form class="stack" method="get" action="{esc(base)}/promote">'
               + (radios('Production application', 'target', targets, data['target']) if existing else '')
               + (radios('Production server', 'server', options, data['server']) if not data['target'] else '')
@@ -70,7 +82,10 @@ def promote_page(data, token, values):
     names = ', '.join(sorted(data['hostnames'].values())) or 'not chosen yet'
     summary = (f'<dl class="release-review"><dt>Project</dt><dd><code translate="no">{esc(data["project"])}</code></dd>'
                f'<dt>Server</dt><dd>{esc(data["server"] or "not chosen yet")}</dd><dt>Domains</dt><dd>{esc(names)}</dd>'
-               f'<dt>Memory reserved</dt><dd>{mib(data["needed"])}</dd><dt>Strategy</dt><dd>Stop-first, health-gated</dd></dl>')
+               f'<dt>Memory reserved</dt><dd>{mib(data["needed"])}</dd><dt>Data</dt><dd>{esc(data_words(shape))}</dd>'
+               + (f'<dt>Migration</dt><dd><code translate="no">{esc(shape["migrate"])}</code></dd>' if shape.get('migrate') else '')
+               + '<dt>Strategy</dt><dd>' + ('Recovery point, restore test, stop-first, migrate, health-gated' if shape.get('database')
+                                             else 'Stop-first, health-gated') + '</dd></dl>')
     variables = ''.join(field(item['label'] + (' (required)' if item['required'] else ''), f'env.{item["name"]}', '',
                               'password' if item['secret'] else 'text', hint=f'{item["name"]}. Sealed to the production server only.',
                               attrs='autocomplete="off"')
@@ -163,11 +178,31 @@ def release_actions(data, token, operator):
             f'{esc(KIND_WORDS.get(latest["kind"], latest["kind"]))} {esc(latest["revision"][:12])}</a> {state(latest["state"])}</p>'
             if latest else '')
     back = ''
+    shape = data.get('data') or {}
     if previous and app['status'] == 'active':
-        phrase = f'ROLL BACK {app["project"]} TO {previous[:12]}'
-        back = ('<details><summary>Roll back</summary><p>Returns to the release this application ran before, stop-first, and checks '
-                'health afterwards. Repository releases have no database, so nothing else changes.</p>'
-                + form('release-rollback', token, {'instance': app['id']}, phrase_field(phrase, 'roll back')
-                       + f'<div class="actions">{button("Roll back", "secondary")}</div>', f'/applications/{app["id"]}', 'stack')
-                + '</details>')
+        target = f'/applications/{app["id"]}'
+        if shape.get('database'):
+            keep = form('release-rollback', token, {'instance': app['id'], 'mode': 'image'},
+                        phrase_field(f'ROLL BACK {app["project"]} TO {previous[:12]} KEEPING DATA', 'roll back')
+                        + f'<div class="actions">{button("Roll back the release", "secondary")}</div>', target, 'stack')
+            point = spec.get('restore_point', '')
+            restore = (form('release-rollback', token, {'instance': app['id'], 'mode': 'restore'},
+                            phrase_field(f'ROLL BACK {app["project"]} TO {previous[:12]} AND RESTORE {point[:8]}', 'roll back and restore')
+                            + f'<div class="actions">{button("Roll back and restore the data", "secondary")}</div>', target, 'stack')
+                       if point else '<p class="muted">The recovery point from before this release is not available; restore a '
+                                     'recovery point from the Backups page instead.</p>')
+            back = ('<details><summary>Roll back</summary>'
+                    f'<p>An older image does not undo a migration. Choose how to return to <code translate="no">{esc(previous[:12])}</code>.</p>'
+                    '<h3>Keep the current data</h3><p>Only if the earlier release works with the current schema. Nothing is restored.</p>'
+                    + keep + '<h3>Restore the data from before this release</h3><p>Rolls back, then restores the recovery point taken '
+                    'just before this release was installed. Changes made since are lost; the agent keeps a pre-restore copy. The '
+                    'application comes back staged, then is activated and checked.</p>' + restore + '</details>')
+        else:
+            phrase = f'ROLL BACK {app["project"]} TO {previous[:12]}'
+            kept = ' Data volumes are kept as they are.' if shape.get('volumes') else ' This release keeps no data, so nothing else changes.'
+            back = ('<details><summary>Roll back</summary><p>Returns to the release this application ran before, stop-first, and checks '
+                    'health afterwards.' + kept + '</p>'
+                    + form('release-rollback', token, {'instance': app['id']}, phrase_field(phrase, 'roll back')
+                           + f'<div class="actions">{button("Roll back", "secondary")}</div>', target, 'stack')
+                    + '</details>')
     return f'<section class="band" id="production"><h2>Production releases</h2>{link}{back}</section>'

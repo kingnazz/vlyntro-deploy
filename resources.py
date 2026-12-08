@@ -135,6 +135,25 @@ def render(spec):
     return ''.join(lines)
 
 
+def parse_rendered(text):
+    """The spec a file written by render() holds. Anything it does not recognise is ignored, never guessed."""
+    spec, service = {}, None
+    for line in text.splitlines():
+        match = re.fullmatch(r'  ([a-z][a-z0-9_-]{0,62}):', line)
+        if match:
+            service = match[1]
+            spec[service] = {key: None for key in FIELDS}
+            continue
+        match = re.fullmatch(r'    (cpus|cpu_shares|mem_limit|mem_reservation|pids_limit): "?([0-9.]+[a-z]?)"?', line)
+        if service and match:
+            key, value = match[1], match[2]
+            spec[service][key] = (float(value) if key == 'cpus' else parse_memory(value) if key.startswith('mem')
+                                  else int(value))
+        elif not line.startswith('    '):
+            service = None if not line.startswith('  ') else service
+    return spec
+
+
 def spec_digest(spec):
     return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]
 

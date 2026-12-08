@@ -14,9 +14,15 @@ What the plan relies on and does not change:
 - immutable releases: the registered manifest digest, the image digest and the repository approval's policy digest;
 - the owned-DNS ledger (``application_dns``) for automatic production names.
 
-A failed health check after an update rolls back to the release that ran before, because repository releases are
-stateless (no database, no volumes: ``repositories.release_manifest``). A release with a database migration would
-need a recovery point first and is refused here until that path exists (see docs/phase-7/production-releases.md).
+A failed health check after an update of a release without a database rolls back to the release that ran before.
+
+Phase 8 adds releases with data (``appspec``): a Deploy-pinned PostgreSQL database with an explicit migration, data
+volumes and a background worker. For those an update first takes a recovery point and proves it restores in an
+isolated container (``protect``), then the agent's upgrade takes its own pre-update point, stops the old release, runs
+the migration and starts the new one. A new release that is unhealthy after its migration is never rolled back
+automatically: an older image does not undo a migration. The operator chooses to fix forward, to roll back the image
+keeping the data, or to roll back and restore the pre-update recovery point (``rollback`` with ``mode=restore``), with
+the data loss that implies spelled out in the typed confirmation.
 """
 import hashlib
 import json
@@ -26,6 +32,7 @@ import sqlite3
 import time
 
 import applications
+import appspec
 import backups
 import lifecycle
 import package
@@ -39,10 +46,15 @@ STALL = 3 * 3600  # A plan whose job has not finished after this is reported, ne
 HEADROOM = 0.10
 KINDS = {'first': ('preflight', 'deploy', 'activate'),
          'update': ('preflight', 'upgrade', 'verify'),
-         'rollback': ('preflight', 'upgrade', 'verify')}
+         'update-data': ('preflight', 'protect', 'upgrade', 'verify'),
+         'rollback': ('preflight', 'upgrade', 'verify'),
+         'rollback-restore': ('preflight', 'upgrade', 'restore', 'activate', 'verify')}
 LABELS = {'preflight': 'Preflight checks', 'deploy': 'Create, route and verify the production instance',
           'activate': 'Activate (background jobs, email and webhooks on)', 'upgrade': 'Replace the running release',
-          'verify': 'Verify HTTPS and health from the server', 'revert': 'Return to the previous release'}
+          'verify': 'Verify HTTPS and health from the server', 'revert': 'Return to the previous release',
+          'protect': 'Back up, and prove the backup restores, before the migration',
+          'restore': 'Restore the pre-update recovery point'}
+RESTORE_FRESH = 8 * 86400
 
 
 def now():
@@ -121,10 +133,14 @@ def verified_on_staging(db, source):
 
 
 def memory_of(manifest, size):
-    service = manifest['services'][manifest['public']['service']]
-    limits = service.get('resources', {})
-    spec = limits.get('production') or limits.get('demo') or {}
-    return int(spec.get('mem_limit', 0) * package.SIZES.get(size, 1.0))
+    """Memory the release reserves at a size: every long-running service, and its database."""
+    total = 0
+    for service in manifest['services'].values():
+        limits = service.get('resources', {})
+        total += (limits.get('production') or limits.get('demo') or {}).get('mem_limit') or 0
+    if manifest.get('database'):
+        total += package.DATABASE_LIMITS['mem_limit']
+    return int(total * package.SIZES.get(size, 1.0))
 
 
 def capacity(executor, host):
@@ -208,9 +224,8 @@ def preflight(executor, source, manifest, server, project, hostnames, size, exis
     immutable = registered is not None and tuple(registered) == (evidence.get('manifest_digest'), 'active')
     check('release', immutable, f'Immutable release {manifest["version"][:12]}, image {manifest["images"]["web"].split("@")[-1][:19]}'
           if immutable else 'The registered release does not match the reviewed manifest')
-    check('stateless', not manifest.get('database') and not manifest['volumes'] and not manifest['jobs'],
-          'Stateless web release: a rollback is a safe image swap' if not manifest.get('database') else
-          'Releases with a database need a migration plan and a recovery point first; not supported yet')
+    ok, detail = data_ready(executor, manifest, server, project, existing)
+    check('data', ok, detail)
     target = next((item for item in executor.fleet.servers() if item['host'] == server), None)
     capabilities = executor.fleet.capabilities(server)
     eligible = (target is not None and target['environment'] == 'production' and target['presence'] == 'online'
@@ -235,6 +250,35 @@ def preflight(executor, source, manifest, server, project, hostnames, size, exis
     check('exclusive', not busy and not planned, 'No other job or release is running for this application' if not (busy or planned)
           else 'Another job or release is in progress for this application')
     return checks
+
+
+def data_ready(executor, manifest, server, project, existing):
+    """Whether this release's data can be protected. A stateless release has none; one with data needs the server's
+    off-host backups, and an update needs the application's backup repository and a release that keeps its data."""
+    shape = appspec.summary(manifest)
+    if not shape['stateful']:
+        return True, 'Stateless web release: a rollback is an image swap'
+    keeps = ', '.join(filter(None, [shape['database'], f'{len(shape["volumes"])} data volume(s)' if shape['volumes'] else '',
+                                    'a background worker' if shape['worker'] else '']))
+    if not executor.fleet.capabilities(server).get('backup'):
+        return False, f'This release keeps data ({keeps}); the server’s agent policy needs off-host backups enabled first'
+    if existing is None:
+        return True, (f'Keeps data ({keeps}). Production starts with an empty database, never staging data, and is '
+                      'backed up off-host from its first hour')
+    try:
+        package.compatible(lifecycle.template(executor, existing['template'], existing['version']), manifest)
+    except ControlError as error:
+        return False, str(error)
+    if not shape['database'] and not shape['volumes']:
+        return True, f'Keeps no data beyond {keeps}'
+    if backups.repository_row(executor, existing['server'], existing['project']) is None:
+        return False, 'This application has no off-host backup repository yet. Protect it on the Backups page first.'
+    return True, (f'Keeps data ({keeps}). Before the migration a recovery point is taken and restored in an isolated '
+                  'container; the agent takes another just before it stops the old release')
+
+
+def stateful_update(manifest):
+    return bool(manifest.get('database') or manifest['volumes'])
 
 
 # Requests ---------------------------------------------------------------------------------------------------------
@@ -300,7 +344,7 @@ def plan_view(executor, actor, operator, request):
             'servers': servers, 'recommended': recommend(servers, needed), 'needed': needed, 'server': server,
             'project': project, 'slug': slug, 'hostnames': hostnames, 'dns': mode, 'size': size, 'existing': existing,
             'target': target_id if target else '', 'checks': checks, 'ready': bool(checks) and all(item['ok'] for item in checks),
-            'namespace': namespace(), 'phrase': f'PROMOTE {project} {source["version"][:12]}',
+            'namespace': namespace(), 'phrase': f'PROMOTE {project} {source["version"][:12]}', 'shape': appspec.summary(manifest),
             'variables': [{'name': name, 'label': entry.get('label', name), 'required': bool(entry.get('required')),
                            'secret': bool(entry.get('secret'))} for name, entry in manifest['env'].items() if entry.get('supply')]}
 
@@ -356,11 +400,12 @@ def promote(executor, actor, request):
             lifecycle.template(executor, target['template'], target['version']), {'project': 'x'}):
         raise ControlError('The new release listens on a different port. Release it as a new application.')
     release_id = secrets.token_hex(8)
+    steps = KINDS['update-data' if kind == 'update' and stateful_update(manifest) else kind]
     plan = {'id': release_id, 'application': target['id'] if target else '', 'source': source['id'],
             'repository': view['source']['repository'], 'revision': source['version'],
             'manifest_digest': source['spec']['repository']['manifest_digest'], 'server': view['server'],
             'project': view['project'], 'hostnames': view['hostnames'], 'kind': kind, 'strategy': 'stop-first',
-            'state': 'running', 'steps': [{'key': key, 'label': LABELS[key], 'status': 'pending', 'detail': ''} for key in KINDS[kind]],
+            'state': 'running', 'steps': [{'key': key, 'label': LABELS[key], 'status': 'pending', 'detail': ''} for key in steps],
             'generation': 0, 'job': '', 'previous': target['version'] if target else '', 'recovery_point': '',
             'lock': f'{view["server"]}/{view["project"]}', 'actor': actor, 'detail': '', 'created': now(), 'updated': now()}
     step(plan, 'preflight', 'done', f'{len(view["checks"])} checks passed', checks=view['checks'])
@@ -421,21 +466,25 @@ def rollback(executor, actor, request):
     previous = next((item for item in reversed(history) if item != row['version']), '')
     if not previous or previous not in row['spec'].get('releases', {}):
         raise ControlError('There is no earlier production release to return to')
-    phrase = f'ROLL BACK {row["project"]} TO {previous[:12]}'
+    manifest = lifecycle.template(executor, row['template'], previous)
+    running = lifecycle.template(executor, row['template'], row['version'])
+    package.compatible(running, manifest)  # The agent refuses it too: a rollback never drops a database or volume.
+    mode, point = rollback_mode(executor, row, running, request)
+    phrase = rollback_phrase(row['project'], previous, running, mode, point)
     if str(request.get('confirmation', '')).strip() != phrase:
         raise ControlError(f'Type {phrase} to roll back')
-    manifest = lifecycle.template(executor, row['template'], previous)
-    if manifest.get('database'):
-        raise ControlError('This release has a database: restore its pre-update recovery point instead')
     evidence = row['spec']['releases'][previous]
+    kind = 'rollback-restore' if mode == 'restore' else 'rollback'
     plan = {'id': secrets.token_hex(8), 'application': row['id'], 'source': row['spec'].get('promoted_from', ''),
             'repository': evidence['repository'], 'revision': previous, 'manifest_digest': evidence['manifest_digest'],
             'server': row['server'], 'project': row['project'], 'hostnames': row['hostnames'], 'kind': 'rollback',
             'strategy': 'stop-first', 'state': 'running',
-            'steps': [{'key': key, 'label': LABELS[key], 'status': 'pending', 'detail': ''} for key in KINDS['rollback']],
-            'generation': 0, 'job': '', 'previous': row['version'], 'recovery_point': '', 'lock': f'{row["server"]}/{row["project"]}',
+            'steps': [{'key': key, 'label': LABELS[key], 'status': 'pending', 'detail': ''} for key in KINDS[kind]],
+            'generation': 0, 'job': '', 'previous': row['version'], 'recovery_point': point, 'lock': f'{row["server"]}/{row["project"]}',
             'actor': actor, 'detail': '', 'created': now(), 'updated': now()}
-    step(plan, 'preflight', 'done', f'Returning {row["version"][:12]} → {previous[:12]}, a release this application ran')
+    step(plan, 'preflight', 'done', f'Returning {row["version"][:12]} → {previous[:12]}, a release this application ran'
+         + (f', then restoring recovery point {point[:8]}' if point else
+            ', keeping the current data' if running.get('database') else ''))
     with executor.store.connection(write=True) as db:
         if db.execute("SELECT 1 FROM jobs WHERE server=? AND project=? AND status IN ('queued','dispatched','running','needs review')",
                       (row['server'], row['project'])).fetchone():
@@ -446,6 +495,34 @@ def rollback(executor, actor, request):
             raise ControlError('Another release is already in progress for this application') from None
         audit(executor, db, actor, plan, 'rollback requested', f'from {row["version"][:12]}')
     return {'release': plan['id']}
+
+
+def rollback_mode(executor, row, running, request):
+    """'image' keeps the data; 'restore' also brings back the recovery point taken just before the current release was
+    installed. A release without a database has only the image rollback."""
+    mode = text(request, 'mode', 10) or 'image'
+    if mode not in ('image', 'restore'):
+        raise ControlError('Choose to keep the data or to restore it')
+    if mode == 'image':
+        return mode, ''
+    if not running.get('database') and not running['volumes']:
+        raise ControlError('This release keeps no data to restore')
+    point = row['spec'].get('release_points', {}).get(row['version'], '')
+    known = {item['snapshot'] for item in backups.recovery_points(executor, row['server'], row['project'])}
+    if not point or point not in known:
+        raise ControlError('The recovery point taken before this release is not available. Restore a recovery point '
+                           'from the Backups page instead.')
+    if 'restore-offsite' not in executor.remote_actions(row['server'], row['project']):
+        raise ControlError('The server’s local policy does not allow restores')
+    return mode, point
+
+
+def rollback_phrase(project, previous, running, mode, point):
+    if mode == 'restore':
+        return f'ROLL BACK {project} TO {previous[:12]} AND RESTORE {point[:8]}'
+    if running.get('database'):
+        return f'ROLL BACK {project} TO {previous[:12]} KEEPING DATA'
+    return f'ROLL BACK {project} TO {previous[:12]}'
 
 
 def resolve(executor, actor, request):
@@ -502,7 +579,7 @@ def advance(executor, plan):
         finish(executor, plan)
         return
     {'deploy': advance_deploy, 'activate': advance_activate, 'upgrade': advance_upgrade, 'verify': advance_verify,
-     'revert': advance_upgrade}[pending['key']](executor, plan, pending)
+     'revert': advance_upgrade, 'protect': advance_protect, 'restore': advance_restore}[pending['key']](executor, plan, pending)
 
 
 def advance_deploy(executor, plan, pending):
@@ -556,6 +633,11 @@ def advance_activate(executor, plan, pending):
     if not plan['job']:
         with executor.store.connection() as db:
             row = db.execute('SELECT status FROM instances WHERE id=?', (plan['application'],)).fetchone()
+        if row is not None and row['status'] == 'active' and plan['kind'] == 'rollback':
+            with executor.store.connection(write=True) as db:
+                step(plan, 'activate', 'done', 'Already active after the restore')
+                save(db, plan)
+            return
         if row is None or row['status'] != 'staged':
             raise ControlError('The production instance is not staged and ready to activate')
         # The same agent go-live a packaged production CRM uses: background jobs, email and webhooks on.
@@ -608,7 +690,11 @@ def advance_upgrade(executor, plan, pending):
         if status in ('queued', 'dispatched', 'running') and not stalled(plan):
             return
         if status == 'succeeded':
-            step(plan, pending['key'], 'done', detail)
+            point = db.execute("SELECT snapshot FROM backups WHERE job=? AND server=? AND project=? ORDER BY created DESC LIMIT 1",
+                               (plan['job'], plan['server'], plan['project'])).fetchone()
+            if point and plan['kind'] == 'update':
+                plan['recovery_point'] = point['snapshot']  # Taken by the agent just before it stopped the old release.
+            step(plan, pending['key'], 'done', detail + (f' Pre-update recovery point {point["snapshot"][:8]}.' if point else ''))
             if pending['key'] == 'revert':
                 remember(db, plan, target)
                 save(db, plan, job='', state='rolled back',
@@ -623,10 +709,86 @@ def advance_upgrade(executor, plan, pending):
                  detail=f'The agent could not start {target[:12]} and restored the previous release, verified: {detail}')
         else:
             step(plan, pending['key'], 'failed', detail or 'The agent has not reported')
+            point = plan['recovery_point'] or next((item.get('snapshot', '') for item in plan['steps'] if item['key'] == 'protect'), '')
             save(db, plan, job='', state='needs review',
                  detail=f'The replacement ended {status if status != "running" else "without a report"}: {detail}. The project '
-                        'may be blocked by the agent recovery gate. Check it on the server; nothing is retried automatically.')
+                        'may be blocked by the agent recovery gate. Check it on the server; nothing is retried automatically.'
+                        + (f' Recovery point {point[:8]} holds the data from before this release.' if point else ''))
         audit(executor, db, 'system:release', plan, 'upgrade ' + status, detail[:120])
+
+
+def advance_protect(executor, plan, pending):
+    """A fresh off-host recovery point, restored in an isolated container and checked, before anything changes."""
+    snapshot = pending.get('snapshot', '')
+    if not plan['job']:
+        if snapshot:
+            job = ensure_job(executor, plan, 'protect', 1, plan['actor'], 'restore-test', {'snapshot': snapshot},
+                             f'Proving recovery point {snapshot[:8]} restores')
+            message = f'Restoring recovery point {snapshot[:8]} in an isolated container'
+        else:
+            job = ensure_job(executor, plan, 'protect', 0, plan['actor'], 'backup-offsite', {'kind': 'pre-migration'},
+                             'Recovery point before the release')
+            message = 'Taking an off-host recovery point'
+        if job is None:
+            return
+        with executor.store.connection(write=True) as db:
+            step(plan, 'protect', 'running', message, **({'snapshot': snapshot} if snapshot else {}))
+            save(db, plan, job=job)
+        return
+    with executor.store.connection(write=True) as db:
+        status, detail, result = job_of(db, plan['job'])
+        if status in ('queued', 'dispatched', 'running') and not stalled(plan):
+            return
+        if status == 'succeeded' and not snapshot:
+            taken = str(result.get('snapshot', ''))
+            known = db.execute('SELECT 1 FROM backups WHERE snapshot=? AND server=? AND project=?',
+                               (taken, plan['server'], plan['project'])).fetchone()
+            if not taken or not known:
+                step(plan, 'protect', 'failed', 'The backup did not report a recovery point')
+                save(db, plan, job='', state='failed', detail='The pre-release backup did not record a recovery point. '
+                     'Nothing was changed; check the Backups page, then promote again.')
+                return
+            step(plan, 'protect', 'running', f'Recovery point {taken[:8]} taken; proving it restores', snapshot=taken)
+            save(db, plan, job='')
+            return
+        tested = db.execute('SELECT status FROM restore_tests WHERE job=?', (plan['job'],)).fetchone() if snapshot else None
+        if status == 'succeeded' and tested and tested['status'] == 'passed':
+            step(plan, 'protect', 'done', f'Recovery point {snapshot[:8]} restored and checked in an isolated container')
+            save(db, plan, job='', recovery_point=snapshot)
+            return
+        what = 'restore test' if snapshot else 'backup'
+        step(plan, 'protect', 'failed', f'The {what} ended {status}: {detail}')
+        save(db, plan, job='', state='failed' if status in ('failed', 'succeeded') else 'needs review',
+             detail=f'The pre-release {what} did not pass ({status}: {detail}). Nothing was changed: the current release '
+                    'keeps running. Fix the backup, then promote again.')
+        audit(executor, db, 'system:release', plan, f'{what} {status}', detail[:120])
+
+
+def advance_restore(executor, plan, pending):
+    """The in-place restore of the pre-update point: staged beside the live data, swapped, checked, started staged.
+    The agent takes a pre-restore point first, so this step can itself be undone from the Backups page."""
+    if not plan['job']:
+        job = ensure_job(executor, plan, 'restore', 0, plan['actor'], 'restore-offsite', {'snapshot': plan['recovery_point']},
+                         f'Restoring recovery point {plan["recovery_point"][:8]}')
+        if job is None:
+            return
+        with executor.store.connection(write=True) as db:
+            step(plan, 'restore', 'running', f'Restoring recovery point {plan["recovery_point"][:8]}')
+            save(db, plan, job=job)
+        return
+    with executor.store.connection(write=True) as db:
+        status, detail, _ = job_of(db, plan['job'])
+        if status in ('queued', 'dispatched', 'running') and not stalled(plan):
+            return
+        if status == 'succeeded':
+            step(plan, 'restore', 'done', detail)
+            save(db, plan, job='')
+            return
+        step(plan, 'restore', 'failed', detail or 'The agent has not reported')
+        save(db, plan, job='', state='needs review' if status != 'failed' else 'failed',
+             detail=f'The restore ended {status}: {detail}. {plan["revision"][:12]} runs on the data it had; the agent '
+                    'kept a pre-restore recovery point. Check the Backups page before acting.')
+        audit(executor, db, 'system:release', plan, 'restore ' + status, detail[:120])
 
 
 def advance_verify(executor, plan, pending):
@@ -661,6 +823,17 @@ def advance_verify(executor, plan, pending):
             save(db, plan, job='')
             return
         step(plan, 'verify', 'failed', f'Not healthy after {HEALTH_ATTEMPTS} checks: {detail or status}')
+        app = db.execute('SELECT template FROM instances WHERE id=?', (plan['application'],)).fetchone()
+        migrated = plan['kind'] == 'update' and bool(lifecycle.template(executor, app['template'], plan['revision']).get('database'))
+        if migrated:
+            # Not rolled back automatically: the older image may not run on the migrated schema, and a restore loses data.
+            save(db, plan, job='', state='failed',
+                 detail=f'{plan["revision"][:12]} is not healthy after its migration, so it was not rolled back automatically: '
+                        f'the database may already have the new schema. Fix forward with a new release; or roll back to '
+                        f'{plan["previous"][:12]} keeping the data, if that release works with the new schema; or roll back '
+                        f'and restore recovery point {(plan["recovery_point"] or "?")[:8]}, which loses changes made since.')
+            audit(executor, db, 'system:release', plan, 'health failed', 'after migration; operator decides')
+            return
         if plan['kind'] == 'update':
             plan['steps'].append({'key': 'revert', 'label': LABELS['revert'], 'status': 'pending', 'detail': ''})
             save(db, plan, job='', detail=f'{plan["revision"][:12]} failed its health checks; restoring {plan["previous"][:12]}')
@@ -684,6 +857,10 @@ def remember(db, plan, revision):
     if revision in spec.get('releases', {}):
         spec['repository'] = spec['releases'][revision]
     spec['production_release'] = plan['id']
+    if plan['kind'] == 'update' and revision == plan['revision'] and plan['recovery_point']:
+        # The data as it was before this release was installed: what "roll back and restore" brings back.
+        points = {**spec.get('release_points', {}), revision: plan['recovery_point']}
+        spec['release_points'] = dict(list(points.items())[-20:])
     db.execute('UPDATE instances SET spec=?, updated=? WHERE id=?', (json.dumps(spec), now(), plan['application']))
 
 

@@ -121,7 +121,7 @@ class ReleaseTests(test_repositories.RepositoryTests):
         staged = self.staged()
         view = self.h.request('release_plan', instance=staged['instance'], server=PROD, slug='shop', domain=HOST)
         self.assertTrue(view['ready'], view['checks'])
-        self.assertEqual({'staging', 'approval', 'release', 'stateless', 'server', 'policy', 'capacity', 'backups', 'domains',
+        self.assertEqual({'staging', 'approval', 'release', 'data', 'server', 'policy', 'capacity', 'backups', 'domains',
                           'exclusive', 'variables'}, {item['key'] for item in view['checks']})
         self.assertEqual(f'PROMOTE app-shop {REVISION[:12]}', view['phrase'])
         with self.assertRaisesRegex(ControlError, 'Operator'):

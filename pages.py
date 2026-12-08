@@ -62,6 +62,11 @@ OK_MESSAGES = {
     'secrets': 'Saved. The application restarts with the new values in a few seconds.',
     'updating': 'Started. A recovery point is taken first; the result appears under History.',
     'archiving': 'Archiving. The application stops and shows a paused notice; its data is kept.',
+    'github': 'GitHub connected. Your repositories are listed under Applications → GitHub repositories.',
+    'refreshed': 'Repository list refreshed.',
+    'approved': 'Approved. This repository can deploy builds of the pinned workflow on the pinned runner.',
+    'revoked': 'Approval revoked. Running applications keep running.',
+    'checked': 'Checked the repository again.', 'suggested': 'Suggestion ready. It changes nothing until you act on it.',
 }
 # Navigation icons: 24-unit strokes drawn inline (the CSP allows no image or font icons from elsewhere).
 _ICON_PATHS = {
@@ -1322,7 +1327,7 @@ def settings(lifecycle_data, onboarding_data, token, operator):
                                + select('Certificates', 'tls', [('acme', 'Public (Let’s Encrypt)'), ('internal', 'Internal CA, for test servers')], current.get('tls', 'acme')) + '</div>'
                                + button('Save onboarding settings', 'secondary'), '/settings', 'stack')
     jump = ''.join(f'<li><a href="#{key}">{label}</a></li>' for key, label in (
-        ('demos', 'Demos'), ('packages', 'Packages'), ('providers', 'Server providers'), ('spending', 'Spending'), ('dns', 'Domains'),
+        ('demos', 'Demos'), ('packages', 'Packages'), ('providers', 'Server providers'), ('spending', 'Spending'), ('dns', 'Domains'), ('github', 'GitHub'),
         ('backups', 'Backups'), ('advanced', 'Advanced')))
     return f'''<section class="hero"><h1>Settings</h1><nav aria-label="Settings sections"><ul class="jump">{jump}</ul></nav></section>
       <section class="band" id="demos"><h2>Demos</h2>{lifecycle_form or esc(json.dumps(values))}</section>

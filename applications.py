@@ -318,7 +318,9 @@ def review_repository(executor, actor, request):
     if token and not re.fullmatch(r'[A-Za-z0-9_]{20,255}', token):
         raise ControlError('Paste a read-only GitHub token for the selected repository')
     repository = f'{owner}/{repo}'.lower()
-    trusted = repositories.policy(repository)
+    trusted = trusted_policy(executor, repository)
+    # A repository the connected GitHub App lists is read with its short-lived installation token.
+    token = token or github_app().token_for(executor, repository)
     if branch != trusted['branch']:
         raise ControlError('Choose the approved branch for this repository')
     target = text(request, 'instance', 16)
@@ -351,6 +353,16 @@ def review_repository(executor, actor, request):
         db.execute('INSERT INTO repository_reviews (id, actor, expires, release) VALUES (?,?,?,?)',
                    (review, actor, now() + repositories.REVIEW_LIFETIME, json.dumps(release)))
     return {'review': review, **{key: value for key, value in release.items() if key != 'manifest'}}
+
+
+def github_app():
+    import github_app as module  # Imported late: github_app builds on this module.
+    return module
+
+
+def trusted_policy(executor, repository):
+    """The administrator's environment entry, else an operator's approval made through Connect GitHub."""
+    return repositories.policy(repository, github_app().approved_policy(executor, repository))
 
 
 def repository_review_view(executor, actor, operator, request):
@@ -403,7 +415,7 @@ def approved_review(executor, actor, request):
     review = repository_review_view(executor, actor, True, request)
     with executor.store.connection() as db:
         approved = json.loads(db.execute('SELECT release FROM repository_reviews WHERE id=?', (review['review'],)).fetchone()[0])
-    trusted = repositories.policy(approved['repository'])
+    trusted = trusted_policy(executor, approved['repository'])
     if repositories.policy_digest(trusted) != approved['policy_digest']:
         raise ControlError('Repository policy changed. Review the release again.')
     return {**approved, 'review': review['review']}

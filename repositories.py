@@ -34,10 +34,24 @@ MAX_ARCHIVE = 256 * 1024
 REVIEW_LIFETIME = 900
 
 
-def policy(repository):
-    """Administrator-owned policy. GitHub form fields never choose the trusted builder."""
+def administered(repository):
+    """The administrator's entry for a repository in the controller environment, unvalidated, or None."""
     try:
-        entry = json.loads(os.environ.get('VLYNTRO_REPOSITORY_POLICY', '{}')).get(repository.lower())
+        entries = json.loads(os.environ.get('VLYNTRO_REPOSITORY_POLICY') or '{}')
+    except ValueError:
+        return None
+    return entries.get(repository.lower()) if isinstance(entries, dict) else None
+
+
+def policy(repository, approved=None):
+    """The trusted builder for a repository. The administrator's environment entry wins; otherwise an operator's
+    approval made through Connect GitHub (``approved``). GitHub form fields never choose the trusted builder."""
+    entry = administered(repository)
+    return validate(approved if entry is None else entry)
+
+
+def validate(entry):
+    try:
         if (not isinstance(entry, dict) or
                 not WORKFLOW.fullmatch(entry['workflow']) or not SHA.fullmatch(entry['blob']) or
                 not package.DIGEST_IMAGE.fullmatch(entry['image'] + '@sha256:' + '0' * 64) or

@@ -283,8 +283,9 @@ def _modules():
     import infrastructure
     import applications
     import github_app
+    import releases
     # backups last among the Phase 3-4 modules: it wraps other modules' job builds.
-    return [resources, lifecycle, promotion, onboarding, backups, infrastructure, applications, github_app]
+    return [resources, lifecycle, promotion, onboarding, backups, infrastructure, applications, github_app, releases]
 
 
 SLUG = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')

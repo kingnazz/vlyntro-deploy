@@ -632,6 +632,8 @@ pre { color: var(--ink); background: var(--paper); padding: 12px; border-radius:
 .app .deploy-steps .step.current .mark { background: var(--here); border-color: var(--ink); }
 .app .deploy-steps .step .name { font-weight: 650; }
 .app .deploy-steps .muted { font-size: 13px; overflow-wrap: anywhere; }
+.app .deploy-steps.wide .step { grid-template-columns: 14px minmax(0, 1fr) auto; }
+.app .deploy-steps.wide .muted { grid-column: 2 / -1; }
 .app .jump { list-style: none; padding: 0; margin: 16px 0 0; display: flex; flex-wrap: wrap; gap: 6px 18px; }
 .app .jump a { color: var(--accent); font-weight: 650; font-size: 13.5px; text-decoration: none; display: inline-block; padding: 8px 0; }
 .app .jump a:hover { text-decoration: underline; text-underline-offset: .2em; }

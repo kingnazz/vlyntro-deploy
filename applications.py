@@ -439,6 +439,7 @@ def update_repository(executor, actor, request):
     """Move a staged repository application to a newly reviewed commit, through the agent's fail-closed upgrade."""
     approved = approved_review(executor, actor, request)
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    released(row)
     if approved.get('update_of') != row['id']:
         raise ControlError('This review was made for another application')
     if str(request.get('confirmation', '')).strip() != f'UPDATE {row["project"]}':
@@ -563,7 +564,13 @@ def queue_provision(executor, actor, instance_id):
     row = lifecycle.instance_row(executor, instance_id)
     manifest = lifecycle.template(executor, row['template'], row['version'])
     spec = row['spec']
-    if spec.get('repository'):
+    released = bool(spec.get('production_release'))
+    if released:
+        # Phase 7: a release promoted from staging. Checked again here, because the server may have changed since.
+        target = next((item for item in executor.fleet.servers() if item['host'] == row['server']), {})
+        if target.get('environment') != 'production' or not executor.fleet.capabilities(row['server']).get('repository_release'):
+            raise ControlError('The production server no longer accepts repository releases')
+    elif spec.get('repository'):
         if not executor.fleet.capabilities(row['server']).get('repository_stage'):
             raise ControlError('The target agent has not enabled repository staging')
         target = next((item for item in executor.fleet.servers() if item['host'] == row['server']), {})
@@ -580,10 +587,12 @@ def queue_provision(executor, actor, instance_id):
     instance = package.check_instance(manifest, {'profile': profile, 'project': row['project'], 'branding': spec['branding'],
                                                  'modules': spec['modules'], 'hostnames': row['hostnames'],
                                                  'size': spec['deploy']['size'],
-                                                 **({'repository_stage': True} if spec.get('repository') else {}),
+                                                 **({'repository_release': True} if released else
+                                                    {'repository_stage': True} if spec.get('repository') else {}),
                                                  **({'activation': 'staged'} if profile == 'production' else {})})
     sealed = lifecycle.seal_for(lifecycle.box_key(executor, row['server']), login, row['job'], 'login')
-    args = {'manifest': manifest, 'instance': instance, 'login': sealed, 'gate': spec['gate'], 'sample_data': spec['sample_data']}
+    args = {'manifest': manifest, 'instance': instance, 'login': sealed, 'gate': spec['gate'], 'sample_data': spec['sample_data'],
+            **({'supplied': spec['supplied_sealed']} if released and spec.get('supplied_sealed') else {})}
     queued = executor.store.enqueue(actor, row['server'], row['project'], 'provision', args,
                                     f'Deploying {manifest["title"]} {manifest["version"]}', row['job'])
     if queued is None:
@@ -782,7 +791,8 @@ def set_step(db, instance_id, key, kind='deploy', **values):
 
 def advance_health(executor, row, step):
     spec = json.loads(row['spec'])
-    strict = bool(spec.get('repository'))
+    released = bool(spec.get('production_release'))
+    strict = bool(spec.get('repository')) and not released
     hostnames = set(json.loads(row['hostnames']).values())
     if 'health-check' not in executor.remote_actions(row['server'], row['project']):
         return
@@ -793,11 +803,12 @@ def advance_health(executor, row, step):
             if status in ('queued', 'dispatched', 'running'):
                 return
             probes = result.get('hosts', {})
+            trusted = lambda host, probe: (probe.get('certificate') == 'public' or host.endswith('.test')
+                                           and probe.get('certificate') == 'internal')
             verified = set(probes) == hostnames and all(
-                probe.get('verified') and (probe.get('certificate') == 'public' or host.endswith('.test')
-                                            and probe.get('certificate') == 'internal')
+                (200 <= int(probe.get('status') or 0) < 400 if released else probe.get('verified')) and trusted(host, probe)
                 for host, probe in probes.items())
-            if status == 'succeeded' and result.get('healthy') and (verified or not strict):
+            if status == 'succeeded' and result.get('healthy') and (verified or not (strict or released)):
                 mark(db, row['instance'], 'https', 'done', detail)
                 set_step(db, row['instance'], 'https', checks=probes)
                 return
@@ -897,8 +908,14 @@ def versions(executor, name):
                                                   (name,))]
 
 
+def released(row):
+    if row['spec'].get('production_release'):
+        raise ControlError('This is a production release: promote a staged commit or roll back from its Releases tab')
+
+
 def update(executor, actor, request, rollback=False):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    released(row)
     target = text(request, 'version', 40, True)
     if row['spec'].get('repository') and (not rollback or target not in row['spec'].get('releases', {})):
         raise ControlError('Review a new commit with Deploy a new commit. Rollback returns only to a release this application ran.')
@@ -917,6 +934,7 @@ def update(executor, actor, request, rollback=False):
 
 def rollback(executor, actor, request):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    released(row)
     if str(request.get('confirmation', '')).strip() != f'ROLL BACK {row["project"]}':
         raise ControlError(f'Type ROLL BACK {row["project"]} to roll back')
     with executor.store.connection() as db:
@@ -1039,6 +1057,7 @@ def unarchive(executor, actor, request):
 def go_live(executor, actor, request):
     """A production application deployed staged: turn on email, background jobs and webhooks. Typed, with a recovery point first."""
     row = managed(executor, text(request, 'instance', 16, True), ('staged',))
+    released(row)
     if row['spec'].get('promotion'):
         raise ControlError('This CRM came from a demo: go live from its promotion, which also retires the demo')
     if str(request.get('confirmation', '')).strip() != f'GO LIVE {row["project"]}':
@@ -1058,7 +1077,7 @@ def go_live(executor, actor, request):
 
 def check_health(executor, actor, request):
     row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
-    if row['spec'].get('repository'):
+    if row['spec'].get('repository') and not row['spec'].get('production_release'):
         raise ControlError('Use the authenticated staging URL to verify an existing repository deployment')
     job = executor.store.enqueue(actor, row['server'], row['project'], 'health-check', {}, 'Checking HTTPS and health')
     if job is None:
@@ -1150,13 +1169,22 @@ def app_view(executor, actor, operator, request):
         resolved = resolution.get('ready') is True or dns.get('status') == 'done'
         certificate = probe.get('certificate', '')
         ready = resolved and https.get('status') == 'done' and row['status'] in ('active', 'staged')
-        domains.append({'host': hostname, 'kind': 'Automatic staging' if repository and role == 'app' else 'Custom',
+        domains.append({'host': hostname, 'kind': ('Production' if row['spec'].get('production_release') else 'Automatic staging')
+                        if repository and role == 'app' else 'Custom',
                         'dns': 'Verified' if resolved else 'Action required' if dns.get('status') == 'failed' else
                                'Record created' if hostname in owned else 'Pending' if dns else 'Unverified',
                         'ssl': {'public': 'Public certificate', 'internal': 'Internal certificate', 'invalid': 'Invalid',
                                 'unreachable': 'Unreachable'}.get(certificate, 'Pending' if https else 'Unverified'),
                         'ready': ready})
-    return {'app': {**{key: value for key, value in row.items() if key != 'spec'}, 'company': company,
+    release_state = {}
+    if row['spec'].get('production_release'):
+        with executor.store.connection() as db:
+            latest = db.execute('SELECT id, kind, revision, state FROM production_releases WHERE application=? '
+                                'ORDER BY created DESC LIMIT 1', (row['id'],)).fetchone()
+        release_state = {'production': True, 'history': row['spec'].get('production_history', []),
+                         'latest': dict(latest) if latest else None}
+    return {'release_state': release_state,
+            'app': {**{key: value for key, value in row.items() if key != 'spec'}, 'company': company,
                     'category': category(manifest), 'spec': {key: value for key, value in row['spec'].items() if key in (
                         'deploy', 'cloned_from', 'branding', 'modules', 'promotion')}},
             'title': manifest['title'], 'database': manifest.get('database', {}).get('engine', '') if manifest.get('database') else '',

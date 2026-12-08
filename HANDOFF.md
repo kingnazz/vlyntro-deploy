@@ -7,6 +7,9 @@ holds or transfers private keys, and nothing below weakens Cloudflare Access, th
 rollback target. See [Release record: phase-5.13](#release-record-phase-513) at the end of this file. The sections
 below are kept as the Phase 6 procedure; the December 4 note that follows is historical.
 
+**Phase 7 (production releases of repository applications)** is on a branch for review, not released: see
+[docs/phase-7](docs/phase-7/README.md) and its [rollout notes](docs/phase-7/rollout.md).
+
 **December 4, 2026, 11:47 a.m. Pacific — rollout held before production or staging changes.** A pinned SSH probe
 on `vlyntro-core-01` found `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, on the
 controller, dashboard, and both gateways. The live AMD64 image reference is

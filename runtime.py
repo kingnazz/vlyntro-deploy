@@ -208,14 +208,32 @@ def checked_policy(path):
     return rules
 
 
+SENSITIVE_LINE = re.compile(r'(?i)authorization|password|passwd|secret|token|cookie|api[-_ ]?key|private key|://[^/\s]+@')
+# Credentials that are recognisable without a keyword nearby: JWTs, GitHub, Anthropic, OpenAI, Stripe, Slack, AWS keys.
+BARE_SECRET = re.compile(r'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}'
+                         r'|\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|\bxox[abprs]-[A-Za-z0-9-]{10,}'
+                         r'|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b')
+
+
 def redact_logs(data):
-    lines = []
-    for line in data.decode('utf-8', 'replace').splitlines()[-80:]:
+    """The last 80 lines with keyword lines, recognisable credentials and whole PEM blocks removed."""
+    lines, block = [], False
+    for line in data.decode('utf-8', 'replace').splitlines()[-400:]:
         line = re.sub(r'[\x00-\x1f\x7f]', '', line)
-        if re.search(r'(?i)authorization|password|passwd|secret|token|cookie|api[-_ ]?key|private key|://[^/\s]+@', line):
+        if '-----BEGIN' in line:
+            block = True
+        if block:
+            if '-----END' in line:
+                block = False
+            if lines and lines[-1] == '[sensitive block omitted]':
+                continue
+            line = '[sensitive block omitted]'
+        elif SENSITIVE_LINE.search(line):
             line = '[sensitive line omitted]'
+        else:
+            line = BARE_SECRET.sub('[redacted]', line)
         lines.append(line[:700])
-    return '\n'.join(lines)
+    return '\n'.join(lines[-80:])
 
 
 def service_logs(project, rule):

@@ -213,6 +213,89 @@ def seed_applications(service, request, ids):
 
 
 GITHUB_DRAFT = '9e1d4c7a2b6f0835'
+STAGED_APP = '5a7e0c11b2d3e4f6'
+PRODUCTION_APP = '6b8f1d22c3e4f5a7'
+
+
+def seed_releases(service):
+    """Phase 7: a staged repository app, its production copy on northwind-vps, and three releases (first, update, and an
+    update that failed its health checks and was rolled back automatically). Synthetic rows only."""
+    import importlib.util
+    import applications
+    import package
+    import repositories
+    spec = importlib.util.spec_from_file_location('reference_release', ROOT / 'ops/reference-nextjs/release.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    repository, at = 'kingnazz/harbor-booking', int(time.time())
+    revisions = ['3' * 40, '4' * 40, '5' * 40]
+    with service.store.connection(write=True) as db:
+        caps = json.loads(db.execute("SELECT capabilities FROM telemetry WHERE server='northwind-vps'").fetchone()[0])
+        db.execute("UPDATE telemetry SET capabilities=? WHERE server='northwind-vps'",
+                   (json.dumps({**caps, 'repository_release': True}),))
+        db.execute("UPDATE servers SET address='192.0.2.88' WHERE host='northwind-vps'")
+    evidence = {}
+    for run, revision in enumerate(revisions, start=7101):
+        release = module.release(repository, revision, run, 'ghcr.io/kingnazz/harbor-booking' + DIGEST, root='')
+        manifest = package.validate(release['manifest'])
+        with service.store.connection(write=True) as db:
+            applications.register_release(db, manifest, package.digest(manifest), OPERATOR)
+        trusted = applications.trusted_policy(service, repository)
+        evidence[revision] = {'repository': repository, 'branch': 'main', 'root': '', 'revision': revision, 'run': run,
+                              'image': manifest['images']['web'], 'manifest_digest': package.digest(manifest),
+                              'policy_digest': repositories.policy_digest(trusted), 'framework': 'nextjs'}
+    name = manifest['name']
+    staged_spec = {'branding': {}, 'modules': [], 'gate': True, 'sample_data': False, 'category': 'app', 'login_email': 'owner@x.test',
+                   'gate_user': 'harbor', 'repository': evidence[revisions[2]], 'releases': evidence,
+                   'deploy': {'size': 'standard', 'backups': 'off', 'dns': 'managed', 'environment': 'development'}}
+    prod_spec = {'branding': {}, 'modules': [], 'gate': False, 'sample_data': False, 'category': 'app', 'login_email': 'owner@x.test',
+                 'gate_user': 'harbor', 'repository': evidence[revisions[1]], 'releases': evidence, 'production_release': 'r3',
+                 'production_history': revisions[:2], 'promoted_from': STAGED_APP,
+                 'deploy': {'size': 'standard', 'backups': 'daily', 'dns': 'manual', 'environment': 'production'}}
+    with service.store.connection(write=True) as db:
+        db.execute("INSERT INTO instances VALUES (?,'','vlyntro-core-01','dev-harbor-booking','development',?,?,'active',?,?,0,?,?,'','')",
+                   (STAGED_APP, name, revisions[2], json.dumps({'app': f'harbor-booking-stage-{STAGED_APP}.apps.vlyntro.test'}),
+                    json.dumps(staged_spec), at - 7200, at - 600))
+        db.execute("INSERT INTO instances VALUES (?,'','northwind-vps','app-harbor-booking','production',?,?,'active',?,?,0,?,?,'','')",
+                   (PRODUCTION_APP, name, revisions[1], json.dumps({'app': 'book.harbor-dental.example'}), json.dumps(prod_spec),
+                    at - 86400 * 3, at - 1200))
+        done = lambda key, detail: {'key': key, 'status': 'done', 'detail': detail, 'at': at - 900}
+        applications.deployment(db, STAGED_APP, 'deploy', ['provision', 'dns', 'https', 'backups'], OPERATOR, 'Staged from GitHub')
+        db.execute("UPDATE deployments SET status='succeeded', steps=? WHERE instance=?",
+                   (json.dumps([done('provision', 'Running'), done('dns', 'Record created'), done('https', 'Authenticated health 200'),
+                                {'key': 'backups', 'status': 'skipped', 'detail': 'No backups for staging'}]), STAGED_APP))
+        applications.deployment(db, PRODUCTION_APP, 'deploy', ['provision', 'dns', 'https', 'backups'], OPERATOR, 'Promoted to production')
+        db.execute("UPDATE deployments SET status='succeeded', steps=? WHERE instance=?",
+                   (json.dumps([done('provision', 'app-harbor-booking is running'), done('dns', 'book.harbor-dental.example A 192.0.2.88'),
+                                done('https', 'Public certificate, health 200'), done('backups', 'Backed up every 24 hours')]), PRODUCTION_APP))
+        checks = [{'key': key, 'ok': True, 'detail': detail} for key, detail in (
+            ('staging', 'Ran healthy on staging'), ('approval', 'Repository approval and pinned workflow unchanged'),
+            ('server', 'Northwind production accepts reviewed releases'), ('capacity', '256 MiB fits: 2,940 MiB free'),
+            ('backups', 'Off-host backups are configured'), ('domains', 'Production hostnames are free'))]
+        label = {'preflight': 'Preflight checks', 'deploy': 'Create, route and verify the production instance',
+                 'activate': 'Activate (background jobs, email and webhooks on)', 'upgrade': 'Replace the running release',
+                 'verify': 'Verify HTTPS and health from the server', 'revert': 'Return to the previous release'}
+        rows = [('r1', 'first', revisions[0], '', 'active', [('preflight', 'done', '11 checks passed'),
+                 ('deploy', 'done', 'provision: done; dns: done; https: done; backups: done'), ('activate', 'done', 'Went live')],
+                 f'{revisions[0][:12]} is live on northwind-vps', 86400 * 3),
+                ('r2', 'update', revisions[1], revisions[0], 'active', [('preflight', 'done', '10 checks passed'),
+                 ('upgrade', 'done', f'Updated from {revisions[0][:12]} to {revisions[1][:12]}'), ('verify', 'done', 'book.harbor-dental.example: healthy')],
+                 f'{revisions[1][:12]} is live on northwind-vps', 86400),
+                ('r3', 'update', revisions[2], revisions[1], 'rolled back', [('preflight', 'done', '10 checks passed'),
+                 ('upgrade', 'done', f'Updated from {revisions[1][:12]} to {revisions[2][:12]}'),
+                 ('verify', 'failed', 'Not healthy after 10 checks: book.harbor-dental.example: public 502'),
+                 ('revert', 'done', f'Rolled back from {revisions[2][:12]} to {revisions[1][:12]}')],
+                 f'{revisions[2][:12]} was not healthy, so {revisions[1][:12]} was restored and verified to start.', 1200)]
+        for ident, kind, revision, previous, state, steps, detail, age in rows:
+            steps = [{'key': key, 'label': label[key], 'status': status, 'detail': text, 'at': at - age,
+                      **({'checks': checks} if key == 'preflight' else {})} for key, status, text in steps]
+            db.execute('INSERT INTO production_releases (id, application, source, repository, revision, manifest_digest, server, '
+                       'project, hostnames, kind, strategy, state, steps, generation, job, previous, recovery_point, lock, actor, '
+                       "detail, created, updated) VALUES (?,?,?,?,?,?,'northwind-vps','app-harbor-booking',?,?,'stop-first',?,?,3,'',?,'',"
+                       'NULL,?,?,?,?)',
+                       (ident, PRODUCTION_APP, STAGED_APP, repository, revision, evidence[revision]['manifest_digest'],
+                        json.dumps({'app': 'book.harbor-dental.example'}), kind, state, json.dumps(steps), previous, OPERATOR,
+                        detail, at - age, at - age + 300))
 
 
 def seed_github(service):
@@ -395,6 +478,7 @@ def main():
     seed(service, base, request)
     seed_app_metrics(service)
     seed_github(service)
+    seed_releases(service)
     control = base / 'control.sock'
     controller = executor.serve(control, executor.RequestHandler, service)
     threading.Thread(target=controller.serve_forever, daemon=True).start()

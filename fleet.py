@@ -84,6 +84,7 @@ def check_capabilities(value):
              if isinstance(value.get(key), list)}
     return {'packages': True, **lists, 'proxy': value.get('proxy') is True, 'backup': value.get('backup') is True,
             **({'repository_stage': True} if value.get('repository_stage') is True else {}),
+            **({'repository_release': True} if value.get('repository_release') is True else {}),
             **{key: value[key] for key in ('max_projects', 'projects') if type(value.get(key)) is int}}
 
 

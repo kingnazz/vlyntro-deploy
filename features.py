@@ -235,9 +235,26 @@ def backups_view(executor, actor, operator, request):
     return {'policies': policies, 'backups': backups, 'store': 'not configured'}
 
 
+ROLLUP_EVERY = 300
+
+
+def rollup_tick(executor):
+    """Summarise metric samples into 15-minute and 6-hour rollups and prune raw samples past 48 hours.
+
+    Ranges longer than 48 hours read only the rollups, so without this the 7 and 30 day charts stay empty and
+    raw samples are kept forever. The first run summarises all retained history; later runs take a fraction of a second.
+    """
+    now = time.monotonic()
+    if now - getattr(executor, 'rolled_up', -ROLLUP_EVERY) < ROLLUP_EVERY:
+        return
+    executor.rolled_up = now
+    executor.fleet.metrics.rollup()
+
+
 def install(executor, state_dir):
     executor.views.update(fleet=fleet_view, server=server_view, job=job_view, audit=audit_view, backups=backups_view,
                           usage=usage_view, **{'app-usage': app_usage_view})
+    executor.ticks.append(rollup_tick)
     executor.operator_routes.update({'enroll-code': issue_code, 'remote-logs': remote_logs,
                                      'server-update': lambda executor, actor, request: executor.fleet.update(actor, request)})
     for action in REMOTE_COMPOSE:

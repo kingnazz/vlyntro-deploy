@@ -86,6 +86,23 @@ class FleetTests(unittest.TestCase):
         self.assertIn('client-northwind', detail['isolation'])
         self.assertNotIn('services', detail['snapshot'])
 
+    def test_controller_tick_rolls_up_metrics_for_long_ranges(self):
+        self.h.add_agent('vlyntro-core-01').telemetry()
+        metrics = self.h.executor.fleet.metrics
+        start = (NOW - 3 * 86400) // 60 * 60
+        for minute in range(0, 3 * 1440, 15):
+            metrics.record('vlyntro-core-01', start + minute * 60, [('host', 'cpu', 20)])
+        self.assertEqual(self.h.request('usage', VIEW, range='7d')['series']['cpu'], [])
+        self.h.executor.tick()
+        self.assertTrue(self.h.request('usage', VIEW, range='7d')['series']['cpu'])
+        with metrics.connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM samples WHERE at < ?', (NOW - 49 * 3600,)).fetchone()[0], 0)
+            rolled = db.execute('SELECT count(*) FROM rollups').fetchone()[0]
+        metrics.record('vlyntro-core-01', NOW - 4 * 86400, [('host', 'cpu', 20)])
+        self.h.executor.tick()  # Within five minutes of the last rollup: nothing new is summarised.
+        with metrics.connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM rollups').fetchone()[0], rolled)
+
     def test_enrollment_code_is_single_use_and_controller_key_is_pinned(self):
         self.h.request('register', host='arcsales-01', label='ArcSales', environment='production')
         code = self.h.request('enroll-code', server='arcsales-01')

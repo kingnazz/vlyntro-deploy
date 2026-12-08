@@ -100,7 +100,9 @@ class GitHubRelease:
         if path == f'/actions/runs/{self.run}/artifacts':
             stream = io.BytesIO()
             with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr('release.json', json.dumps(self.release))
+                # A fixed timestamp keeps the bytes, and so the digest, identical across calls on a slow runner.
+                archive.writestr(zipfile.ZipInfo('release.json', (2026, 1, 1, 0, 0, 0)), json.dumps(self.release),
+                                 zipfile.ZIP_DEFLATED)
             trusted = stream.getvalue()
             if self.archive is None:
                 self.archive = trusted

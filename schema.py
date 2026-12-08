@@ -302,6 +302,21 @@ GITHUB_APP = [
 ]
 
 
+# Phase 7: production releases of reviewed repository applications. Additive: the previous image opens the database.
+# lock is '<server>/<project>' while a release is running or needs review, NULL otherwise; UNIQUE allows many NULLs.
+PRODUCTION_RELEASES = [
+    '''CREATE TABLE IF NOT EXISTS production_releases (
+        id TEXT PRIMARY KEY, application TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, repository TEXT NOT NULL,
+        revision TEXT NOT NULL, manifest_digest TEXT NOT NULL, server TEXT NOT NULL, project TEXT NOT NULL,
+        hostnames TEXT NOT NULL, kind TEXT NOT NULL, strategy TEXT NOT NULL, state TEXT NOT NULL, steps TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 0, job TEXT NOT NULL DEFAULT '', previous TEXT NOT NULL DEFAULT '',
+        recovery_point TEXT NOT NULL DEFAULT '', lock TEXT UNIQUE, actor TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+        created INTEGER NOT NULL, updated INTEGER NOT NULL
+    )''',
+    'CREATE INDEX IF NOT EXISTS production_release_state ON production_releases(state, created)',
+]
+
+
 def _apply(db, statements):
     for statement in statements:
         if 'ADD COLUMN' in statement:
@@ -352,6 +367,7 @@ def migrate(db):
     # Independent, additive application tables coexist with the ArcArchive schema migration.
     _apply(db, REPOSITORY_HOSTING)
     _apply(db, GITHUB_APP)
+    _apply(db, PRODUCTION_RELEASES)
 
 
 def verify_chain(db):

@@ -59,11 +59,21 @@ def register_template(executor, actor, request):
     with executor.store.connection(write=True) as db:
         if db.execute('SELECT 1 FROM templates WHERE name=? AND version=?', (manifest['name'], manifest['version'])).fetchone():
             raise ControlError('This template version is already registered. Publish a new version instead.')
+        owner = source_of(manifest)
+        for (existing,) in db.execute('SELECT manifest FROM templates WHERE name=?', (manifest['name'],)):
+            if source_of(json.loads(existing)) != owner:
+                # Otherwise another repository could publish a "newer version" of an application it does not own and
+                # be offered as its update, with that application's data and secrets.
+                raise ControlError(f'{manifest["name"]} belongs to another source. Choose a different package name.')
         db.execute("INSERT INTO templates VALUES (?,?,?,?,?,'active',?,?)",
                    (manifest['name'], manifest['version'], manifest['title'], json.dumps(manifest), package.digest(manifest),
                     actor, now()))
         audit(executor, db, actor, 'controller', manifest['name'], 'template', 'registered', manifest['version'])
     return {'name': manifest['name'], 'version': manifest['version']}
+
+
+def source_of(manifest):
+    return str((manifest.get('source') or {}).get('repository', '')).lower()
 
 
 def template(executor, name, version=''):

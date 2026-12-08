@@ -260,7 +260,16 @@ def check_instance(manifest, instance):
     if 'repository_stage' in instance:
         check(instance['repository_stage'] is True and instance['profile'] == 'demo',
               'repository staging requires the isolated demo profile')
+    if 'repository_release' in instance:
+        # Phase 7: a reviewed repository release promoted to production. Never gated, never combined with staging.
+        check(instance['repository_release'] is True and instance['profile'] == 'production'
+              and 'repository_stage' not in instance, 'a repository release runs only on the production profile')
     return instance
+
+
+def reviewed_build(instance):
+    """Repository builds come from the Mac Studio as linux/amd64 images, staged or released."""
+    return bool(instance.get('repository_stage') or instance.get('repository_release'))
 
 
 def substitute(template, values):
@@ -314,8 +323,10 @@ def environment(manifest, instance, generated, supplied):
 
 def database_env(manifest, generated):
     database = manifest['database']
-    return {'POSTGRES_USER': database['user'], 'POSTGRES_DB': database['name'],
-            'POSTGRES_PASSWORD': generated.setdefault('__db_password', GENERATORS['hex32']())}
+    password = generated.setdefault('__db_password', GENERATORS['hex32']())
+    # The value may come back from a recovery point; it is only ever a generated hex secret.
+    check(isinstance(password, str) and re.fullmatch(r'[0-9a-f]{32,128}', password), 'the stored database password is invalid')
+    return {'POSTGRES_USER': database['user'], 'POSTGRES_DB': database['name'], 'POSTGRES_PASSWORD': password}
 
 
 def job_invocation(manifest, instance, generated, name, login=None):
@@ -330,6 +341,9 @@ def job_invocation(manifest, instance, generated, name, login=None):
 
 def env_file(env):
     """Compose env file with single-quoted literal values (no interpolation)."""
+    for name, value in env.items():
+        check(re.fullmatch(r'[A-Z_][A-Z0-9_]{0,63}', name) and isinstance(value, str) and SAFE_VALUE.fullmatch(value),
+              f'value for {name} contains unsupported characters')
     return ''.join(f"{name}='{value}'\n" for name, value in sorted(env.items()))
 
 
@@ -390,7 +404,7 @@ def render(manifest, instance, edge_network):
                           ('private', 'edge') if public else ('private',), list(service.get('volumes', {}).items()),
                           tmpfs=service.get('tmpfs', ()), read_only=service.get('read_only', False),
                           healthcheck=service.get('healthcheck'), scale=scale,
-                          platform='linux/amd64' if instance.get('repository_stage') else None,
+                          platform='linux/amd64' if reviewed_build(instance) else None,
                           aliases=[f'{project}-{name}'] if public else None)
     shared = list(dict.fromkeys(mount for service in manifest['services'].values() for mount in service.get('volumes', {}).items()))
     for name, job in manifest['jobs'].items():

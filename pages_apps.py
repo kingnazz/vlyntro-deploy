@@ -1,6 +1,8 @@
 """Applications: the list, the deployment wizard and the management page. Server-rendered, no JavaScript."""
+import re
 from charts import esc
 import charts
+import pages_releases
 from pages import (APP_TABS, RANGE_SECONDS, button, check, empty, field, form, menu_link, phrase_field, pick, radios, range_picker,
                    row_menu, select, status, tab_bar, uptime_panel, when)
 
@@ -220,7 +222,7 @@ def release_section(data, token, operator):
              f'<th scope="col">Image digest</th><th scope="col"><span class="sr-only">State</span></th></tr></thead>'
              f'<tbody>{rows}</tbody></table></div>') if len(data.get('releases', [])) > 1 else ''
     update = ''
-    if operator and app['status'] in ('active', 'staged'):
+    if operator and app['status'] in ('active', 'staged') and not (data.get('release_state') or {}).get('production'):
         hidden = {'owner': source['repository'].split('/')[0], 'repo': source['repository'].split('/')[1],
                   'branch': source['branch'], 'root': source.get('root', ''), 'instance': app['id']}
         update = ('<details><summary>Deploy a new commit</summary><p>Deploy checks the latest successful Mac Studio build of '
@@ -260,7 +262,8 @@ def app_page(data, token, operator, tab=None):
     link = (f'<a class="text-link" href="#domains">{esc(host)}</a>' if data.get('repository') else
             f'<a class="text-link" href="https://{esc(host)}" rel="noopener">{esc(host)}</a>') if host else 'No domain'
     facts = [('Status', status(app['status'])), ('Environment', esc(KIND_WORDS.get(app['kind'], app['kind']))),
-             ('Version', esc(app['version'])),
+             ('Version', f'<code translate="no" title="{esc(app["version"])}">{esc(app["version"][:12])}</code>'
+              if re.fullmatch(r'[0-9a-f]{40}', app['version'] or '') else esc(app['version'])),
              ('Server', f'<a class="text-link" href="/servers/{esc(app["server"])}">{esc(data.get("server_label", app["server"]))}</a>'),
              ('Database', esc('PostgreSQL' if data.get('database') else 'None')),
              ('Backups', esc(f'Every {data["backups"]["every"] // 3600} h, last {when(data["backups"]["latest"])}') if data['backups']['every']
@@ -278,7 +281,8 @@ def app_page(data, token, operator, tab=None):
     usage = data.get('usage')
     sections = [('overview', progress), ('overview', f'<dl class="facts facts-band">{dl}</dl>'),
                 ('overview', uptime_panel((usage or {}).get('uptime'), name, 'running')), ('metrics', usage_section(usage, tab)),
-                ('overview', release_section(data, token, operator) if data.get('repository') else ''), ('overview', domains_section(data)),
+                ('overview', release_section(data, token, operator) if data.get('repository') else ''),
+                ('overview', pages_releases.release_actions(data, token, operator)), ('overview', domains_section(data)),
                 ('overview', launch), ('settings', controls),
                 ('activity', f'''<section class="band"><h2>History</h2>{f'<div class="scroll"><table><thead><tr><th scope="col">When</th><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Detail</th><th scope="col">By</th></tr></thead><tbody>{history}</tbody></table></div>' if history else '<p class="muted">Nothing yet.</p>'}</section>''')]
     tabs = tab_bar(base, APP_TABS, tab) if tab else ''

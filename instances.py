@@ -60,6 +60,9 @@ def check_section(policy):
     if 'repository_stage' in section and (type(section['repository_stage']) is not bool or
                                           section['repository_stage'] and caddy is None):
         raise ValueError('packages.repository_stage must be a boolean and requires Caddy')
+    if 'repository_release' in section and (type(section['repository_release']) is not bool or
+                                            section['repository_release'] and caddy is None):
+        raise ValueError('packages.repository_release must be a boolean and requires Caddy')
     if 'archive_image' in section and not runtime.PINNED_IMAGE.fullmatch(section['archive_image']):
         raise ValueError('packages.archive_image must be pinned by digest')
     if 'health_address' in section:
@@ -202,8 +205,9 @@ def compose(section, project, *args, timeout=180, extra_env=None, limit=1024 * 1
                           timeout=timeout, extra_env=extra_env, limit=limit)
 
 
-def edge(section, project, profile, *, repository_stage=False):
-    """A per-project edge network shared only with the managed proxy. Internal (no egress) for demos."""
+def edge(section, project, profile, *, repository_stage=False, repository_release=False):
+    """A per-project edge network shared only with the managed proxy. Internal (no egress) for demos.
+    A production repository release gets egress, but its edge network must still belong to it and the proxy alone."""
     name = EDGE_PREFIX + project
     try:
         runtime.docker('network', 'inspect', '--format', '{{.Internal}}', name)
@@ -215,11 +219,12 @@ def edge(section, project, profile, *, repository_stage=False):
     caddy = section.get('caddy')
     if caddy:
         members = runtime.docker('network', 'inspect', '--format', '{{json .Containers}}', name).decode()
-        if repository_stage:
+        if repository_stage or repository_release:
             names = {member['Name'] for member in (json.loads(members) or {}).values()}
             owner = runtime.docker('network', 'inspect', '--format', '{{index .Labels "vlyntro.project"}}', name).decode().strip()
-            if owner != project or not internal(name) or names - {caddy['container']}:
-                raise ControlError('The staging edge network is not isolated to this project and its proxy')
+            if owner != project or (repository_stage and not internal(name)) or names - {caddy['container']}:
+                raise ControlError('The staging edge network is not isolated to this project and its proxy' if repository_stage
+                                   else 'The release edge network is not isolated to this project and its proxy')
         else:
             names = members
         if caddy['container'] not in names:
@@ -368,9 +373,17 @@ def render_files(agent, section, project, manifest, instance, generated, supplie
     overrides = directory / 'compose.resources.yaml'
     if not overrides.exists():
         scale = package.SIZES.get(instance.get('size', 'standard'), 1.0)
-        defaults = {name: scaled(service.get('resources', {}).get(instance['profile']), scale)
-                    for name, service in manifest['services'].items()}
+        defaults = {name: scaled(profile_limits(service, instance), scale) for name, service in manifest['services'].items()}
         write(overrides, resources.render({name: spec for name, spec in defaults.items() if spec}))
+
+
+def profile_limits(service, instance):
+    """The package's limits for this profile. A production repository release that declares only its staging
+    limits runs with those, scaled by the chosen size: a release never runs without CPU, memory and process limits."""
+    limits = service.get('resources', {})
+    if instance.get('repository_release') and not limits.get('production'):
+        return limits.get('demo')
+    return limits.get(instance['profile'])
 
 
 def scaled(spec, scale):
@@ -437,6 +450,9 @@ def provision(agent, command, rule):
     if instance.get('repository_stage') and (section.get('repository_stage') is not True or not section.get('caddy')
                                              or not args.get('gate')):
         raise ControlError('Repository staging is unavailable on this server')
+    if instance.get('repository_release') and (section.get('repository_release') is not True or not section.get('caddy')
+                                               or args.get('gate') or args.get('restore') or args.get('clone')):
+        raise ControlError('Production repository releases are unavailable on this server')
     if not any(project.startswith(prefix) for prefix in section['prefixes']):
         raise ControlError('This project name is not allowed on this server')
     registry = agent.packages.load()
@@ -455,13 +471,15 @@ def provision(agent, command, rule):
         import backup_agent
         restored, _ = backup_agent.fetch_meta(agent, command)
     repository_stage = instance.get('repository_stage', False)
-    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if repository_stage else {}))
+    repository_release = instance.get('repository_release', False)
+    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if package.reviewed_build(instance) else {}))
     network = None
-    if repository_stage:
+    if repository_stage or repository_release:
         # Check ownership before writing project files so failure cannot tear down a foreign network or route.
         if (Path(section['caddy']['sites']) / f'{project}.caddy').exists():
             raise ControlError('A Caddy route already uses this project name')
-        network = edge(section, project, instance['profile'], repository_stage=True)
+        network = edge(section, project, instance['profile'], repository_stage=repository_stage,
+                       repository_release=repository_release)
     directory.mkdir(mode=0o750, parents=True)
     generated = dict(restored.get('generated.json') or {})
     if args.get('clone'):
@@ -688,6 +706,8 @@ def upgrade(agent, command, rule):
     manifest = package.validate(command['args'].get('manifest'))
     if manifest['name'] != current['name']:
         raise ControlError('An update must keep the same package')
+    if (manifest.get('source') or {}).get('repository', '').lower() != (current.get('source') or {}).get('repository', '').lower():
+        raise ControlError('An update must come from the same source repository')
     if package.digest(manifest) == package.digest(current):
         raise ControlError(f'{project} already runs this version')
     repository_stage = instance.get('repository_stage', False)
@@ -695,7 +715,10 @@ def upgrade(agent, command, rule):
                              package.upstream(manifest, instance) != package.upstream(current, instance)):
         # The route is not re-rendered during an update, so a staged release must keep its upstream.
         raise ControlError('A staged repository update must keep the same web service and port')
-    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if repository_stage else {}))
+    if instance.get('repository_release') and (section.get('repository_release') is not True or
+                                               package.upstream(manifest, instance) != package.upstream(current, instance)):
+        raise ControlError('A production release update must keep the same web service and port')
+    ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if package.reviewed_build(instance) else {}))
     kept = {key: value for key, value in instance.items()}
     kept['branding'] = {key: value for key, value in instance.get('branding', {}).items() if key in manifest['branding']}
     kept['modules'] = [key for key in instance.get('modules', []) if key in manifest['modules']]

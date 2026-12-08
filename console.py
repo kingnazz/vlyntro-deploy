@@ -4,6 +4,7 @@ import urllib.parse
 
 import pages
 import pages_apps
+import pages_releases
 import pages_infra
 from control import ControlError
 
@@ -88,6 +89,9 @@ FORMS = {
     'repository-review': ({'owner', 'repo', 'branch', 'root', 'token', 'instance'}, set(), 4096),
     'repository-deploy': ({'review', 'slug', 'server', 'domain', 'size'}, set(), 4096),
     'repository-update': ({'review', 'instance', 'confirmation'}, set(), 4096),
+    'release-promote': ({'instance', 'server', 'slug', 'domain', 'size', 'target', 'confirmation'}, {'env.'}, 64 * 1024),
+    'release-rollback': ({'instance', 'confirmation'}, set(), 4096),
+    'release-resolve': ({'release', 'confirmation', 'note'}, set(), 4096),
     'github-connect': ({'app_id', 'account', 'private_key'}, set(), 16 * 1024),
     'github-disconnect': ({'confirmation'}, set(), 4096),
     'github-refresh': (set(), set(), 4096),
@@ -99,7 +103,7 @@ FORMS = {
     'github-ai-key': ({'api_key'}, set(), 4096),
     'github-ai-remove': ({'confirmation'}, set(), 4096),
 }
-SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.', 'private_key', 'api_key')
+SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.', 'private_key', 'api_key', 'env.')
 
 
 def allowed(route, fields):
@@ -206,7 +210,19 @@ def _page(handler, path, query, values):
     if len(parts) == 3 and parts[:2] == ['applications', 'new'] and operator:
         data = view(handler, 'repository_review', review=parts[2])
         return 'Review GitHub release', '/applications', pages_apps.repository_confirm(data, token, values)
-    if len(parts) in (2, 3) and parts[0] == 'applications' and parts[1] not in ('new', 'github', 'approve'):
+    if path == '/applications/releases':
+        return 'Production releases', '/applications', pages_releases.releases_page(view(handler, 'releases'))
+    if len(parts) == 3 and parts[:2] == ['applications', 'releases']:
+        data = view(handler, 'release', release=parts[2])
+        busy = data['release']['state'] == 'running'
+        return (f'Release {data["release"]["project"]}', '/applications', pages_releases.release_page(data, token, operator),
+                busy and not values)
+    if len(parts) == 3 and parts[0] == 'applications' and parts[2] == 'promote' and operator:
+        fields = {key: query[key][0][:200] for key in ('server', 'slug', 'domain', 'size', 'target') if key in query}
+        fields.update({key: values[key] for key in ('server', 'slug', 'domain', 'size', 'target') if key in values})
+        data = view(handler, 'release_plan', instance=parts[1], preview=True, **fields)
+        return 'Promote to production', '/applications', pages_releases.promote_page(data, token, {**fields, **values})
+    if len(parts) in (2, 3) and parts[0] == 'applications' and parts[1] not in ('new', 'github', 'approve', 'releases'):
         tab = tab_of(parts, pages.APP_TABS)
         if tab is None:
             return None
@@ -350,6 +366,9 @@ def destination(route, fields, result):
         return '/settings?ok=saved'
     if route.startswith('server-'):
         return within(fields.get('back'), '/servers/' + fields['host']) + '?ok=saved'
+    if route in ('release-promote', 'release-rollback', 'release-resolve'):
+        word = {'release-promote': 'promoting', 'release-rollback': 'rolling-back', 'release-resolve': 'resolved'}[route]
+        return f'/applications/releases/{result["release"]}?ok={word}'
     if route == 'repository-review':
         return f'/applications/new/{result["review"]}'
     if route in ('app-deploy', 'repository-deploy'):

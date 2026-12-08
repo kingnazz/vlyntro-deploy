@@ -4,7 +4,19 @@ The repository's only CI worker is a dedicated Linux ARM64 Multipass VM on the M
 registered as runner `vlyntro-deploy-mac-studio` with label `vlyntro-deploy-mac-studio-linux-arm64`. There is no
 GitHub-hosted fallback. Paid hosted runners need the owner's approval.
 
-## State on December 3, 2026
+## Current setup (read-only audit, December 8, 2026)
+
+| Item | Value |
+| --- | --- |
+| VM | `vlyntro-deploy-ci-arm64`, Ubuntu 24.04, 1 vCPU, 2 GiB, 16 GB disk. Built by hand from `vlyntro-deploy-runner-guest.sh` in `~/Infrastructure/github-actions`, not by the generic provisioner. |
+| Runner | Account `vlyntro-deploy-runner`, home `/var/lib/vlyntro-deploy-runner`, unit `vlyntro-deploy-actions-runner.service` (`CPUQuota=100%`, `UMask=0077`). |
+| Docker | Rootless Docker 29.1.3 as `vlyntro-deploy-ci-docker.service`, socket `/run/vlyntro-deploy-ci-docker/docker.sock` (the runner's `DOCKER_HOST`). Root `docker.service` is masked. |
+| AMD64 | QEMU 10.2.3 at `/usr/local/libexec/ci-binfmt/qemu-x86_64`, binfmt flags `FP`, from `verify-ci-amd64.sh`. |
+| Scheduling | The user LaunchAgent `com.vlyntro.github-ci-on-demand` (`on-demand-ci.py`, every 60 s) starts the VM when a job is queued. It drains and stops it after 5 idle minutes, and it runs only while the owner is logged in. Admission goes through `ci-supervisor.pl`. |
+| Operator actions | `python3 ~/Infrastructure/github-actions/on-demand-ci.py --arcbuild ACTION vlyntro-deploy-ci-arm64` with `vm-stop`, `vm-start`, `vm-restart`, `runner-pause`, `runner-resume`, `runner-restart`, `maintenance-on` and `maintenance-off`. These take the scheduler's lock and refuse during a build. `--status` is read-only. |
+| Gaps | Buildx is downloaded unpinned by the workflow, nothing prunes Docker, and there are no memory limits. The [app-release profile kit](../../ops/mac-studio/app-release/README.md) proposes fixes, unapplied. |
+
+## Earlier incident: December 3, 2026
 
 - GitHub shows the two pull-request runs queued with no runner assigned:
   [run 47066872914](https://github.com/kingnazz/vlyntro-deploy/actions/runs/47066872914) (PR #11 at `fca4091c`) and
@@ -55,15 +67,17 @@ the guest, check `dmesg`, and if the root filesystem stays read-only, schedule a
 (`sudo touch /forcefsck` on older images, or `fsck.mode=force` once from the GRUB menu through `multipass shell`).
 If the check cannot repair it, build a replacement as in 2e and keep this VM untouched for later inspection.
 
-**2d. Runner service.** In the guest: `sudo systemctl status 'actions.runner.*'`, then
-`sudo systemctl restart 'actions.runner.*'`. If GitHub no longer knows the runner, register again from
+**2d. Runner service.** Prefer the scheduler's verified action
+`on-demand-ci.py --arcbuild runner-restart vlyntro-deploy-ci-arm64`; in the guest the unit is
+`vlyntro-deploy-actions-runner.service`. If GitHub no longer knows the runner, register again from
 **Settings → Actions → Runners → New self-hosted runner** with the same name and only the labels `self-hosted`,
 `Linux`, `ARM64` and `vlyntro-deploy-mac-studio-linux-arm64`, repository scope only, one job at a time
 (do not use `--ephemeral` or a group shared with other repositories).
 
 **2e. Replacement worker (only if the VM cannot be recovered).** Create a new instance beside the old one with
-Ubuntu 24.04, at least 4 CPUs, 8 GiB memory and a 120 GiB disk. Install rootless Docker with Compose and Buildx,
-`python3-venv`, `curl`, `openssl`, `openssh-client`, `util-linux` and `jq` (see the CI section of the README). Register it
+Ubuntu 24.04 and the [app-release profile](../../ops/mac-studio/app-release/README.md) (2 vCPU, 3 GiB, 24 GB; the pool
+budget is 16 GiB across at most 3 active VMs, so larger sizes block other projects). Install rootless Docker with
+Compose, the pinned Buildx, QEMU 10.2.3, `python3-venv`, `curl`, `openssl`, `openssh-client`, `util-linux` and `jq`. Register it
 as above. Do not install a runner on vlyntro-core-01 or any customer or production server.
 
 ## 3. Execute the pending verification

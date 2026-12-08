@@ -1,0 +1,14 @@
+[Unit]
+Description=Bounded Docker cleanup for the CI runner
+After=vlyntro-deploy-ci-docker.service
+Requires=vlyntro-deploy-ci-docker.service
+
+[Service]
+Type=oneshot
+User=vlyntro-deploy-runner
+Environment=DOCKER_HOST=unix:///run/vlyntro-deploy-ci-docker/docker.sock
+ExecStart=/usr/local/libexec/vlyntro-ci/cleanup.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=20min
+NoNewPrivileges=yes

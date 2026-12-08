@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Read-only diagnosis of the Mac Studio's Multipass CI worker. Run on the Mac Studio as the operator:
-#   bash ops/mac-studio/diagnose.sh [instance-name] > runner-diagnosis.txt 2>&1
+#   bash ops/mac-studio/diagnose.sh [instance-name] > runner-diagnosis.txt 2>&1   (default vlyntro-deploy-ci-arm64)
 # It changes nothing: no restart, stop, start, delete, purge, snapshot, mount or registration. Every command has a
 # time limit, so a hung multipassd or guest cannot hang the diagnosis. Review the output before sharing it; it prints
 # no tokens, but runner logs can name repositories and job IDs.
 set -uo pipefail
 export LC_ALL=C
-instance=${1:-}
+instance=${1:-vlyntro-deploy-ci-arm64}
 limit=${LIMIT:-20}
 
 # macOS has no timeout(1). Run a command with a time limit and report a timeout explicitly.
@@ -56,14 +56,19 @@ if [[ -n $instance ]]; then
   echo "## Guest $instance (read-only commands)"
   g() { run "$limit" multipass exec "$instance" -- "$@"; }
   g uptime
-  g df -h / /var/lib/docker
+  g df -h /
   g findmnt -no OPTIONS /
   g sh -c 'dmesg 2>/dev/null | grep -Ei "i/o error|ext4-fs|remount|blk_update|buffer i/o|hung task" | tail -40 || sudo -n dmesg | grep -Ei "i/o error|ext4-fs|remount|blk_update|buffer i/o|hung task" | tail -40'
-  g sh -c 'systemctl list-units --all --plain --no-pager "actions.runner*" "docker*" "user@*"'
-  g sh -c 'for unit in $(systemctl list-units --plain --no-legend "actions.runner*" | cut -d" " -f1); do journalctl -u "$unit" -n 40 --no-pager; done'
-  g sh -c 'ls -d /home/*/actions-runner* /opt/actions-runner* 2>/dev/null; cat /home/*/actions-runner*/.runner 2>/dev/null | grep -E "agentName|poolName|gitHubUrl"'
-  g sh -c 'docker info --format "{{.ServerVersion}} {{json .SecurityOptions}}" 2>&1 || true'
+  g systemctl list-units --all --plain --no-pager 'vlyntro-deploy-*' 'vlyntro-ci-*' 'docker*'
+  g journalctl -u vlyntro-deploy-actions-runner.service -n 40 --no-pager
+  g journalctl -u vlyntro-deploy-ci-docker.service -n 20 --no-pager
+  g sh -c 'sudo -n find /var/lib/vlyntro-deploy-runner -maxdepth 2 -name .runner -exec grep -hE "agentName|poolName|gitHubUrl" {} +'
+  g sudo -n -u vlyntro-deploy-runner env DOCKER_HOST=unix:///run/vlyntro-deploy-ci-docker/docker.sock docker system df
+  g sh -c 'test -x /usr/local/libexec/vlyntro-ci/health.sh && bash /usr/local/libexec/vlyntro-ci/health.sh || echo "app-release health check not installed"'
 fi
+
+echo "## On-demand scheduler (read-only status)"
+run 30 python3 "$HOME/Infrastructure/github-actions/on-demand-ci.py" --status
 
 echo "## GitHub's view of the runner (needs gh authenticated as the repository owner)"
 run 20 gh api repos/kingnazz/vlyntro-deploy/actions/runners --jq '.runners[] | "\(.name) \(.status) busy=\(.busy) labels=\([.labels[].name] | join(","))"'

@@ -7,7 +7,7 @@ import pages_apps
 import pages_infra
 from control import ControlError
 
-PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64}){0,2})?')
+PATH = re.compile(r'/(?:[a-z-]+(?:/[A-Za-z0-9_.-]{1,64}){0,3})?')
 SIMPLE = {'/': 'overview', '/customers': 'customers', '/customers/new-demo': 'new-demo', '/servers': 'servers',
           '/applications': 'applications', '/resources': 'resources', '/deployments': 'deployments', '/backups': 'backups',
           '/alerts': 'alerts', '/audit': 'activity', '/activity': 'activity', '/settings': 'settings', '/more': 'more',
@@ -92,10 +92,14 @@ FORMS = {
     'github-disconnect': ({'confirmation'}, set(), 4096),
     'github-refresh': (set(), set(), 4096),
     'github-inspect': ({'repository', 'branch', 'workflow'}, set(), 4096),
-    'github-approve': ({'draft', 'framework', 'job', 'runner', 'image', 'confirmation'}, set(), 4096),
+    'github-approve': ({'draft', 'framework', 'job', 'runner', 'image', 'confirmation', 'template'}, set(), 4096),
     'github-revoke': ({'repository', 'confirmation'}, set(), 4096),
+    'github-scan': ({'repository'}, set(), 4096),
+    'github-suggest': ({'repository'}, set(), 4096),
+    'github-ai-key': ({'api_key'}, set(), 4096),
+    'github-ai-remove': ({'confirmation'}, set(), 4096),
 }
-SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.', 'private_key')
+SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.', 'private_key', 'api_key')
 
 
 def allowed(route, fields):
@@ -186,6 +190,12 @@ def _page(handler, path, query, values):
                                                                           view(handler, 'provisions'), query, token, values, operator)
     if path == '/applications/github':
         return 'GitHub repositories', '/applications', pages_apps.github_list(view(handler, 'github'), token, operator)
+    if len(parts) == 4 and parts[:2] == ['applications', 'github'] and parts[3] == 'workflow':
+        data = view(handler, 'github_workflow', repository=parts[2], framework=query.get('framework', [''])[0][:20])
+        name = data['repository']['name']
+        return (f'Release workflow: {name}', '/applications', pages_apps.github_workflow(data), False,
+                [('Applications', '/applications'), ('GitHub repositories', '/applications/github'),
+                 (name, f'/applications/github/{int(data["repository"]["id"])}'), ('Release workflow', None)])
     if len(parts) == 3 and parts[:2] == ['applications', 'github']:
         data = view(handler, 'github_repository', repository=parts[2])
         return (data['repository']['name'], '/applications', pages_apps.github_repository(data, token, operator), False,
@@ -360,8 +370,11 @@ def destination(route, fields, result):
         return '/applications/github?ok=refreshed'
     if route == 'github-inspect':
         return f'/applications/approve/{result["draft"]}'
-    if route in ('github-approve', 'github-revoke'):
-        return f'/applications/github/{result["repository_id"]}?ok={"approved" if route == "github-approve" else "revoked"}'
+    if route in ('github-approve', 'github-revoke', 'github-scan', 'github-suggest'):
+        word = {'github-approve': 'approved', 'github-revoke': 'revoked', 'github-scan': 'checked', 'github-suggest': 'suggested'}[route]
+        return f'/applications/github/{result["repository_id"]}?ok={word}'
+    if route in ('github-ai-key', 'github-ai-remove'):
+        return '/settings?ok=saved#github-ai'
     if route == 'customer-account':
         return within(fields.get('back'), '/customers/' + fields['customer']) + '?ok=saved'
     if route.startswith('onboard-') and fields.get('server'):

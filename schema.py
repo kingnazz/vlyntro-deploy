@@ -286,7 +286,8 @@ GITHUB_APP = [
     )''',
     '''CREATE TABLE IF NOT EXISTS github_repositories (
         id INTEGER PRIMARY KEY, name TEXT NOT NULL, private INTEGER NOT NULL, fork INTEGER NOT NULL, archived INTEGER NOT NULL,
-        branch TEXT NOT NULL, pushed INTEGER NOT NULL, present INTEGER NOT NULL, seen INTEGER NOT NULL
+        branch TEXT NOT NULL, pushed INTEGER NOT NULL, present INTEGER NOT NULL, seen INTEGER NOT NULL,
+        scan TEXT NOT NULL DEFAULT '{}', scanned INTEGER NOT NULL DEFAULT 0
     )''',
     '''CREATE TABLE IF NOT EXISTS repository_approvals (
         repository TEXT PRIMARY KEY, repository_id INTEGER NOT NULL UNIQUE, policy TEXT NOT NULL, revision TEXT NOT NULL,
@@ -294,6 +295,9 @@ GITHUB_APP = [
     )''',
     '''CREATE TABLE IF NOT EXISTS github_drafts (
         id TEXT PRIMARY KEY, actor TEXT NOT NULL, expires INTEGER NOT NULL, draft TEXT NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS github_ai (
+        id INTEGER PRIMARY KEY CHECK (id = 1), secret TEXT NOT NULL, actor TEXT NOT NULL, created INTEGER NOT NULL
     )''',
 ]
 

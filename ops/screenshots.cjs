@@ -23,7 +23,9 @@ const targets = [['overview', '/'], ['customers', '/customers'], ['customer', cu
   ['backup', '/backups/vlyntro-core-01/crm-pine-pixel'], ['backup-failing', '/backups/vlyntro-dev/vlyntro-crm'], ['applications', '/applications'],
   ['github', '/applications/github'], ['github-approved', '/applications/github/1472467021'],
   ['github-changed', '/applications/github/880101'], ['github-new', '/applications/github/880102'],
-  ['github-approve', '/applications/approve/9e1d4c7a2b6f0835'], ['settings', '/settings']].filter(([, path]) => path);
+  ['github-approve', '/applications/approve/9e1d4c7a2b6f0835'], ['github-new-agent', '/applications/github/880106'],
+  ['github-ai', '/applications/github/880103'], ['github-workflow', '/applications/github/880106/workflow'],
+  ['settings', '/settings']].filter(([, path]) => path);
 for (const [name, path] of targets) {
   await page.goto(base + path);
   await page.screenshot({ path: `${out}/desktop-${name}.png`, fullPage: true });

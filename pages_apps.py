@@ -435,11 +435,7 @@ GITHUB_STATES = {'current': ('online', 'Approved'), 'changed': ('needs review', 
                  'missing': ('failed', 'Workflow not found'), 'unknown': ('pending', 'Approved, not checked'),
                  'administrator': ('protected', 'Set by administrator'), 'listed': ('pending', 'Not approved'),
                  'fork': ('skipped', 'Fork'), 'archived': ('retired', 'Archived'), 'removed': ('expired', 'Not in the installation')}
-GITHUB_NEEDS = ('A release workflow that publishes one vlyntro-nextjs-release or vlyntro-static-release artifact '
-                '(copy .github/workflows/reference-nextjs.yml or reference-static.yml from Vlyntro Deploy).',
-                'Its own Mac Studio runner with a unique label, added to VLYNTRO_GITHUB_RUNNERS by an administrator.',
-                'An image under an allowed prefix, with pull access for the staging agent if the package is private.',
-                'Branch protection on the release branch, so only you push the commits the trusted workflow builds.')
+RELEASE_WORKFLOW = '.github/workflows/vlyntro-release.yml'
 
 
 def github_state(state):
@@ -471,18 +467,87 @@ def github_list(data, token, operator):
     rows = ''.join(
         f'<tr><th scope="row"><a class="app-name" href="/applications/github/{int(repo["id"])}"><strong translate="no">{esc(repo["name"])}</strong>'
         f'<span>{"Private" if repo["private"] else "Public"}{" · fork" if repo["fork"] else ""}</span></a></th>'
-        f'<td>{github_state(repo["state"])}</td><td class="cell-mono">{esc(repo["branch"] or "—")}</td>'
+        f'<td>{github_state(repo["state"])}</td><td>{"—" if repo["fork"] or repo["archived"] else esc(github_detected(repo.get("scan") or {}))}</td>'
+        f'<td class="cell-mono">{esc(repo["branch"] or "—")}</td>'
         f'<td>{esc(when(repo["pushed"]) if repo["pushed"] else "—")}</td></tr>' for repo in data.get('repositories', []))
     listing = (f'<div class="table-card"><table class="resources"><thead><tr><th scope="col">Repository</th><th scope="col">Deployment</th>'
-               f'<th scope="col">Default branch</th><th scope="col">Last push</th></tr></thead><tbody>{rows}</tbody></table></div>'
+               f'<th scope="col">Detected</th><th scope="col">Default branch</th><th scope="col">Last push</th></tr></thead>'
+               f'<tbody>{rows}</tbody></table></div>'
                if rows else empty('No repositories yet', 'The installation lists none. Check the App’s repository access on GitHub.'))
     return head + listing
 
 
+def github_detected(scan):
+    if not scan:
+        return 'Not checked yet'
+    if scan.get('error'):
+        return 'Could not check'
+    return scan.get('label', 'Not recognised') + ('' if scan.get('supported') else ' (not supported yet)')
+
+
 def github_checklist(checks):
-    items = ''.join(f'<li><span>{esc(label)}</span>{status("done", "Yes") if ok else status("pending", "Not yet")}</li>'
-                    for label, ok in checks)
+    items = ''.join(f'<li><div><span>{esc(item["label"])}</span>'
+                    + (f'<span class="hint">{esc(item["hint"])}</span>' if item['hint'] else '') + '</div>'
+                    + (status('done', 'Done') if item['ok'] else status('pending', 'Not yet')) + '</li>' for item in checks)
     return f'<ul class="plain-list github-checks">{items}</ul>'
+
+
+def github_scan(data, token, operator, base):
+    """How the repository builds, from plain detection, plus the optional AI suggestion."""
+    scan, ident = data['scan'], int(data['repository']['id'])
+    again = (form('github-scan', token, {'repository': ident}, button('Check again', 'secondary'), base)
+             if operator and data['repository']['present'] and data['connected'] else '')
+    if not scan:
+        body = '<p class="muted">Not checked yet. Deploy checks new repositories after each listing.</p>'
+    elif scan.get('error'):
+        body = f'<p>Could not check: {esc(scan["error"])}</p>'
+    else:
+        facts = [('Detected', esc(scan['label']) + ('' if scan['supported'] else ' <span class="muted">(Deploy cannot build this yet)</span>')),
+                 ('Package manager', esc(scan.get('package_manager') or '—')), ('Build', code_or_dash(scan.get('build'))),
+                 ('Start', code_or_dash(scan.get('start'))), ('Port', esc(str(scan['port'])) if scan.get('port') else '—'),
+                 ('Runtime', esc(scan.get('runtime') or '—')),
+                 ('Runtime settings', esc(', '.join(scan.get('env') or [])) or '—'),
+                 ('Built in at build time', esc(', '.join(scan.get('build_env') or [])) or '—'),
+                 ('At commit', f'<code translate="no">{esc(scan.get("commit", "")[:12])}</code>')]
+        missing = ''.join(f'<li>{esc(item)}</li>' for item in scan.get('missing') or [])
+        notes = ''.join(f'<li>{esc(item)}</li>' for item in scan.get('notes') or [])
+        body = ('<dl class="release-review">' + ''.join(f'<dt>{label}</dt><dd>{value}</dd>' for label, value in facts) + '</dl>'
+                + (f'<h3>Still missing</h3><ul class="github-needs">{missing}</ul>' if missing else '')
+                + (f'<ul class="github-needs muted">{notes}</ul>' if notes else ''))
+    unsure = bool(scan) and (scan.get('error') or not scan.get('sure'))
+    ai = scan.get('ai') if scan else None
+    suggestion = ''
+    if ai:
+        suggestion = ('<h3>AI suggestion</h3>'
+                      f'<p>{esc(ai["summary"])}</p><dl class="release-review">'
+                      f'<dt>Proposed</dt><dd>{esc(FRAMEWORK_LABELS.get(ai["framework"], ai["framework"].capitalize()))}'
+                      f', {esc(ai["confidence"])} confidence</dd>'
+                      f'<dt>App folder</dt><dd>{code_or_dash(ai["root"]) if ai["root"] else "Repository root"}</dd>'
+                      f'<dt>Build</dt><dd>{code_or_dash(ai["build"])}</dd><dt>Start</dt><dd>{code_or_dash(ai["start"])}</dd>'
+                      f'<dt>Port</dt><dd>{esc(str(ai["port"])) if ai["port"] else "—"}</dd>'
+                      f'<dt>Runtime settings</dt><dd>{esc(", ".join(ai["env"])) or "—"}</dd></dl>'
+                      + (f'<h3>Proposed changes</h3><ol class="github-needs">{"".join(f"<li>{esc(item)}</li>" for item in ai["changes"])}</ol>'
+                         if ai['changes'] else '')
+                      + f'<p class="muted">{esc(ai["model"])} at commit <code translate="no">{esc(ai["commit"][:12])}</code>, '
+                      f'{esc(when(ai["at"]))}{" by " + esc(ai["actor"]) if ai["actor"] else ""}: {int(ai["input"]):,} tokens in, '
+                      f'{int(ai["output"]):,} out, about ${float(ai["cost"]):.4f}. A proposal only: it changes nothing, and the '
+                      f'runner, image and approval stay yours.</p>')
+    ask = ''
+    if operator and unsure and data['repository']['present'] and data['connected']:
+        if data['ai_ready']:
+            ask = ('<p class="muted">Detection is unsure. Claude Haiku 5.5 can read the same files (never .env values) and '
+                   'propose a plan, for about $0.002. The files are sent to Anthropic.</p>'
+                   + form('github-suggest', token, {'repository': ident}, button('Ask again' if ai else 'Suggest with AI', 'secondary'), base))
+        else:
+            ask = ('<p class="muted">Detection is unsure. To get an AI suggestion, add an Anthropic API key in '
+                   '<a class="text-link" href="/settings#github-ai">Settings</a>.</p>')
+    return (f'<section class="band" id="builds"><h2>How it builds</h2>{body}{suggestion}{ask}'
+            + (f'<div class="actions">{again}<a class="button button-quiet" href="{base}/workflow">Release workflow</a></div>'
+               if again or data['repository']['present'] else '') + '</section>')
+
+
+def code_or_dash(value):
+    return f'<code translate="no">{esc(value)}</code>' if value else '—'
 
 
 def github_repository(data, token, operator):
@@ -494,7 +559,6 @@ def github_repository(data, token, operator):
     dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
     sections = [f'<dl class="facts facts-band">{dl}</dl>']
     if trusted:
-        owner, repository = name.split('/')
         by = (f'<dt>Approved</dt><dd>{esc(when(approval["created"]))}{" by " + esc(approval["actor"]) if approval["actor"] else ""}, '
               f'at commit <code translate="no">{esc(approval["revision"][:12])}</code></dd>') if approval and not data['administered'] else (
               '<dt>Approved</dt><dd>By an administrator, in the controller environment</dd>')
@@ -506,23 +570,27 @@ def github_repository(data, token, operator):
             f'<dt>Job</dt><dd>{esc(trusted["job"])}</dd>'
             f'<dt>Runner</dt><dd><code translate="no">{esc(trusted["runner"])}</code>, label <code translate="no">{esc(trusted["label"])}</code></dd>'
             f'<dt>Image</dt><dd><code translate="no">{esc(trusted["image"])}</code></dd>'
-            f'<dt>Framework</dt><dd>{esc(FRAMEWORK_LABELS.get(trusted["framework"], trusted["framework"]))}</dd></dl>'
-            f'<h3>Ready to deploy</h3>{github_checklist(data["checks"])}'
-            + (f'<div class="actions"><a class="button button-primary" href="/applications/new?source=github&amp;owner={esc(owner)}'
-               f'&amp;repo={esc(repository)}&amp;branch={esc(trusted["branch"])}">Deploy from GitHub</a></div>'
-               if operator and all(ok for _, ok in data['checks']) else '') + '</section>')
-    else:
-        needs = ''.join(f'<li>{esc(item)}</li>' for item in GITHUB_NEEDS)
-        sections.append(f'<section class="band"><h2>Before it can deploy</h2><p>Approval pins what already exists. The repository also needs:</p>'
-                        f'<ol class="github-needs">{needs}</ol></section>')
+            f'<dt>Framework</dt><dd>{esc(FRAMEWORK_LABELS.get(trusted["framework"], trusted["framework"]))}</dd></dl></section>')
+    deploy = ''
+    if trusted and operator and data['ready']:
+        owner, repository = name.split('/')
+        deploy = (f'<div class="actions"><a class="button button-primary" href="/applications/new?source=github&amp;owner={esc(owner)}'
+                  f'&amp;repo={esc(repository)}&amp;branch={esc(trusted["branch"])}">Deploy from GitHub</a></div>')
+    sections.append(f'<section class="band" id="steps"><h2>{"Ready to deploy" if data["ready"] else "Steps to deploy"}</h2>'
+                    f'{github_checklist(data["checks"])}{deploy}'
+                    '<p class="muted">Deployment goes to staging servers. Keep branch protection on the release branch, so only '
+                    'you push the commits the trusted workflow builds.</p></section>')
+    sections.append(github_scan(data, token, operator, base))
     if operator and not data['administered'] and repo['present'] and not repo['fork'] and not repo['archived'] and data['connected']:
         label = 'Review the new version' if data['state'] in ('changed', 'missing') else 'Approve again' if approval else 'Approve for deployment'
-        start = form('github-inspect', token, {'repository': ident},
+        template = (data.get('scan') or {}).get('workflow') == 'template'
+        start = form('github-inspect', token, {'repository': ident, **({'workflow': RELEASE_WORKFLOW} if template else {})},
                      '<p>Deploy reads the branch’s current commit and lists its workflow files. Nothing is approved until you '
                      'read the workflow and confirm.</p>'
                      + field('Release branch', 'branch', (trusted or {}).get('branch') or repo['branch'] or 'main', required=True, ident=True,
                              attrs='maxlength="100"')
-                     + f'<div class="actions">{button("Choose the workflow", "primary" if not approval else "secondary")}</div>', base, 'stack')
+                     + f'<div class="actions">{button("Read the workflow" if template else "Choose the workflow", "primary" if not approval else "secondary")}</div>',
+                     base, 'stack')
         sections.append(f'<section class="band" id="approve"><h2>{esc(label)}</h2>{start}</section>')
     if operator and approval and not data['administered']:
         sections.append('<details class="band"><summary>Revoke approval</summary><p>Running applications keep running. New reviews and '
@@ -545,7 +613,8 @@ def github_draft(data, token, values):
             f'<h1>Approve for deployment</h1><p class="lede"><span translate="no">{esc(data["name"])}</span> on {esc(data["branch"])} at '
             f'<code translate="no">{esc(data["commit"][:12])}</code></p></section>')
     if not data.get('workflow'):
-        choices = radios('Release workflow', 'workflow', [(path, path, '') for path in data['workflows']], data['workflows'][0])
+        first = RELEASE_WORKFLOW if RELEASE_WORKFLOW in data['workflows'] else data['workflows'][0]
+        choices = radios('Release workflow', 'workflow', [(path, path, '') for path in data['workflows']], first)
         return hero + ('<section class="panel">' + form('github-inspect', token, {'repository': ident, 'branch': data['branch']},
                                                          choices + f'<div class="actions">{button("Read this workflow")}</div>',
                                                          back, 'stack') + '</section>')
@@ -577,8 +646,22 @@ def github_draft(data, token, values):
                       hint='Without a tag or digest. Allowed prefixes: ' + ', '.join(data['prefixes']))
               + phrase_field(f'APPROVE {data["repository"]}', 'approve')
               + f'<div class="actions">{button("Approve")}<a class="button button-quiet" href="/applications/github/{ident}">Cancel</a></div>')
-    return (hero + review + '<section class="panel"><h2>Trusted builder</h2>'
-            + form('github-approve', token, {'draft': data['draft']}, fields, back, 'stack') + '</section>')
+    full = form('github-approve', token, {'draft': data['draft']}, fields, back, 'stack')
+    template = data.get('template')
+    if template:
+        quick = (f'<section class="panel"><h2>Matches the Vlyntro template</h2><p>This file is exactly the workflow Deploy '
+                 f'generated for this repository, so there is nothing else to review.</p><dl class="release-review">'
+                 f'<dt>Framework</dt><dd>{esc(FRAMEWORK_LABELS.get(template["framework"], template["framework"]))}</dd>'
+                 f'<dt>Job</dt><dd>{esc(data["job_name"])}</dd>'
+                 f'<dt>Runner</dt><dd><code translate="no">{esc(template["runner"])}</code>, label '
+                 f'<code translate="no">{esc(template["label"])}</code></dd>'
+                 f'<dt>Image</dt><dd><code translate="no">{esc(template["image"])}</code></dd></dl>'
+                 + form('github-approve', token, {'draft': data['draft'], 'template': '1'},
+                        f'<div class="actions">{button("Approve")}<a class="button button-quiet" href="/applications/github/{ident}">'
+                        'Cancel</a></div>', back, 'stack')
+                 + f'<details><summary>Use different builder settings</summary>{full}</details></section>')
+        return hero + quick + review
+    return hero + review + '<section class="panel"><h2>Trusted builder</h2>' + full + '</section>'
 
 
 def github_settings(data, token, operator):
@@ -616,5 +699,54 @@ def github_settings(data, token, operator):
                        + f'<div class="actions">{button("Connect GitHub", "secondary")}</div>', '/settings', 'stack'))
     else:
         body = '<p class="muted">Not connected.</p>'
+    ai = data.get('ai')
+    if ai:
+        ai_body = (f'<p>Saved {esc(when(ai["created"]))}{" by " + esc(ai["actor"]) if ai["actor"] else ""}, sealed like the GitHub key.</p>'
+                   + ('<details><summary>Remove the AI key</summary><p>AI suggestions stop. Saved suggestions stay on their '
+                      'repositories. Also delete the key in the Anthropic Console.</p>'
+                      + form('github-ai-remove', token, {}, phrase_field('REMOVE AI key', 'remove it')
+                             + f'<div class="actions">{button("Remove", "danger")}</div>', '/settings', 'stack') + '</details>'
+                      if operator else ''))
+    elif operator:
+        ai_body = form('github-ai-key', token, {},
+                       field('Anthropic API key', 'api_key', kind='password', required=True, ident=True,
+                             hint='Stored encrypted with the controller’s key. Create one in the Anthropic Console.',
+                             attrs='autocomplete="off" maxlength="320"')
+                       + f'<div class="actions">{button("Save key", "secondary")}</div>', '/settings', 'stack')
+    else:
+        ai_body = '<p class="muted">No key saved.</p>'
+    ai_section = (f'<h3 id="github-ai">AI suggestions</h3><p>When detection cannot tell how a repository builds, an operator can ask '
+                  f'{esc(data.get("model", "Claude Haiku 5.5"))} to read the same files and propose a plan, for about $0.002 a '
+                  f'repository. The files are sent to Anthropic. .env values never are. Suggestions never approve or deploy.</p>{ai_body}')
     return (f'<section class="band" id="github"><h2>GitHub</h2><p>New repositories on your account appear under Applications. '
-            f'Each deploys only after an operator approves its release workflow.</p>{body}<h3>Trusted builders</h3>{lists}</section>')
+            f'Each deploys only after an operator approves its release workflow.</p>{body}<h3>Trusted builders</h3>{lists}'
+            f'{ai_section}</section>')
+
+
+def github_workflow(data):
+    """The ready-to-commit release workflow and files for one repository, and what to tell a coding agent."""
+    repo, framework = data['repository'], data['framework']
+    base = f'/applications/github/{int(repo["id"])}'
+    switch = ' · '.join(
+        f'<strong>{esc(label)}</strong>' if key == framework else f'<a class="text-link" href="{base}/workflow?framework={esc(key)}">{esc(label)}</a>'
+        for key, label in data['frameworks'])
+    blocks = ''.join(f'<h3><code translate="no">{esc(path)}</code></h3><pre translate="no" tabindex="0" aria-label="{esc(path)}">{esc(text)}</pre>'
+                     for path, text in [(data['path'], data['workflow'])] + data['files'])
+    runner = (f'<p>Runner <code translate="no">{esc(data["label"])}</code> is on the administrator’s list.</p>' if data['listed'] else
+              '<p>On the Mac Studio, create this repository’s runner (one VM, its own label):</p>'
+              f'<pre translate="no" tabindex="0" aria-label="Mac Studio command">cd ~/Infrastructure/github-actions\n{esc(data["provision"])}</pre>'
+              '<p>The release job needs rootless Docker with Buildx and AMD64 emulation on that VM. Then an administrator adds the '
+              'runner to <code>VLYNTRO_GITHUB_RUNNERS</code> in the controller environment:</p>'
+              f'<pre translate="no" tabindex="0" aria-label="Runner entry">{esc(data["runner_entry"])}</pre>')
+    image = ('' if data['image_allowed'] else
+             '<p class="muted">No allowed image prefix covers this repository yet. An administrator sets '
+             '<code>VLYNTRO_GITHUB_IMAGE_PREFIXES</code>, for example <code>ghcr.io/' + esc(repo['name'].split('/')[0].lower())
+             + '/</code>.</p>')
+    return (f'<section class="hero"><p class="crumb"><a href="{base}">{esc(repo["name"])}</a></p><h1>Release workflow</h1>'
+            f'<p class="lede">Commit these files to <span translate="no">{esc(repo["name"])}</span> on {esc(data["branch"])}. '
+            f'If the workflow stays exactly as shown, approving it takes one click.</p><p>{switch}</p></section>'
+            '<section class="band"><h2>Tell your coding agent</h2><p>Paste this into Claude, Codex or Antigravity together with the '
+            'files below.</p>'
+            f'<pre translate="no" tabindex="0" aria-label="Instructions for a coding agent">{esc(data["instructions"])}</pre></section>'
+            f'<section class="band"><h2>Mac Studio builder</h2>{runner}{image}</section>'
+            f'<section class="band"><h2>Files</h2>{blocks}</section>')

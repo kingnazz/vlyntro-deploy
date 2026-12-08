@@ -844,3 +844,8 @@ html:has(> body.app) { scroll-padding-top: 72px; }
 .app .github-needs { max-width: 72ch; padding-left: 1.4em; display: grid; gap: 6px; }
 .app .github-checks { max-width: 40rem; }
 .app #github h3 { margin-top: 28px; }
+.app #builds h3, .app #github-ai { margin-top: 28px; }
+.app #builds .actions, .app #builds form { margin-top: 16px; }
+.app #builds .muted + form { margin-top: 8px; }
+.app .github-checks .hint { display: block; }
+.app #builds .actions form { margin-top: 0; }

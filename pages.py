@@ -66,6 +66,7 @@ OK_MESSAGES = {
     'refreshed': 'Repository list refreshed.',
     'approved': 'Approved. This repository can deploy builds of the pinned workflow on the pinned runner.',
     'revoked': 'Approval revoked. Running applications keep running.',
+    'checked': 'Checked the repository again.', 'suggested': 'Suggestion ready. It changes nothing until you act on it.',
 }
 # Navigation icons: 24-unit strokes drawn inline (the CSP allows no image or font icons from elsewhere).
 _ICON_PATHS = {

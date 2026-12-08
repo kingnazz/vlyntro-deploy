@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import applications
 import package
+import release_kit
 import repositories
 from control import ControlError
 
@@ -45,6 +46,9 @@ TOKEN_LIFETIME = 50 * 60
 MAX_KEY = 8192
 MAX_WORKFLOWS = 50
 SEAL = ('github-app', 'installation')
+AI_SEAL = ('anthropic', 'scan')
+AI_KEY = re.compile(r'sk-ant-[A-Za-z0-9_-]{20,300}')
+SCAN_PER_SYNC = 5
 STATES = {'current': 'Approved', 'changed': 'Workflow changed', 'missing': 'Workflow not found', 'unknown': 'Approved (not checked)'}
 
 
@@ -358,6 +362,14 @@ def sync(executor, actor='controller'):
         db.execute('UPDATE github_app SET synced=?, detail=? WHERE id=1', (now(), detail))
         if actor != 'controller':
             audit(executor, db, actor, connection_account(db), 'refreshed', f'{len(found)} repositories, {len(added)} new')
+        due = [dict(row) for row in db.execute(
+            'SELECT * FROM github_repositories WHERE present=1 AND fork=0 AND archived=0 AND branch<>\'\' '
+            'AND (scanned=0 OR pushed>scanned) ORDER BY pushed DESC, id LIMIT ?', (SCAN_PER_SYNC,))]
+    for repo in due:
+        try:
+            scan(executor, token, repo)
+        except applications.ServiceError:
+            break  # GitHub is failing: the next listing tries again.
     return {'repositories': len(found), 'new': len(added)}
 
 
@@ -379,6 +391,182 @@ def tick(executor):
         sync(executor)
     except (ControlError, OSError, ValueError):
         pass
+
+
+# Working out how a repository builds -----------------------------------------------------------------------------
+
+def runner_labels(repository):
+    """Labels a generated workflow may name: the administrator's runners for this repository, else the runner the
+    Mac Studio provisioner would create for it."""
+    scoped = [item['label'] for item in runners_for(repository) if item['repositories'] is not None]
+    return scoped or [release_kit.runner_name(repository)]
+
+
+def read_repository(executor, token, repo):
+    """The default branch head, its top-level names, the fixed files' text and the release workflow, all bounded."""
+    name = repo['name']
+    if not repo['branch']:
+        raise ControlError('The repository has no default branch yet')
+    sha = branch_head(executor, token, name, repo['branch'])
+    listing = api(executor, 'GET', f'/repos/{name}/contents/', token, query={'ref': sha}, kind=list)
+    entries = {item['name']: item for item in listing[:release_kit.MAX_NAMES]
+               if isinstance(item, dict) and isinstance(item.get('name'), str) and 0 < len(item['name']) <= 255}
+    texts, total = {}, 0
+    for filename in release_kit.READ:
+        item = entries.get(filename)
+        if not item or item.get('type') != 'file' or not isinstance(item.get('size'), int):
+            continue
+        if item['size'] > release_kit.MAX_FILE or total + item['size'] > release_kit.MAX_TOTAL:
+            texts[filename] = None
+            continue
+        try:
+            texts[filename] = release_kit.bounded(workflow_file(executor, token, name, filename, sha))
+        except applications.ServiceError:
+            raise
+        except ControlError:
+            texts[filename] = None
+        total += item['size']
+    release = None
+    if '.github' in entries:
+        try:
+            release = release_kit.bounded(workflow_file(executor, token, name, release_kit.WORKFLOW_PATH, sha))
+        except applications.ServiceError:
+            raise
+        except ControlError:
+            release = None
+    return sha, sorted(entries), texts, release
+
+
+def last_run(executor, token, repo):
+    result = api(executor, 'GET', f'/repos/{repo["name"]}/actions/workflows/vlyntro-release.yml/runs', token,
+                 query={'branch': repo['branch'], 'per_page': 1})
+    runs = result.get('workflow_runs')
+    run = runs[0] if isinstance(runs, list) and runs and isinstance(runs[0], dict) else None
+    if not run:
+        return None
+    sha = run.get('head_sha')
+    return {'status': run.get('status') if run.get('status') in ('queued', 'in_progress', 'completed', 'waiting', 'pending') else 'unknown',
+            'conclusion': run.get('conclusion') if isinstance(run.get('conclusion'), str) and len(run['conclusion']) < 30 else '',
+            'commit': sha if isinstance(sha, str) and repositories.SHA.fullmatch(sha) else '',
+            'created': stamp(run.get('created_at'))}
+
+
+def scan(executor, token, repo):
+    """Detection without AI. GitHub failures propagate; anything else is stored as the scan's error."""
+    try:
+        sha, names, texts, release = read_repository(executor, token, repo)
+        labels = list(dict.fromkeys(runner_labels(repo['name']) + [item['label'] for item in runners_for(repo['name'])]))
+        found = (release_kit.match(release, repo['name'], repo['branch'], labels, default_image(repo['name']))
+                 if release is not None else None)
+        result = {**release_kit.detect(names, texts, release, found), 'commit': sha,
+                  'template': {'framework': found[0], 'label': found[1]} if found else None, 'run': None}
+        if release is not None:
+            try:
+                result['run'] = last_run(executor, token, repo)
+            except applications.ServiceError:
+                raise
+            except ControlError:
+                result['run'] = None
+    except applications.ServiceError:
+        raise
+    except ControlError as error:
+        result = {'error': str(error)[:200]}
+    with executor.store.connection(write=True) as db:
+        row = db.execute('SELECT scan FROM github_repositories WHERE id=?', (repo['id'],)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        if previous.get('ai'):
+            result['ai'] = previous['ai']
+        db.execute('UPDATE github_repositories SET scan=?, scanned=? WHERE id=?', (json.dumps(result), now(), repo['id']))
+    return result
+
+
+def scan_now(executor, actor, request):
+    repo = listed(executor, ident_of(request))
+    if not repo['present']:
+        raise ControlError('The GitHub installation no longer lists this repository')
+    scan(executor, installation_token(executor), repo)
+    return {'repository_id': repo['id']}
+
+
+def ai_key(executor):
+    with executor.store.connection() as db:
+        row = db.execute('SELECT * FROM github_ai WHERE id=1').fetchone()
+    return dict(row) if row else None
+
+
+def save_ai_key(executor, actor, request):
+    key = str(request.get('api_key', '')).strip()
+    if not AI_KEY.fullmatch(key):
+        raise ControlError('Paste an Anthropic API key. It starts with sk-ant-')
+    with executor.store.connection(write=True) as db:
+        again = db.execute('SELECT 1 FROM github_ai WHERE id=1').fetchone() is not None
+        db.execute('INSERT INTO github_ai (id, secret, actor, created) VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET '
+                   'secret=excluded.secret, actor=excluded.actor, created=excluded.created',
+                   (applications.seal(executor, *AI_SEAL, key), actor, now()))
+        audit(executor, db, actor, 'anthropic', 'AI key replaced' if again else 'AI key saved',
+              'Sealed. Used only when an operator asks for a suggestion.')
+    return {}
+
+
+def remove_ai_key(executor, actor, request):
+    if str(request.get('confirmation', '')).strip() != 'REMOVE AI key':
+        raise ControlError('Type REMOVE AI key to remove it')
+    with executor.store.connection(write=True) as db:
+        if not db.execute('DELETE FROM github_ai WHERE id=1').rowcount:
+            raise ControlError('No AI key is saved')
+        audit(executor, db, actor, 'anthropic', 'AI key removed')
+    return {}
+
+
+def suggest(executor, actor, request):
+    """Ask Claude Haiku 5.5 how a repository could build, when detection is unsure. Proposes only; stored and shown."""
+    repo = listed(executor, ident_of(request))
+    if not repo['present']:
+        raise ControlError('The GitHub installation no longer lists this repository')
+    saved = json.loads(repo['scan'] or '{}')
+    if saved.get('sure') and not saved.get('error'):
+        raise ControlError('Detection already recognised this repository. Check again if it changed.')
+    row = ai_key(executor)
+    if not row:
+        raise ControlError('Add an Anthropic API key in Settings first')
+    key = applications.unseal(executor, *AI_SEAL, row['secret'])
+    sha, names, texts, _ = read_repository(executor, installation_token(executor), repo)
+    sent = sorted(name for name, text in texts.items() if text is not None)
+    prompt = f'Repository: {repo["name"]} (default branch {repo["branch"]})\n\n' + release_kit.scan_files(names, texts)
+    text, used_in, used_out = release_kit.ask(key, release_kit.SYSTEM, prompt)
+    result = {**release_kit.suggestion(text, repositories.ROOT), 'commit': sha, 'model': release_kit.MODEL,
+              'input': int(used_in), 'output': int(used_out), 'cost': release_kit.cost(int(used_in), int(used_out)),
+              'files': sent, 'actor': actor, 'at': now()}
+    with executor.store.connection(write=True) as db:
+        current = db.execute('SELECT scan FROM github_repositories WHERE id=?', (repo['id'],)).fetchone()
+        scan_data = json.loads(current[0]) if current else {}
+        scan_data['ai'] = result
+        db.execute('UPDATE github_repositories SET scan=? WHERE id=?', (json.dumps(scan_data), repo['id']))
+        audit(executor, db, actor, repo['name'].lower(), 'AI suggestion',
+              f'{release_kit.MODEL} read {len(sent)} files at {sha[:12]}: {used_in} tokens in, {used_out} out, '
+              f'about ${result["cost"]:.4f}. Proposal only.')
+    return {'repository_id': repo['id']}
+
+
+def workflow_view(executor, actor, operator, request):
+    """The ready-to-commit workflow and files for one repository, and what the Mac Studio needs."""
+    repo = listed(executor, ident_of(request))
+    framework = applications.text(request, 'framework', 20)
+    saved = json.loads(repo['scan'] or '{}')
+    if framework not in release_kit.PORTS:
+        framework = saved.get('framework') if saved.get('framework') in release_kit.PORTS else 'nextjs'
+    scoped = [item for item in runners_for(repo['name']) if item['repositories'] is not None]
+    label = scoped[0]['label'] if scoped else release_kit.runner_name(repo['name'])
+    image = default_image(repo['name'])
+    branch = repo['branch'] or 'main'
+    provisioned = release_kit.runner_name(repo['name'])
+    return {'repository': repo, 'framework': framework, 'branch': branch, 'label': label, 'listed': bool(scoped),
+            'image': image, 'image_allowed': image_allowed(image), 'path': release_kit.WORKFLOW_PATH,
+            'workflow': release_kit.workflow(repo['name'], branch, framework, label, image or 'ghcr.io/OWNER/REPOSITORY'),
+            'files': release_kit.files(framework), 'instructions': release_kit.instructions(repo['name'], framework),
+            'provision': f'./provision-repository.py apply {repo["name"]}',
+            'runner_entry': json.dumps({'runner': provisioned, 'label': provisioned, 'repositories': [repo['name'].lower()]}),
+            'frameworks': [(key, value['label']) for key, value in repositories.FRAMEWORKS.items()]}
 
 
 # Approving a repository --------------------------------------------------------------------------------------------
@@ -478,6 +666,18 @@ def default_image(repository):
     return chosen + repo if chosen else ''
 
 
+def template_of(draft):
+    """The builder a draft's workflow was generated for, when it is the unchanged template for a listed runner."""
+    if not isinstance(draft.get('text'), str) or draft.get('workflow') != release_kit.WORKFLOW_PATH:
+        return None
+    choices = {item['label']: item['runner'] for item in runners_for(draft['repository'])}
+    image = default_image(draft['repository'])
+    if not choices or not image_allowed(image):
+        return None
+    found = release_kit.match(draft['text'], draft['name'], draft['branch'], list(choices), image)
+    return {'framework': found[0], 'label': found[1], 'runner': choices[found[1]], 'image': image} if found else None
+
+
 def draft_view(executor, actor, operator, request):
     if not operator:
         raise ControlError('Approval draft not found')
@@ -490,6 +690,7 @@ def draft_view(executor, actor, operator, request):
         current = json.loads(row[0])
     return {**draft, 'draft': ident, 'runners': runners_for(draft['repository']), 'prefixes': image_prefixes(),
             'image': current.get('image') or default_image(draft['repository']), 'current': current,
+            'template': template_of(draft), 'job_name': release_kit.JOB,
             'frameworks': [(key, value['label']) for key, value in repositories.FRAMEWORKS.items()]}
 
 
@@ -503,10 +704,18 @@ def approve(executor, actor, request):
     repository = repo['name'].lower()
     if repository != draft['repository']:
         raise ControlError('The repository was renamed on GitHub. Start again from the repository.')
-    framework = applications.text(request, 'framework', 20, True)
-    job = applications.text(request, 'job', 100, True)
-    runner, _, label = applications.text(request, 'runner', 201, True).partition('/')
-    image = applications.text(request, 'image', 200, True)
+    template = template_of(draft) if request.get('template') == '1' else None
+    if request.get('template') == '1' and not template:
+        raise ControlError('This workflow is not the unchanged Vlyntro template for a listed runner. Review it and type the '
+                           'confirmation instead.')
+    if template:
+        framework, job, runner, label, image = (template['framework'], release_kit.JOB, template['runner'], template['label'],
+                                                template['image'])
+    else:
+        framework = applications.text(request, 'framework', 20, True)
+        job = applications.text(request, 'job', 100, True)
+        runner, _, label = applications.text(request, 'runner', 201, True).partition('/')
+        image = applications.text(request, 'image', 200, True)
     if framework not in repositories.FRAMEWORKS:
         raise ControlError('Choose Next.js or static Vite')
     if not JOB.fullmatch(job):
@@ -516,7 +725,7 @@ def approve(executor, actor, request):
     if not image_allowed(image):
         raise ControlError('The image must be lowercase, without a tag or digest, under an allowed prefix: '
                            + (', '.join(image_prefixes()) or 'none are set'))
-    if str(request.get('confirmation', '')).strip() != f'APPROVE {repository}':
+    if not template and str(request.get('confirmation', '')).strip() != f'APPROVE {repository}':
         raise ControlError(f'Type APPROVE {repository} to approve')
     trusted = repositories.validate({'repository_id': repo['id'], 'branch': draft['branch'], 'workflow': draft['workflow'],
                                      'blob': draft['blob'], 'job': job, 'runner': runner, 'label': label, 'image': image,
@@ -532,7 +741,7 @@ def approve(executor, actor, request):
                    (repository, repo['id'], json.dumps(trusted, sort_keys=True), draft['commit'], 'current', now(), actor, now()))
         audit(executor, db, actor, repository, 'approved again' if again else 'approved',
               f'{draft["workflow"]} blob {draft["blob"][:12]} at {draft["commit"][:12]} on {draft["branch"]}, job "{job}", '
-              f'runner {runner} ({label}), image {image}')
+              f'runner {runner} ({label}), image {image}' + (', unchanged Vlyntro template' if template else ''))
     return {'repository_id': repo['id']}
 
 
@@ -579,13 +788,53 @@ def github_view(executor, actor, operator, request):
         repos = [dict(row) for row in db.execute('SELECT * FROM github_repositories ORDER BY present DESC, pushed DESC, name')]
         approvals = {row['repository_id']: dict(row) for row in db.execute('SELECT * FROM repository_approvals')}
     listed_ids = {repo['id'] for repo in repos}
-    rows = [{**repo, 'state': state_of(repo, approvals.get(repo['id']))} for repo in repos]
+    rows = [{**repo, 'state': state_of(repo, approvals.get(repo['id'])), 'scan': json.loads(repo['scan'] or '{}')} for repo in repos]
     for ident, approval in approvals.items():
         if ident not in listed_ids:
             rows.append({'id': ident, 'name': approval['repository'], 'private': True, 'fork': False, 'archived': False,
-                         'branch': json.loads(approval['policy'])['branch'], 'pushed': 0, 'present': 0, 'state': 'removed'})
+                         'branch': json.loads(approval['policy'])['branch'], 'pushed': 0, 'present': 0, 'state': 'removed',
+                         'scan': {}})
+    key = ai_key(executor)
     return {'connection': public_connection(connection(executor), operator), 'repositories': rows,
-            'runners': runners(), 'prefixes': image_prefixes(), 'every': SYNC_EVERY}
+            'runners': runners(), 'prefixes': image_prefixes(), 'every': SYNC_EVERY,
+            'ai': {'created': key['created'], 'actor': key['actor'] if operator else ''} if key else None,
+            'model': release_kit.MODEL}
+
+
+def checklist(repo, scan_data, approval, trusted, administered, connected, staging):
+    """Every step from "listed" to "deployable", with what to do next. ``needed`` marks the steps a deployment needs."""
+    supported = bool(scan_data.get('supported'))
+    workflow = scan_data.get('workflow')
+    listed_runner = bool(runners_for(repo['name']))
+    run = scan_data.get('run') or {}
+    approved = administered or bool(approval and approval['workflow_state'] == 'current')
+    steps = [
+        ('GitHub App connected', connected, 'Connect GitHub in Settings.', True),
+        ('A Next.js app or static Vite site', supported,
+         scan_data.get('error') or ('Not checked yet.' if not scan_data else
+                                    f'Detected {scan_data.get("label", "nothing Deploy recognises")}. See How it builds.'), False),
+        (f'Release workflow {(trusted or {}).get("workflow") or release_kit.WORKFLOW_PATH}',
+         administered or workflow in ('template', 'custom') or trusted is not None,
+         'Commit the generated workflow. See Release workflow.', False),
+        ('Mac Studio runner on the administrator’s list',
+         administered or (trusted is not None and runner_allowed(repo['name'], trusted['runner'], trusted['label'])) or
+         (trusted is None and listed_runner),
+         'Create it with provision-repository.py and add it to VLYNTRO_GITHUB_RUNNERS. See Release workflow.', True),
+        ('Approved for deployment', approved,
+         'The workflow changed since approval. Review the new version.' if approval and not approved else
+         'An operator approves the release workflow below.', True),
+    ]
+    if trusted is not None and not administered:
+        steps.append(('Image under an allowed prefix', image_allowed(trusted['image']),
+                      'Ask an administrator to allow the image prefix.', True))
+    if workflow in ('template', 'custom') or trusted is not None:
+        done = run.get('status') == 'completed' and run.get('conclusion') == 'success'
+        steps.append(('Last release run succeeded', done,
+                      'No release run yet. Push to the default branch.' if not run else
+                      f'The last run is {run.get("conclusion") or run.get("status")}. Check it on GitHub.', False))
+    steps.append(('A staging server with repository staging enabled', bool(staging),
+                  'Enable repository staging on a staging server’s agent.', True))
+    return [{'label': label, 'ok': bool(ok), 'hint': '' if ok else hint, 'needed': needed} for label, ok, hint, needed in steps]
 
 
 def repository_view(executor, actor, operator, request):
@@ -597,7 +846,8 @@ def repository_view(executor, actor, operator, request):
         raise ControlError('Repository not found')
     approval = dict(approval) if approval else None
     repo = dict(repo) if repo else {'id': ident, 'name': approval['repository'], 'private': True, 'fork': 0, 'archived': 0,
-                                    'branch': '', 'pushed': 0, 'present': 0}
+                                    'branch': '', 'pushed': 0, 'present': 0, 'scan': '{}', 'scanned': 0}
+    scan_data = json.loads(repo.pop('scan', None) or '{}')
     trusted = json.loads(approval['policy']) if approval else None
     administered = repositories.administered(repo['name'])
     if administered is not None:
@@ -607,24 +857,25 @@ def repository_view(executor, actor, operator, request):
             trusted = None
     if approval and not operator:
         approval['actor'] = ''
+    if scan_data.get('ai') and not operator:
+        scan_data['ai'] = {**scan_data['ai'], 'actor': ''}
     staging = [item['host'] for item in executor.fleet.servers()
                if item['environment'] in ('staging', 'development', 'isolated')
                and executor.fleet.capabilities(item['host']).get('repository_stage')]
-    checks = []
-    if trusted:
-        checks = [('GitHub App connected', connection(executor) is not None),
-                  ('Release workflow unchanged since approval', administered is not None or approval['workflow_state'] == 'current'),
-                  ('Runner on the administrator’s list',
-                   administered is not None or runner_allowed(repo['name'], trusted['runner'], trusted['label'])),
-                  ('Image under an allowed prefix', administered is not None or image_allowed(trusted['image'])),
-                  ('A staging server with repository staging enabled', bool(staging))]
+    connected = connection(executor) is not None
+    checks = checklist(repo, scan_data, approval, trusted, administered is not None, connected, staging)
     return {'repository': repo, 'state': state_of(repo, approval), 'approval': approval, 'trusted': trusted,
-            'administered': administered is not None, 'checks': checks, 'connected': connection(executor) is not None,
+            'administered': administered is not None, 'checks': checks, 'connected': connected,
+            'ready': trusted is not None and all(item['ok'] for item in checks if item['needed']),
+            'scan': scan_data, 'ai_ready': ai_key(executor) is not None, 'model': release_kit.MODEL,
             'runners': runners_for(repo['name']), 'prefixes': image_prefixes()}
 
 
 def install(executor, state_dir):
-    executor.views.update(github=github_view, github_repository=repository_view, github_draft=draft_view)
+    executor.views.update(github=github_view, github_repository=repository_view, github_draft=draft_view,
+                          github_workflow=workflow_view)
     executor.operator_routes.update({'github-connect': connect, 'github-disconnect': disconnect, 'github-refresh': refresh,
-                                     'github-inspect': inspect, 'github-approve': approve, 'github-revoke': revoke})
+                                     'github-inspect': inspect, 'github-approve': approve, 'github-revoke': revoke,
+                                     'github-scan': scan_now, 'github-suggest': suggest, 'github-ai-key': save_ai_key,
+                                     'github-ai-remove': remove_ai_key})
     executor.ticks.append(tick)

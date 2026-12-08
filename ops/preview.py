@@ -221,10 +221,13 @@ def seed_github(service):
     import hashlib
     import applications
     import github_app
+    import release_kit
     from cryptography.hazmat.primitives import serialization
+    northwind = release_kit.runner_name('kingnazz/northwind-portal')
     os.environ.setdefault('VLYNTRO_GITHUB_RUNNERS', json.dumps([
         {'runner': 'vlyntro-deploy-mac-studio', 'label': 'vlyntro-deploy-mac-studio-linux-arm64'},
-        {'runner': 'harbor-booking-mac-studio', 'label': 'harbor-booking-linux-arm64', 'repositories': ['kingnazz/harbor-booking']}]))
+        {'runner': 'harbor-booking-mac-studio', 'label': 'harbor-booking-linux-arm64', 'repositories': ['kingnazz/harbor-booking']},
+        {'runner': northwind, 'label': northwind, 'repositories': ['kingnazz/northwind-portal']}]))
     os.environ.setdefault('VLYNTRO_GITHUB_IMAGE_PREFIXES', 'ghcr.io/kingnazz/')
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
@@ -232,8 +235,42 @@ def seed_github(service):
     workflow = (ROOT / '.github/workflows/reference-nextjs.yml').read_bytes()
     blob = hashlib.sha1(f'blob {len(workflow)}\0'.encode() + workflow).hexdigest()
     repos = [(1472467021, 'kingnazz/vlyntro-deploy', 0, 0, 0, 3600), (880101, 'kingnazz/harbor-booking', 1, 0, 0, 7200),
-             (880102, 'kingnazz/northwind-portal', 1, 0, 0, 900), (880103, 'kingnazz/field-notes', 0, 0, 0, 86400 * 3),
+             (880102, 'kingnazz/northwind-portal', 1, 0, 0, 900), (880106, 'kingnazz/tide-tracker', 1, 0, 0, 1500),
+             (880103, 'kingnazz/field-notes', 0, 0, 0, 86400 * 3),
              (880104, 'kingnazz/next-auth-fork', 0, 1, 0, 86400 * 20), (880105, 'kingnazz/old-landing', 0, 0, 1, 86400 * 200)]
+    template = release_kit.workflow('kingnazz/northwind-portal', 'main', 'nextjs', northwind, 'ghcr.io/kingnazz/northwind-portal')
+    next_files = {'package.json': json.dumps({'scripts': {'build': 'next build', 'start': 'next start'}, 'engines': {'node': '24.x'},
+                                               'dependencies': {'next': '16.0.4', 'react': '19.2.0'}}),
+                  'next.config.mjs': "export default { output: 'standalone' };", 'Dockerfile': 'EXPOSE 3000',
+                  '.env.example': 'DATABASE_URL=\nRESEND_API_KEY=\nNEXT_PUBLIC_SITE_URL=\n'}
+    next_names = ['package.json', 'package-lock.json', 'next.config.mjs', 'Dockerfile', '.env.example', 'app', 'public', '.github']
+    ran = {'status': 'completed', 'conclusion': 'success', 'commit': '6' * 40, 'created': at - 800}
+    scans = {
+        'kingnazz/vlyntro-deploy': release_kit.detect(['requirements.txt', 'Dockerfile', 'app.py'],
+                                                      {'requirements.txt': 'PyJWT==2.15.1\n', 'Dockerfile': 'EXPOSE 8080'}),
+        'kingnazz/harbor-booking': release_kit.detect(next_names, next_files, '# changed', None),
+        'kingnazz/northwind-portal': {**release_kit.detect(next_names, next_files, template, ('nextjs', northwind)),
+                                      'template': {'framework': 'nextjs', 'label': northwind}, 'run': ran},
+        'kingnazz/tide-tracker': release_kit.detect(['package.json', 'package-lock.json', 'app', 'public', 'README.md'],
+                                                    {'package.json': next_files['package.json']}),
+        'kingnazz/field-notes': release_kit.detect(['package.json', 'package-lock.json', 'server.js', 'src', 'index.html'],
+                                                   {'package.json': json.dumps({'scripts': {'build': 'vite build && tsc -p server',
+                                                                                            'start': 'node server.js'},
+                                                                                'dependencies': {'vite': '7.1.0', 'express': '5.1.0'}}),
+                                                    '.env.example': 'SESSION_SECRET=\nVITE_MAP_TOKEN=\n'}),
+    }
+    scans['kingnazz/field-notes']['ai'] = {
+        'framework': 'unsupported', 'summary': 'A Vite and React front end with a small Express API in server.js that stores notes '
+        'in SQLite. The API needs a writable disk, which Deploy does not provide yet.', 'root': '', 'package_manager': 'npm',
+        'build': 'vite build && tsc -p server', 'start': 'node server.js', 'port': 3000, 'env': ['SESSION_SECRET'],
+        'build_env': ['VITE_MAP_TOKEN'], 'changes': [
+            'Move the notes API to a hosted database, or keep this app off Deploy for now.',
+            'If the API is optional, build the front end alone with vite build and serve dist/ with serve.mjs.',
+            'Add the generated Dockerfile and release workflow for a static Vite site.'],
+        'confidence': 'medium', 'commit': '7' * 40, 'model': release_kit.MODEL, 'input': 6120, 'output': 812,
+        'cost': release_kit.cost(6120, 812), 'files': ['.env.example', 'package.json'], 'actor': OPERATOR, 'at': at - 3000}
+    for name, value in scans.items():
+        value.setdefault('commit', '6' * 40)
     trusted = lambda workflow_path, job, runner, label, image, digest: {
         'repository_id': 0, 'branch': 'main', 'workflow': workflow_path, 'blob': digest, 'job': job, 'runner': runner,
         'label': label, 'image': image, 'framework': 'nextjs'}
@@ -249,15 +286,18 @@ def seed_github(service):
                    (1203344, 61119876, 'kingnazz', 1001, 'all', json.dumps(dict(sorted(github_app.PERMISSIONS.items()))),
                     applications.seal(service, *github_app.SEAL, key), OPERATOR, at - 86400, at - 240, at - 240))
         for ident, name, private, fork, archived, ago in repos:
-            db.execute('INSERT INTO github_repositories VALUES (?,?,?,?,?,?,?,1,?)',
-                       (ident, name, private, fork, archived, 'main', at - ago, at - 240))
+            db.execute('INSERT INTO github_repositories VALUES (?,?,?,?,?,?,?,1,?,?,?)',
+                       (ident, name, private, fork, archived, 'main', at - ago, at - 240, json.dumps(scans.get(name, {})),
+                        at - 240 if name in scans else 0))
+        db.execute('INSERT INTO github_ai VALUES (1,?,?,?)',
+                   (applications.seal(service, *github_app.AI_SEAL, 'sk-ant-preview-' + 'x' * 40), OPERATOR, at - 86400))
         for name, ident, policy, state in approvals:
             db.execute('INSERT INTO repository_approvals VALUES (?,?,?,?,?,?,?,?)',
                        (name, ident, json.dumps({**policy, 'repository_id': ident}, sort_keys=True), '2' * 40, state, at - 240,
                         OPERATOR, at - 86400 * 2))
         draft = {'repository_id': 880102, 'repository': 'kingnazz/northwind-portal', 'name': 'kingnazz/northwind-portal',
-                 'branch': 'main', 'commit': '5' * 40, 'workflow': '.github/workflows/reference-nextjs.yml', 'blob': blob,
-                 'text': workflow.decode(), 'jobs': github_app.job_names(workflow.decode())}
+                 'branch': 'main', 'commit': '5' * 40, 'workflow': release_kit.WORKFLOW_PATH,
+                 'blob': github_app.blob_of(template.encode()), 'text': template, 'jobs': github_app.job_names(template)}
         db.execute('INSERT INTO github_drafts VALUES (?,?,?,?)', (GITHUB_DRAFT, OPERATOR, at + 86400, json.dumps(draft)))
 
 

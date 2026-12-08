@@ -1,7 +1,8 @@
 # Phase 7: production releases of repository applications
 
-Status on **December 8, 2026**: implemented and tested on a branch; **not merged, not released, not deployed**. No
-server, DNS, NAS, runner or live application was changed. The production dashboard keeps running `phase-5.13`.
+Status on **December 8, 2026, 18:19 UTC**: merged (#21, #22) and released as **`phase-5.17`** on the production
+dashboard, switched off. No production agent has opted in, so no application can be promoted yet. See the
+[release record](../../HANDOFF.md#release-record-phase-517). The reconciliation below describes the state before the release.
 
 Phase 6 lets an operator connect a GitHub repository, build it on the Mac Studio and run each reviewed commit as a
 gated staging application. Phase 7 adds the missing last step: promote a commit that ran healthy on staging to a
@@ -17,7 +18,7 @@ production server, update it later, and roll it back, with a fail-closed path wh
 | Item | Found |
 | --- | --- |
 | Production (`vlyntro-core-01`, read-only probe) | `phase-5.13`, commit `360e8f94200cabaf95dc21b10d58ffae57953a77`, `ghcr.io/kingnazz/vlyntro-deploy@sha256:daca1f97ec17ce8afa84a3fead847fadc37ded5bbd3ad075b9b6579fdd79554f` on the controller, dashboard, `gateway` and `gateway-production`, all started 06:23:26 UTC. Host: 15 GB RAM, about 12.5 GB free, disk 4% used. |
-| Rollback target | `phase-5.5`, `a084925c`, `sha256:da336926…`, saved pair at `/etc/vlyntro-deploy/phase5/phase6-rollback`. `/root/stage.env` names CANDIDATE 5.13 and PRODUCTION 5.5. A leftover empty `.phase6-rollout.lock` is present. |
+| Rollback target | `phase-5.5`, `a084925c`, `sha256:da336926…`, saved pair at `/etc/vlyntro-deploy/phase5/phase6-rollback`. `/root/stage.env` names CANDIDATE 5.13 and PRODUCTION 5.5. `.phase6-rollout.lock` is the empty `flock` file `switch.sh` uses. |
 | `main` | `15551e9`, merge of [#20](https://github.com/kingnazz/vlyntro-deploy/pull/20) (Connect GitHub, release template, detection, AI suggestions). [Verify 48014727335](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48014727335) and [Build 48014727279](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48014727279) green. **Merged but not deployed**: production is two PRs behind `main`. |
 | Open work | [#10](https://github.com/kingnazz/vlyntro-deploy/pull/10) (ArcArchive) is a separate draft and is untouched. Issue #7 is closed. |
 | Coordination | The session that owns Deploy production and the TITAN configuration is archived, so nothing on `core-01` was touched beyond read-only probes. |
@@ -152,9 +153,9 @@ The stale runner docs are corrected there too.
 
 | Profile | Decision | Why |
 | --- | --- | --- |
-| Deploy dashboard on `phase-5.13` | **GO (unchanged)** | Running and verified on December 8. |
-| Phase 7 code for review | **GO** | 311 tests pass; new paths have unit and fault tests; pages render without console errors. |
-| Production release of a stateless Next.js or Vite app | **NO-GO until** this is merged, released, staged and promoted with `stage.sh`/`switch.sh`, a production agent opts in, and a first release is rehearsed on a disposable production server with a test domain. |
+| Deploy dashboard on `phase-5.17` | **GO (released)** | Promoted December 8 after staging and a rollback rehearsal; `phase-5.13` is the rollback target. |
+| Phase 7 code | **Released without independent review** | 311 tests pass; the review in [codex-review.md](codex-review.md) is still open. |
+| Production release of a stateless Next.js or Vite app | **NO-GO until** a production agent opts in and a first release is rehearsed on a disposable production server with a test domain. |
 | Stateful apps (PostgreSQL, volumes, workers) from a repository | **NO-GO** | Refused by design until a data-aware release gate exists. |
 | Other frameworks and previews | **NO-GO** | Not built. |
 | Moving the named live applications | **NO-GO** | See [app-checklists.md](app-checklists.md); each needs its own owner-approved plan. |

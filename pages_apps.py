@@ -26,7 +26,8 @@ def health_word(value):
 def app_list(data, operator, other=''):
     apps = data.get('apps', [])
     labels = data.get('servers', {})
-    action = '<div class="actions"><a class="button button-primary" href="/applications/new">Deploy an application</a></div>' if operator else ''
+    action = ('<div class="actions">' + ('<a class="button button-primary" href="/applications/new">Deploy an application</a>' if operator else '')
+              + '<a class="button button-secondary" href="/applications/github">GitHub repositories</a></div>')
     def actions(app):
         host = domain(app)
         base = f'/applications/{app["id"]}'
@@ -133,7 +134,8 @@ def repository_form(token, values):
               + field('Application directory', 'root', values.get('root', ''), ident=True,
                       hint='Leave empty for the repository root.', attrs='maxlength="160"')
               + '</div>'
-              + field('GitHub read token', 'token', '', 'password', hint='Required for private repositories.', attrs='autocomplete="off"')
+              + field('GitHub read token', 'token', '', 'password', hint='Only for private repositories outside the connected GitHub account.',
+                      attrs='autocomplete="off"')
               + f'<div class="actions">{button("Review release")}</div>')
     return ('<section class="hero"><p class="crumb"><a href="/applications/new">Deploy an application</a></p>'
             '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js or static Vite release built by your approved Mac Studio workflow.</p></section>'
@@ -425,3 +427,194 @@ def deployments(data, ops):
                                 '<a class="button button-primary" href="/applications/new">Deploy an application</a>'))
     return ('<section class="hero"><h1>Deployments</h1><p class="lede">Every installation, update, rollback and settings change, newest first.</p></section>'
             + table + (f'<section class="band"><h2>Servers set up</h2><ul class="activity">{setups}</ul></section>' if setups else ''))
+
+
+# Connect GitHub -------------------------------------------------------------------------------------------------
+
+GITHUB_STATES = {'current': ('online', 'Approved'), 'changed': ('needs review', 'Workflow changed'),
+                 'missing': ('failed', 'Workflow not found'), 'unknown': ('pending', 'Approved, not checked'),
+                 'administrator': ('protected', 'Set by administrator'), 'listed': ('pending', 'Not approved'),
+                 'fork': ('skipped', 'Fork'), 'archived': ('retired', 'Archived'), 'removed': ('expired', 'Not in the installation')}
+GITHUB_NEEDS = ('A release workflow that publishes one vlyntro-nextjs-release or vlyntro-static-release artifact '
+                '(copy .github/workflows/reference-nextjs.yml or reference-static.yml from Vlyntro Deploy).',
+                'Its own Mac Studio runner with a unique label, added to VLYNTRO_GITHUB_RUNNERS by an administrator.',
+                'An image under an allowed prefix, with pull access for the staging agent if the package is private.',
+                'Branch protection on the release branch, so only you push the commits the trusted workflow builds.')
+
+
+def github_state(state):
+    word, label = GITHUB_STATES.get(state, ('pending', state))
+    return status(word, label)
+
+
+def github_synced(connection):
+    if not connection['synced']:
+        return 'Not listed yet'
+    return f'Listed {when(connection["synced"])}'
+
+
+def github_list(data, token, operator):
+    """Every repository the connected installation lists, and whether it may deploy."""
+    connection = data.get('connection')
+    intro = ('<section class="hero"><p class="crumb"><a href="/applications">Applications</a></p><h1>GitHub repositories</h1>'
+             '<p class="lede">Repositories your GitHub App lists. A repository deploys only after an operator approves its release workflow.</p>')
+    if not connection:
+        action = '<a class="button button-primary" href="/settings#github">Connect GitHub</a>' if operator else ''
+        return intro + '</section>' + empty('GitHub is not connected', 'Connect your GitHub account in Settings. New repositories '
+                                            'then appear here on their own.', action)
+    refresh = (form('github-refresh', token, {}, button('Refresh now', 'secondary'), '/applications/github')
+               if operator else '')
+    note = f'<p class="muted">{esc(connection["detail"])}</p>' if connection.get('detail') else ''
+    head = (intro + f'<p class="muted">{esc(connection["account"])} · '
+            f'{"All repositories" if connection["selection"] == "all" else "Selected repositories"} · {esc(github_synced(connection))}, '
+            f'then every {data["every"] // 60} minutes</p><div class="actions">{refresh}</div>{note}</section>')
+    rows = ''.join(
+        f'<tr><th scope="row"><a class="app-name" href="/applications/github/{int(repo["id"])}"><strong translate="no">{esc(repo["name"])}</strong>'
+        f'<span>{"Private" if repo["private"] else "Public"}{" · fork" if repo["fork"] else ""}</span></a></th>'
+        f'<td>{github_state(repo["state"])}</td><td class="cell-mono">{esc(repo["branch"] or "—")}</td>'
+        f'<td>{esc(when(repo["pushed"]) if repo["pushed"] else "—")}</td></tr>' for repo in data.get('repositories', []))
+    listing = (f'<div class="table-card"><table class="resources"><thead><tr><th scope="col">Repository</th><th scope="col">Deployment</th>'
+               f'<th scope="col">Default branch</th><th scope="col">Last push</th></tr></thead><tbody>{rows}</tbody></table></div>'
+               if rows else empty('No repositories yet', 'The installation lists none. Check the App’s repository access on GitHub.'))
+    return head + listing
+
+
+def github_checklist(checks):
+    items = ''.join(f'<li><span>{esc(label)}</span>{status("done", "Yes") if ok else status("pending", "Not yet")}</li>'
+                    for label, ok in checks)
+    return f'<ul class="plain-list github-checks">{items}</ul>'
+
+
+def github_repository(data, token, operator):
+    repo, trusted, approval = data['repository'], data.get('trusted'), data.get('approval')
+    name, ident = repo['name'], int(repo['id'])
+    base = f'/applications/github/{ident}'
+    facts = [('Deployment', github_state(data['state'])), ('Visibility', 'Private' if repo['private'] else 'Public'),
+             ('Default branch', esc(repo['branch'] or '—')), ('Last push', esc(when(repo['pushed']) if repo['pushed'] else '—'))]
+    dl = ''.join(f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in facts)
+    sections = [f'<dl class="facts facts-band">{dl}</dl>']
+    if trusted:
+        owner, repository = name.split('/')
+        by = (f'<dt>Approved</dt><dd>{esc(when(approval["created"]))}{" by " + esc(approval["actor"]) if approval["actor"] else ""}, '
+              f'at commit <code translate="no">{esc(approval["revision"][:12])}</code></dd>') if approval and not data['administered'] else (
+              '<dt>Approved</dt><dd>By an administrator, in the controller environment</dd>')
+        sections.append(
+            f'<section class="band"><h2>Trusted build</h2><dl class="release-review">{by}'
+            f'<dt>Branch</dt><dd>{esc(trusted["branch"])}</dd>'
+            f'<dt>Workflow</dt><dd><code translate="no">{esc(trusted["workflow"])}</code></dd>'
+            f'<dt>Workflow blob</dt><dd><code translate="no">{esc(trusted["blob"])}</code></dd>'
+            f'<dt>Job</dt><dd>{esc(trusted["job"])}</dd>'
+            f'<dt>Runner</dt><dd><code translate="no">{esc(trusted["runner"])}</code>, label <code translate="no">{esc(trusted["label"])}</code></dd>'
+            f'<dt>Image</dt><dd><code translate="no">{esc(trusted["image"])}</code></dd>'
+            f'<dt>Framework</dt><dd>{esc(FRAMEWORK_LABELS.get(trusted["framework"], trusted["framework"]))}</dd></dl>'
+            f'<h3>Ready to deploy</h3>{github_checklist(data["checks"])}'
+            + (f'<div class="actions"><a class="button button-primary" href="/applications/new?source=github&amp;owner={esc(owner)}'
+               f'&amp;repo={esc(repository)}&amp;branch={esc(trusted["branch"])}">Deploy from GitHub</a></div>'
+               if operator and all(ok for _, ok in data['checks']) else '') + '</section>')
+    else:
+        needs = ''.join(f'<li>{esc(item)}</li>' for item in GITHUB_NEEDS)
+        sections.append(f'<section class="band"><h2>Before it can deploy</h2><p>Approval pins what already exists. The repository also needs:</p>'
+                        f'<ol class="github-needs">{needs}</ol></section>')
+    if operator and not data['administered'] and repo['present'] and not repo['fork'] and not repo['archived'] and data['connected']:
+        label = 'Review the new version' if data['state'] in ('changed', 'missing') else 'Approve again' if approval else 'Approve for deployment'
+        start = form('github-inspect', token, {'repository': ident},
+                     '<p>Deploy reads the branch’s current commit and lists its workflow files. Nothing is approved until you '
+                     'read the workflow and confirm.</p>'
+                     + field('Release branch', 'branch', (trusted or {}).get('branch') or repo['branch'] or 'main', required=True, ident=True,
+                             attrs='maxlength="100"')
+                     + f'<div class="actions">{button("Choose the workflow", "primary" if not approval else "secondary")}</div>', base, 'stack')
+        sections.append(f'<section class="band" id="approve"><h2>{esc(label)}</h2>{start}</section>')
+    if operator and approval and not data['administered']:
+        sections.append('<details class="band"><summary>Revoke approval</summary><p>Running applications keep running. New reviews and '
+                        'pending updates are refused.</p>'
+                        + form('github-revoke', token, {'repository': ident}, phrase_field(f'REVOKE {approval["repository"]}', 'revoke')
+                               + f'<div class="actions">{button("Revoke approval", "danger")}</div>', base, 'stack') + '</details>')
+    return (f'<section class="hero"><p class="crumb"><a href="/applications/github">GitHub repositories</a></p>'
+            f'<h1 translate="no">{esc(name)}</h1><p class="lede"><a class="text-link" href="https://github.com/{esc(name)}" rel="noopener">'
+            f'Open on GitHub</a></p></section>' + ''.join(sections))
+
+
+FRAMEWORK_LABELS = {'nextjs': 'Next.js', 'static': 'Static site (Vite)'}
+
+
+def github_draft(data, token, values):
+    """Step 2 of an approval: choose the workflow, then read it and pin the builder."""
+    ident = int(data['repository_id'])
+    back = f'/applications/approve/{data["draft"]}'
+    hero = (f'<section class="hero"><p class="crumb"><a href="/applications/github/{ident}">{esc(data["name"])}</a></p>'
+            f'<h1>Approve for deployment</h1><p class="lede"><span translate="no">{esc(data["name"])}</span> on {esc(data["branch"])} at '
+            f'<code translate="no">{esc(data["commit"][:12])}</code></p></section>')
+    if not data.get('workflow'):
+        choices = radios('Release workflow', 'workflow', [(path, path, '') for path in data['workflows']], data['workflows'][0])
+        return hero + ('<section class="panel">' + form('github-inspect', token, {'repository': ident, 'branch': data['branch']},
+                                                         choices + f'<div class="actions">{button("Read this workflow")}</div>',
+                                                         back, 'stack') + '</section>')
+    runners = [(f'{item["runner"]}/{item["label"]}', f'{item["runner"]} ({item["label"]})') for item in data['runners']]
+    current = data.get('current') or {}
+    chosen = values.get('runner') or (f'{current["runner"]}/{current["label"]}' if current else
+                                      runners[0][0] if len(runners) == 1 else '')
+    jobs = data.get('jobs') or []
+    review = (f'<section class="band"><h2>Read the workflow</h2><p>This exact file, at this commit, is what you approve. Any later change '
+              f'to it stops deployments until it is approved again.</p>'
+              f'<dl class="release-review"><dt>File</dt><dd><code translate="no">{esc(data["workflow"])}</code></dd>'
+              f'<dt>Commit</dt><dd><code translate="no">{esc(data["commit"])}</code></dd>'
+              f'<dt>Git blob</dt><dd><code translate="no">{esc(data["blob"])}</code></dd></dl>'
+              f'<pre translate="no" tabindex="0" aria-label="Workflow file">{esc(data["text"])}</pre></section>')
+    if not runners or not data['prefixes']:
+        missing = ' and '.join(item for item, ok in (('VLYNTRO_GITHUB_RUNNERS', runners), ('VLYNTRO_GITHUB_IMAGE_PREFIXES', data['prefixes']))
+                               if not ok)
+        return hero + review + empty('An administrator needs to list the trusted builders',
+                                     f'Set {missing} in the controller environment, then start again. Operators can only '
+                                     f'choose runners and image prefixes from those lists.')
+    fields = (radios('Framework', 'framework', [(key, label, '') for key, label in data['frameworks']],
+                     values.get('framework') or current.get('framework', 'nextjs'))
+              + field('Build job', 'job', values.get('job') or current.get('job') or (jobs[0] if jobs else ''), required=True,
+                      hint='The job’s name exactly as the workflow names it' + (f'. Found: {", ".join(jobs)}' if jobs else ''),
+                      attrs='maxlength="100"')
+              + select('Mac Studio runner', 'runner', [('', 'Choose a runner')] + runners, chosen, required=True,
+                       hint='From the administrator’s list')
+              + field('Image', 'image', values.get('image') or data['image'], required=True, ident=True, attrs='maxlength="200"',
+                      hint='Without a tag or digest. Allowed prefixes: ' + ', '.join(data['prefixes']))
+              + phrase_field(f'APPROVE {data["repository"]}', 'approve')
+              + f'<div class="actions">{button("Approve")}<a class="button button-quiet" href="/applications/github/{ident}">Cancel</a></div>')
+    return (hero + review + '<section class="panel"><h2>Trusted builder</h2>'
+            + form('github-approve', token, {'draft': data['draft']}, fields, back, 'stack') + '</section>')
+
+
+def github_settings(data, token, operator):
+    connection = data.get('connection')
+    lists = (f'<dl class="release-review"><dt>Runners</dt><dd>'
+             + (esc(', '.join(f'{item["runner"]} ({item["label"]})' for item in data['runners'])) or 'None listed')
+             + '</dd><dt>Image prefixes</dt><dd>' + (esc(', '.join(data['prefixes'])) or 'None listed') + '</dd></dl>'
+             '<p class="muted">Set by an administrator as VLYNTRO_GITHUB_RUNNERS and VLYNTRO_GITHUB_IMAGE_PREFIXES in the controller '
+             'environment. Approvals can only use these.</p>')
+    if connection:
+        facts = (f'<dl class="release-review"><dt>Account</dt><dd>{esc(connection["account"])}</dd>'
+                 f'<dt>Repositories</dt><dd>{"All repositories" if connection["selection"] == "all" else "Selected repositories"}</dd>'
+                 f'<dt>App</dt><dd>{int(connection["app_id"])}, installation {int(connection["installation"])}</dd>'
+                 f'<dt>Permissions</dt><dd>{esc(", ".join(f"{name} ({level})" for name, level in connection["permissions"].items()))}</dd>'
+                 f'<dt>Listing</dt><dd>{esc(github_synced(connection))}'
+                 + (f'. {esc(connection["detail"])}' if connection.get('detail') else '') + '</dd></dl>')
+        body = (facts + '<p><a class="text-link" href="/applications/github">GitHub repositories</a></p>'
+                + ('<details><summary>Disconnect GitHub</summary><p>Deletes the sealed App key and the repository list. Approvals stay; '
+                   'reviews then need a pasted read token. Also delete the key on GitHub.</p>'
+                   + form('github-disconnect', token, {}, phrase_field('DISCONNECT GitHub', 'disconnect')
+                          + f'<div class="actions">{button("Disconnect", "danger")}</div>', '/settings', 'stack') + '</details>'
+                   if operator else ''))
+    elif operator:
+        body = ('<p>Create a private GitHub App on your account with read-only Metadata, Contents and Actions permissions and no '
+                'webhook, install it on All repositories, and paste its ID and private key here. '
+                '<a class="text-link" href="https://github.com/settings/apps/new" rel="noopener">New GitHub App</a></p>'
+                + form('github-connect', token, {},
+                       '<div class="grid-2">' + field('App ID', 'app_id', required=True, ident=True, attrs='inputmode="numeric" maxlength="12"')
+                       + field('Account', 'account', ident=True, hint='Only if the App is installed on more than one account',
+                               attrs='maxlength="39"') + '</div>'
+                       + '<div class="field"><label class="field-label" for="github-key">Private key (.pem)</label>'
+                       '<textarea id="github-key" name="private_key" rows="6" required spellcheck="false" autocapitalize="none" '
+                       'autocorrect="off" autocomplete="off" aria-describedby="github-key-hint"></textarea>'
+                       '<span class="hint" id="github-key-hint">Stored encrypted with the controller’s key, like the Cloudflare token.</span></div>'
+                       + f'<div class="actions">{button("Connect GitHub", "secondary")}</div>', '/settings', 'stack'))
+    else:
+        body = '<p class="muted">Not connected.</p>'
+    return (f'<section class="band" id="github"><h2>GitHub</h2><p>New repositories on your account appear under Applications. '
+            f'Each deploys only after an operator approves its release workflow.</p>{body}<h3>Trusted builders</h3>{lists}</section>')

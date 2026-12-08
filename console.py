@@ -88,8 +88,14 @@ FORMS = {
     'repository-review': ({'owner', 'repo', 'branch', 'root', 'token', 'instance'}, set(), 4096),
     'repository-deploy': ({'review', 'slug', 'server', 'domain', 'size'}, set(), 4096),
     'repository-update': ({'review', 'instance', 'confirmation'}, set(), 4096),
+    'github-connect': ({'app_id', 'account', 'private_key'}, set(), 16 * 1024),
+    'github-disconnect': ({'confirmation'}, set(), 4096),
+    'github-refresh': (set(), set(), 4096),
+    'github-inspect': ({'repository', 'branch', 'workflow'}, set(), 4096),
+    'github-approve': ({'draft', 'framework', 'job', 'runner', 'image', 'confirmation'}, set(), 4096),
+    'github-revoke': ({'repository', 'confirmation'}, set(), 4096),
 }
-SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.')
+SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.', 'private_key')
 
 
 def allowed(route, fields):
@@ -172,14 +178,25 @@ def _page(handler, path, query, values):
         return 'Applications', '/applications', pages_apps.app_list(view(handler, 'apps'), operator, other)
     if key == 'new-app':
         if operator and (query.get('source') == ['github'] or 'repo' in values):
+            # Linked from an approved repository's page: owner, repository and branch arrive in the query.
+            values = values or {key: query[key][0][:100] for key in ('owner', 'repo', 'branch') if key in query}
             return 'Deploy from GitHub', '/applications', pages_apps.repository_form(token, values)
         servers = [row for row in view(handler, 'fleet').get('servers', []) if row['presence'] == 'online']
         return 'Deploy an application', '/applications', pages_apps.wizard(view(handler, 'apps'), view(handler, 'customers'), servers,
                                                                           view(handler, 'provisions'), query, token, values, operator)
+    if path == '/applications/github':
+        return 'GitHub repositories', '/applications', pages_apps.github_list(view(handler, 'github'), token, operator)
+    if len(parts) == 3 and parts[:2] == ['applications', 'github']:
+        data = view(handler, 'github_repository', repository=parts[2])
+        return (data['repository']['name'], '/applications', pages_apps.github_repository(data, token, operator), False,
+                [('Applications', '/applications'), ('GitHub repositories', '/applications/github'), (data['repository']['name'], None)])
+    if len(parts) == 3 and parts[:2] == ['applications', 'approve'] and operator:
+        data = view(handler, 'github_draft', draft=parts[2])
+        return 'Approve a repository', '/applications', pages_apps.github_draft(data, token, values)
     if len(parts) == 3 and parts[:2] == ['applications', 'new'] and operator:
         data = view(handler, 'repository_review', review=parts[2])
         return 'Review GitHub release', '/applications', pages_apps.repository_confirm(data, token, values)
-    if len(parts) in (2, 3) and parts[0] == 'applications' and parts[1] != 'new':
+    if len(parts) in (2, 3) and parts[0] == 'applications' and parts[1] not in ('new', 'github', 'approve'):
         tab = tab_of(parts, pages.APP_TABS)
         if tab is None:
             return None
@@ -217,6 +234,7 @@ def _page(handler, path, query, values):
                                          + pages_infra.spending_settings(provisions, token, operator)
                                          + pages_apps.sources_settings(view(handler, 'apps'), token, operator)
                                          + pages_apps.zones_settings(view(handler, 'apps'), token, operator)
+                                         + pages_apps.github_settings(view(handler, 'github'), token, operator)
                                          + pages.backup_settings(view(handler, 'backups'), token, operator))
     if key == 'search':
         text = query.get('q', [''])[0][:80]
@@ -336,6 +354,14 @@ def destination(route, fields, result):
                                                             'app-go-live': 'live'}[route]
     if route in ('source-connect', 'source-refresh', 'zone-connect'):
         return '/settings?ok=saved'
+    if route in ('github-connect', 'github-disconnect'):
+        return f'/settings?ok={"github" if route == "github-connect" else "saved"}#github'
+    if route == 'github-refresh':
+        return '/applications/github?ok=refreshed'
+    if route == 'github-inspect':
+        return f'/applications/approve/{result["draft"]}'
+    if route in ('github-approve', 'github-revoke'):
+        return f'/applications/github/{result["repository_id"]}?ok={"approved" if route == "github-approve" else "revoked"}'
     if route == 'customer-account':
         return within(fields.get('back'), '/customers/' + fields['customer']) + '?ok=saved'
     if route.startswith('onboard-') and fields.get('server'):

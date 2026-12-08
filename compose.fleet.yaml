@@ -42,6 +42,9 @@ services:
       PROVIDER_PURCHASES: "${PROVIDER_PURCHASES:-}"
       VLYNTRO_REPOSITORY_POLICY: "${VLYNTRO_REPOSITORY_POLICY:-}"
       VLYNTRO_APPLICATION_NAMESPACE: "${VLYNTRO_APPLICATION_NAMESPACE:-apps.vlyntro.com}"
+      # Connect GitHub: the only runners and image prefixes an operator may approve. Empty means no dashboard approvals.
+      VLYNTRO_GITHUB_RUNNERS: "${VLYNTRO_GITHUB_RUNNERS:-}"
+      VLYNTRO_GITHUB_IMAGE_PREFIXES: "${VLYNTRO_GITHUB_IMAGE_PREFIXES:-}"
     volumes:
       - controller-state:/state
       - control-socket:/control

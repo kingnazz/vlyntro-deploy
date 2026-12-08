@@ -840,3 +840,7 @@ html:has(> body.app) { scroll-padding-top: 72px; }
   .release-review, .domain-list li { grid-template-columns: minmax(0, 1fr); }
   .release-review dd + dt { margin-top: .5rem; }
 }
+/* Connect GitHub */
+.app .github-needs { max-width: 72ch; padding-left: 1.4em; display: grid; gap: 6px; }
+.app .github-checks { max-width: 40rem; }
+.app #github h3 { margin-top: 28px; }

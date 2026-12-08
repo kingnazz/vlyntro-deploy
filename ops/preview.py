@@ -9,6 +9,7 @@ here touches real servers; every value comes from fixtures.py.
 import argparse
 import datetime as dt
 import json
+import os
 import secrets
 import sys
 import tempfile
@@ -211,6 +212,55 @@ def seed_applications(service, request, ids):
         db.execute('UPDATE instances SET spec=? WHERE id=?', (json.dumps({**spec, 'secrets_set': ['SITE_NOTICE']}), live['instance']))
 
 
+GITHUB_DRAFT = '9e1d4c7a2b6f0835'
+
+
+def seed_github(service):
+    """Connect GitHub with synthetic rows: a sealed throwaway key, listed repositories, approvals and one open draft.
+    Refresh now fails harmlessly here: the stand-in transport answers GitHub with 404."""
+    import hashlib
+    import applications
+    import github_app
+    from cryptography.hazmat.primitives import serialization
+    os.environ.setdefault('VLYNTRO_GITHUB_RUNNERS', json.dumps([
+        {'runner': 'vlyntro-deploy-mac-studio', 'label': 'vlyntro-deploy-mac-studio-linux-arm64'},
+        {'runner': 'harbor-booking-mac-studio', 'label': 'harbor-booking-linux-arm64', 'repositories': ['kingnazz/harbor-booking']}]))
+    os.environ.setdefault('VLYNTRO_GITHUB_IMAGE_PREFIXES', 'ghcr.io/kingnazz/')
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    at = int(time.time())
+    workflow = (ROOT / '.github/workflows/reference-nextjs.yml').read_bytes()
+    blob = hashlib.sha1(f'blob {len(workflow)}\0'.encode() + workflow).hexdigest()
+    repos = [(1472467021, 'kingnazz/vlyntro-deploy', 0, 0, 0, 3600), (880101, 'kingnazz/harbor-booking', 1, 0, 0, 7200),
+             (880102, 'kingnazz/northwind-portal', 1, 0, 0, 900), (880103, 'kingnazz/field-notes', 0, 0, 0, 86400 * 3),
+             (880104, 'kingnazz/next-auth-fork', 0, 1, 0, 86400 * 20), (880105, 'kingnazz/old-landing', 0, 0, 1, 86400 * 200)]
+    trusted = lambda workflow_path, job, runner, label, image, digest: {
+        'repository_id': 0, 'branch': 'main', 'workflow': workflow_path, 'blob': digest, 'job': job, 'runner': runner,
+        'label': label, 'image': image, 'framework': 'nextjs'}
+    approvals = [('kingnazz/vlyntro-deploy', 1472467021, trusted('.github/workflows/reference-nextjs.yml', 'Build and publish Next.js reference',
+                                                                  'vlyntro-deploy-mac-studio', 'vlyntro-deploy-mac-studio-linux-arm64',
+                                                                  'ghcr.io/kingnazz/vlyntro-deploy-nextjs-reference', blob), 'current'),
+                 ('kingnazz/harbor-booking', 880101, trusted('.github/workflows/release.yml', 'Build and publish',
+                                                              'harbor-booking-mac-studio', 'harbor-booking-linux-arm64',
+                                                              'ghcr.io/kingnazz/harbor-booking', '4' * 40), 'changed')]
+    with service.store.connection(write=True) as db:
+        db.execute('INSERT INTO github_app (id, app_id, installation, account, account_id, selection, permissions, secret, actor, '
+                   'created, synced, attempted) VALUES (1,?,?,?,?,?,?,?,?,?,?,?)',
+                   (1203344, 61119876, 'kingnazz', 1001, 'all', json.dumps(dict(sorted(github_app.PERMISSIONS.items()))),
+                    applications.seal(service, *github_app.SEAL, key), OPERATOR, at - 86400, at - 240, at - 240))
+        for ident, name, private, fork, archived, ago in repos:
+            db.execute('INSERT INTO github_repositories VALUES (?,?,?,?,?,?,?,1,?)',
+                       (ident, name, private, fork, archived, 'main', at - ago, at - 240))
+        for name, ident, policy, state in approvals:
+            db.execute('INSERT INTO repository_approvals VALUES (?,?,?,?,?,?,?,?)',
+                       (name, ident, json.dumps({**policy, 'repository_id': ident}, sort_keys=True), '2' * 40, state, at - 240,
+                        OPERATOR, at - 86400 * 2))
+        draft = {'repository_id': 880102, 'repository': 'kingnazz/northwind-portal', 'name': 'kingnazz/northwind-portal',
+                 'branch': 'main', 'commit': '5' * 40, 'workflow': '.github/workflows/reference-nextjs.yml', 'blob': blob,
+                 'text': workflow.decode(), 'jobs': github_app.job_names(workflow.decode())}
+        db.execute('INSERT INTO github_drafts VALUES (?,?,?,?)', (GITHUB_DRAFT, OPERATOR, at + 86400, json.dumps(draft)))
+
+
 def seed_backups(service):
     """Synthetic backup history: three protected CRMs (one failing), restore tests and the controller's own backups."""
     at = int(time.time())
@@ -304,12 +354,12 @@ def main():
     request = lambda route, **fields: service.handle({'route': route, 'assertion': token, **fields})
     seed(service, base, request)
     seed_app_metrics(service)
+    seed_github(service)
     control = base / 'control.sock'
     controller = executor.serve(control, executor.RequestHandler, service)
     threading.Thread(target=controller.serve_forever, daemon=True).start()
     handler = type('Preview', (app.Handler,), {'access': gate, 'control_socket': str(control), 'fleet_mode': True,
                                                 'public_origin': f'http://127.0.0.1:{args.port}'})
-    import os
     os.environ.setdefault('CSRF_SECRET', secrets.token_hex(32))
     (base / 'assertion').write_text(token)
     print(f'preview ready on http://127.0.0.1:{args.port}', flush=True)

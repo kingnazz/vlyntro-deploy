@@ -20,7 +20,10 @@ const plan = await page.$eval('a[href^="/promotions/"]', (link) => link.getAttri
 const targets = [['overview', '/'], ['customers', '/customers'], ['customer', customers[0]], ['promotion', plan],
   ['new-demo', '/customers/new-demo'], ['new-demo-form', '/customers/new-demo?template=vlyntro-crm'], ['servers', '/servers'], ['server', '/servers/vlyntro-core-01'], ['server-settings', '/servers/vlyntro-core-01/settings'], ['search', '/search?q=crm'],
   ['onboarding', '/servers/harbor-vps'], ['resources', '/resources'], ['audit', '/audit'], ['backups', '/backups'],
-  ['backup', '/backups/vlyntro-core-01/crm-pine-pixel'], ['backup-failing', '/backups/vlyntro-dev/vlyntro-crm']].filter(([, path]) => path);
+  ['backup', '/backups/vlyntro-core-01/crm-pine-pixel'], ['backup-failing', '/backups/vlyntro-dev/vlyntro-crm'], ['applications', '/applications'],
+  ['github', '/applications/github'], ['github-approved', '/applications/github/1472467021'],
+  ['github-changed', '/applications/github/880101'], ['github-new', '/applications/github/880102'],
+  ['github-approve', '/applications/approve/9e1d4c7a2b6f0835'], ['settings', '/settings']].filter(([, path]) => path);
 for (const [name, path] of targets) {
   await page.goto(base + path);
   await page.screenshot({ path: `${out}/desktop-${name}.png`, fullPage: true });

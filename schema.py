@@ -275,6 +275,28 @@ REPOSITORY_HOSTING = [
     )''',
 ]
 
+# Connect GitHub: one read-only GitHub App installation, the repositories it lists, and operator approvals. Additive
+# tables only, so the previous image opens the same database.
+GITHUB_APP = [
+    '''CREATE TABLE IF NOT EXISTS github_app (
+        id INTEGER PRIMARY KEY CHECK (id = 1), app_id INTEGER NOT NULL, installation INTEGER NOT NULL, account TEXT NOT NULL,
+        account_id INTEGER NOT NULL, selection TEXT NOT NULL, permissions TEXT NOT NULL, secret TEXT NOT NULL,
+        actor TEXT NOT NULL, created INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0, attempted INTEGER NOT NULL DEFAULT 0,
+        detail TEXT NOT NULL DEFAULT ''
+    )''',
+    '''CREATE TABLE IF NOT EXISTS github_repositories (
+        id INTEGER PRIMARY KEY, name TEXT NOT NULL, private INTEGER NOT NULL, fork INTEGER NOT NULL, archived INTEGER NOT NULL,
+        branch TEXT NOT NULL, pushed INTEGER NOT NULL, present INTEGER NOT NULL, seen INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS repository_approvals (
+        repository TEXT PRIMARY KEY, repository_id INTEGER NOT NULL UNIQUE, policy TEXT NOT NULL, revision TEXT NOT NULL,
+        workflow_state TEXT NOT NULL, checked INTEGER NOT NULL, actor TEXT NOT NULL, created INTEGER NOT NULL
+    )''',
+    '''CREATE TABLE IF NOT EXISTS github_drafts (
+        id TEXT PRIMARY KEY, actor TEXT NOT NULL, expires INTEGER NOT NULL, draft TEXT NOT NULL
+    )''',
+]
+
 
 def _apply(db, statements):
     for statement in statements:
@@ -325,6 +347,7 @@ def migrate(db):
         db.execute('PRAGMA user_version=8')
     # Independent, additive application tables coexist with the ArcArchive schema migration.
     _apply(db, REPOSITORY_HOSTING)
+    _apply(db, GITHUB_APP)
 
 
 def verify_chain(db):

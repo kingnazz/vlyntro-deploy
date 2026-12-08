@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the CI Docker cleanup every 6 hours and after boot
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -378,7 +378,15 @@ def management(data, token, back):
                 actions.append(form('reveal', token, instance, button('View staging credentials', 'secondary'), back))
             if (data.get('release_state') or {}).get('production'):
                 actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
-            actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))
+            shape = data.get('data') or {}
+            target = {'server': app['server'], 'project': app['project']}
+            if shape.get('worker') or shape.get('database'):
+                # Each process's own lines: the web service, the background worker and the database.
+                for service, label in (('web', 'Web logs'), ('worker', 'Worker logs'), ('db', 'Database logs')):
+                    if service == 'web' or (service == 'worker' and shape.get('worker')) or (service == 'db' and shape.get('database')):
+                        actions.append(form('remote-logs', token, {**target, 'service': service}, button(label, 'quiet'), back))
+            else:
+                actions.append(form('remote-logs', token, target, button('Recent logs', 'quiet'), back))
         else:
             actions.append(form('app-health', token, instance, button('Check health', 'quiet'), back))
             actions.append(form('remote-logs', token, {'server': app['server'], 'project': app['project']}, button('Recent logs', 'quiet'), back))

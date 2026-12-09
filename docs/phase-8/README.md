@@ -98,6 +98,7 @@ Related documents:
 | `applications.py` | `app-db-rotate` route. The review and the app view show the data shape. A staging update must be compatible. |
 | `release_kit.py` | Detects PostgreSQL clients (Prisma, Drizzle, Kysely, Knex, Sequelize, TypeORM, node-postgres, Postgres.js, Neon, Vercel Postgres) and `DATABASE_URL`. It asks for `vlyntro.json` when they are present and validates one that exists. Other databases (MongoDB, MySQL, SQLite, Redis) get a note: host them elsewhere. |
 | Pages | The review lists data, migration and worker. The promote page shows data, migration and strategy. The application page gets a **Data** section with credential rotation. Rollback offers *keep data* or *restore*. |
+| Logs | An application with a worker or a database gets **Web logs**, **Worker logs** and **Database logs**. The controller accepts only a service the agent reports for that project, and the agent checks its own local rule again (`runtime.service_logs`). |
 | `ops/verify-operations.py` | A real-Docker check: the agent's rendered project on the pinned PostgreSQL 17 image. From a separate container on the project's private network, a wrong password is refused; after rotation the new password logs in and the old one is refused. |
 
 There is no new table and no schema migration: everything is in existing columns (`instances.spec`,
@@ -194,7 +195,7 @@ later one. Then option 2 is always available.
 
 | Check | Result |
 | --- | --- |
-| Unit, integration and fault tests (`python -m unittest`) | **356 tests, OK**: 317 before this phase, 39 new in `test_phase8.py`, plus release-kit cases. Covers parse refusals, reviewed-shape tampering, compatibility, rendering (private database, job limits, worker stopped while staged), agent refusals, rotation and revert, review → stage → promote → protect → upgrade → verify, failed restore test, unhealthy after migration with no revert, both rollback modes, and the restore-rollback guards. |
+| Unit, integration and fault tests (`python -m unittest`) | **358 tests, OK**: 317 before this phase, 41 new in `test_phase8.py`, plus release-kit cases. Covers parse refusals, reviewed-shape tampering, compatibility, rendering (private database, job limits, worker stopped while staged), agent refusals, rotation and revert, review → stage → promote → protect → upgrade → verify, failed restore test, unhealthy after migration with no revert, both rollback modes, and the restore-rollback guards. |
 | Rotation SQL quoting | Checked locally against a stub `psql` with hostile characters. |
 | Real PostgreSQL | `ops/verify-operations.py`, Mac Studio Verify workflow: the pinned PostgreSQL 17 service from the agent's own rendering, with password rotation proven from a separate client container over the private network (the image trusts 127.0.0.1 inside its own container, so a login from there proves nothing). |
 | Not exercised | A real production agent with a real application. Migrations, worker and volumes are tested with the real agent code and fake container actions, as in Phase 7. The first real run should be a disposable-server rehearsal, which needs the owner's approval. |

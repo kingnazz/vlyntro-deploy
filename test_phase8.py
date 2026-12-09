@@ -272,6 +272,25 @@ class AgentTests(unittest.TestCase):
         self.assertEqual('OutcomeUnknown', type(caught.exception).__name__)
 
 
+class ServiceLogTests(unittest.TestCase):
+    RULE = {'logs': True, 'service': 'web', 'services': ['web', 'worker', 'db']}
+
+    def test_logs_name_only_the_project_s_own_services(self):
+        import agent as agent_module
+        import runtime
+        with patch('runtime.container_id', side_effect=lambda project, service: f'{project}-{service}') as found, \
+                patch('runtime.docker', return_value=b'line\n'):
+            self.assertEqual('worker', agent_module.logs_action(None, {'project': 'app-shop', 'args': {'service': 'worker'}},
+                                                               self.RULE)['service'])
+            found.assert_called_with('app-shop', 'worker')
+            self.assertEqual('web', agent_module.logs_action(None, {'project': 'app-shop', 'args': {}}, self.RULE)['service'])
+            for bad in ('caddy', '../web', 'vlyntro-deploy'):
+                with self.subTest(bad), self.assertRaisesRegex(ControlError, 'not part of the project'):
+                    runtime.service_logs('app-shop', self.RULE, bad)
+            with self.assertRaisesRegex(ControlError, 'not valid'):
+                agent_module.logs_action(None, {'project': 'app-shop', 'args': {'service': ['db']}}, self.RULE)
+
+
 class StatefulRelease(GitHubRelease):
     """The same approved publisher, with vlyntro.json at the reviewed commit."""
 
@@ -475,6 +494,21 @@ class StatefulReleaseTests(ReleaseTests):
         self.assertEqual({'rotate_database': True}, json.loads(configure[-1]['args']))
         with self.assertRaises(ControlError):
             self.h.request('app-db-rotate', auth='viewer@example.test', instance=prod_app, confirmation=f'ROTATE {project}')
+
+    def test_worker_and_database_logs_are_separate_requests(self):
+        staged, first = self.live()
+        project = self.app(first)['project']
+        with self.h.executor.store.connection(write=True) as db:
+            reported = json.loads(db.execute('SELECT policy FROM telemetry WHERE server=?', (PROD,)).fetchone()[0])
+            reported[project]['services'] = ['web', 'worker', 'db']
+            db.execute('UPDATE telemetry SET policy=? WHERE server=?', (json.dumps(reported), PROD))
+        job = self.h.request('remote-logs', server=PROD, project=project, service='worker')
+        self.assertEqual({'service': 'worker'}, json.loads(next(item for item in self.jobs('logs') if item['id'] == job)['args']))
+        with self.assertRaisesRegex(ControlError, 'not part of the project'):
+            self.h.request('remote-logs', server=PROD, project=project, service='caddy')
+        page = pages_apps.app_page(self.h.request('app', instance=first['application']), 'csrf', True)
+        for label in ('Web logs', 'Worker logs', 'Database logs'):
+            self.assertIn(label, page)
 
     def test_pages_explain_the_data_and_both_rollback_choices(self):
         staged, first = self.live()

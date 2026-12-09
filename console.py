@@ -48,7 +48,7 @@ FORMS = {
     'onboard-discard': ({'server', 'confirmation'}, set(), 4096),
     'onboard-settings': ({'root', 'archive_image', 'caddy_image', 'acme_email', 'controller_url', 'registries', 'tls', 'steps'}, set(), 4096),
     'budget': ({'name', 'memory'}, set(), 4096),
-    'remote-logs': ({'server', 'project'}, set(), 4096),
+    'remote-logs': ({'server', 'project', 'service'}, set(), 4096),
     'backup-settings': ({'servers_url', 'maintenance_url', 'registrar_url', 'restic_image', 'network', 'webhook_url', 'secondary',
                          'secondary_access_key', 'secondary_secret_key', 'every_hours', 'verify_days', 'keep_last', 'keep_daily',
                          'keep_weekly', 'keep_monthly'}, set(), 8192),

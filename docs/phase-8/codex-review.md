@@ -65,7 +65,7 @@ Changed files:
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m unittest                      # expect 356 tests, OK
+.venv/bin/python -m unittest                      # expect 358 tests, OK
 .venv/bin/python -m unittest test_phase8 -v
 ```
 
@@ -73,6 +73,10 @@ The real-PostgreSQL rotation check runs in the Mac Studio Verify workflow (`oper
 `ops/verify-operations.py`).
 
 ## Known limits
+
+- A failed migration reports only that the Docker command failed. Its output is not kept (the job container is
+  removed), and job details are visible to viewers, so showing it needs an operator-only result field first.
+- Resource charts add up all of an application's containers; there is no per-service breakdown yet.
 
 - No PostgreSQL major-version upgrade path; it is refused.
 - No scheduled jobs (cron) yet; a worker can schedule its own work.

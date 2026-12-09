@@ -480,7 +480,11 @@ def compose_action(agent, command, rule):
 
 
 def logs_action(agent, command, rule):
-    return {'logs': runtime.service_logs(command['project'], rule), 'detail': 'Recent log lines captured'}
+    service = command['args'].get('service')
+    if service is not None and not isinstance(service, str):
+        raise ControlError('The service name is not valid')
+    return {'logs': runtime.service_logs(command['project'], rule, service), 'service': service or rule['service'],
+            'detail': 'Recent log lines captured'}
 
 
 def main():

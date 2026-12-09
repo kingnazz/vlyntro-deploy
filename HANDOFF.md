@@ -3,8 +3,8 @@
 For the operator (Codex on the Mac Studio) who deploys with the existing pinned SSH identity. This repository never
 holds or transfers private keys, and nothing below weakens Cloudflare Access, the agent policy or SSH hardening.
 
-**December 8, 2026, 18:19 UTC: production runs `phase-5.17`** (commit `d00635a`), with `phase-5.13` as the
-rollback target. See [Release record: phase-5.17](#release-record-phase-517) at the end of this file. The sections
+**December 9, 2026, 04:51 UTC: production runs `phase-5.19`** (commit `c72c6dc`, Phase 8), with `phase-5.17` as
+the rollback target. See [Release record: phase-5.19](#release-record-phase-519) at the end of this file. The sections
 below are kept as the Phase 6 procedure; the December 4 note that follows is historical.
 
 **Phase 7 (production releases of repository applications)** is released in `phase-5.17` but switched off: no
@@ -317,3 +317,29 @@ before the merge. Operator acceptance passed within the 15-minute window; viewer
 
 Found on the way: `/etc/vlyntro-deploy/phase5/.phase6-rollout.lock` is the `flock` file that `switch.sh` opens on every
 run. It is always empty and needs no clean-up; the Phase 7 rollout notes called it stale by mistake.
+
+## Release record: phase-5.19
+
+Promoted December 9, 2026 at 04:51 UTC on the owner's instruction, after the gates below. Operator and viewer acceptance
+passed within the 15-minute window.
+
+| Item | Value |
+| --- | --- |
+| Merged | [#24](https://github.com/kingnazz/vlyntro-deploy/pull/24) (Phase 8: repository applications with PostgreSQL, migrations, workers and volumes) as `c72c6dc`, at its tested head `4a5f3ec`, where all four Verify jobs had passed. |
+| Verify on `main` | [Run 48226505850](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48226505850) on `c72c6dc`: all four jobs green on `vlyntro-deploy-mac-studio`. The first attempt failed only in backup and disaster recovery acceptance, on a restic lock race that is fixed in the pull request that adds this record. Rerunning that job passed. |
+| Release | [Run 48226505794](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48226505794) on `c72c6dc`, version `phase-5.19`. |
+| `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:ef8dea781dfacd1c6b5a4b2647b9ac1077fbbff24a2e7e8add5232d7e553a2a3`, checked on the target for OCI revision `c72c6dc` and `linux/amd64`. |
+| `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:e01afd25be18aa031bdc8e1510449f85d361760af06bbdc86bd8c59941f38031` (published; the backup server on TITAN was not changed). |
+| Schema and Compose | No schema change and no Compose file change since `d00635a`. |
+| Off-host backup | Fresh controller recovery point `87339ad4` on the TITAN repository, taken by the owner with **Back up Deploy now** before staging. |
+| Staging | `stage.sh restore` passed journal chain (430 entries) and identity. `stage.sh check` passed `runs_candidate`, `observe_only`, `clean_start`, `anonymous_refused` and `production_unchanged`. |
+| Rollback rehearsal | `stage.sh rollback` with the exact `phase-5.17` image passed controller start, journal and identity, anonymous refusal and unchanged production. The staging copy was destroyed. |
+| Promotion | The `phase-5.13` pair was moved to `phase6-rollback.phase-5.13-20261208`, then `switch.sh check` and `switch.sh promote`. Only the four Deploy services changed in the probe diff; the tunnel and every application container were identical. Public `302` to Cloudflare Access. All four servers reported within seconds, with no errors in the Deploy logs. |
+| Live rollback target | `phase-5.17`, commit `d00635a0b1f617738d1bb126d512b4656ba309ea`, `ghcr.io/kingnazz/vlyntro-deploy@sha256:5cfdf74dc0eb9701ddb837352e7098715a39d9ed0c195f2ea705d3c85f84fa4e`. Saved pair at `/etc/vlyntro-deploy/phase5/phase6-rollback`; `/root/stage.env.phase-5.17-20261209` keeps the previous staging settings. |
+
+Phase 8 is released but dormant. Stateful applications need three things in a production agent's policy: a `backup`
+section, `restore-offsite` allowed, and a backup repository for the application. The agent-side checks in
+`instances.py`, `agent.py` and `runtime.py` reach a server only when its agent is updated, which is a separate,
+owner-approved step. Stateful applications have not yet run on a real production agent; that needs a disposable-server
+rehearsal first.
+

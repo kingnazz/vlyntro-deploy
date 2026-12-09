@@ -150,6 +150,36 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(keep, {'s0', 's1', 's2'})
 
 
+class LockWaitTests(unittest.TestCase):
+    """A backup that meets the weekly prune or check waits for the lock instead of failing at once."""
+
+    def test_controller_restic_waits_for_another_clients_lock(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            return SimpleNamespace(returncode=0, stdout=b'{}', stderr=b'')
+        with patch('backups.restic_binary', lambda: '/usr/local/bin/restic'), patch('backups.subprocess.run', run):
+            backups.restic('rest:https://nas/repo', 'secret', ['prune', '--max-unused', '10%'])
+        self.assertEqual(calls[0][:4], ['/usr/local/bin/restic', '--no-cache', '--retry-lock', '10m'])
+        self.assertEqual(calls[0][4:], ['prune', '--max-unused', '10%'])
+        self.assertNotIn('secret', ' '.join(calls[0]))
+
+    def test_agent_restic_waits_for_another_clients_lock(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            return SimpleNamespace(returncode=0, stdout=b'{}')
+        section = {'network': 'vlyntro-backup', 'restic_image': 'restic/restic@sha256:' + 'b' * 64}
+        with tempfile.TemporaryDirectory() as root, patch('backup_agent.subprocess.run', run):
+            backup_agent.restic(section, Path(root), ['backup', '/backup'])
+        command = calls[0]
+        image = command.index(section['restic_image'])
+        self.assertEqual(command[image + 1:], ['--repository-file', '/run/vlyntro/repository', '--password-file',
+                                               '/run/vlyntro/password', '--no-cache', '--retry-lock', '10m', 'backup', '/backup'])
+
+
 class AgentTests(unittest.TestCase):
     def test_row_counts_come_from_the_dump_stream_even_across_chunk_boundaries(self):
         stream = (b'SET x;\nCOPY public.customers (id, name) FROM stdin;\n1\tA\n2\tB\\nwith newline\n\\.\n'

@@ -371,10 +371,20 @@ def render_files(agent, section, project, manifest, instance, generated, supplie
                                                   indent=1, sort_keys=True))
     write(directory / 'compose.yaml', package.render(manifest, instance, EDGE_PREFIX + project))
     overrides = directory / 'compose.resources.yaml'
+    scale = package.SIZES.get(instance.get('size', 'standard'), 1.0)
+    defaults = {name: scaled(profile_limits(service, instance), scale) for name, service in manifest['services'].items()}
+    if manifest.get('database') and package.reviewed_build(instance):
+        defaults['db'] = scaled(dict(package.DATABASE_LIMITS), scale)
+    defaults = {name: {key: spec.get(key) for key in resources.FIELDS} for name, spec in defaults.items() if spec}
     if not overrides.exists():
-        scale = package.SIZES.get(instance.get('size', 'standard'), 1.0)
-        defaults = {name: scaled(profile_limits(service, instance), scale) for name, service in manifest['services'].items()}
-        write(overrides, resources.render({name: spec for name, spec in defaults.items() if spec}))
+        write(overrides, resources.render(defaults))
+    elif package.reviewed_build(instance):
+        # An update that adds a worker or a database must not run it unlimited: keep the operator's limits for the
+        # services that have them and add the package defaults for the rest.
+        current = resources.parse_rendered(overrides.read_text())
+        missing = {name: spec for name, spec in defaults.items() if name not in current}
+        if missing:
+            write(overrides, resources.render({**current, **missing}))
 
 
 def profile_limits(service, instance):
@@ -453,6 +463,8 @@ def provision(agent, command, rule):
     if instance.get('repository_release') and (section.get('repository_release') is not True or not section.get('caddy')
                                                or args.get('gate') or args.get('restore') or args.get('clone')):
         raise ControlError('Production repository releases are unavailable on this server')
+    if package.reviewed_build(instance):
+        package.check_reviewed(manifest)  # The controller checked it too; the agent never relies on that alone.
     if not any(project.startswith(prefix) for prefix in section['prefixes']):
         raise ControlError('This project name is not allowed on this server')
     registry = agent.packages.load()
@@ -671,6 +683,8 @@ def configure(agent, command, rule):
     arrive sealed to this server and are never reported back. The activation is unchanged."""
     section = agent.policy()['packages']
     directory, manifest, instance, generated = load(section, command['project'])
+    if command['args'].get('rotate_database') is True:
+        return rotate_database(agent, section, command['project'], manifest, instance, generated)
     declared = {name for name, entry in manifest['env'].items() if entry.get('supply')}
     values = opened(agent, command['args'].get('supplied'), {'job': command['job'], 'purpose': 'supplied'}) or {}
     remove = command['args'].get('remove') or []
@@ -692,6 +706,49 @@ def configure(agent, command, rule):
     remember(agent, command['project'], manifest, instance, fingerprint(section, command['project'], manifest))
     start(section, command['project'], manifest)
     return {'variables': sorted(merged), 'detail': f'{len(values)} value(s) set, {len(remove)} removed; services restarted'}
+
+
+# The password is the first line of stdin. It reaches psql only through its environment (\\getenv, psql 15 and later; the
+# pinned images are 16 and 17), never an argument a process listing shows, and psql quotes it itself (:'password').
+ROTATE_SCRIPT = ('IFS= read -r VLYNTRO_DB_PASSWORD && export VLYNTRO_DB_PASSWORD && '
+                 'printf \'%s\\n\' \'\\getenv password VLYNTRO_DB_PASSWORD\' '
+                 '"ALTER ROLE :\\"role\\" WITH PASSWORD :\'password\';" | '
+                 'psql -X -q -v ON_ERROR_STOP=1 -U "$1" -d "$2" -v role="$1"')
+
+
+def set_database_password(section, project, manifest, password):
+    """ALTER ROLE inside the database container, over its local socket."""
+    database = manifest['database']
+    runtime.docker(*runtime.command_prefix(project, files(section, project)), 'exec', '-T', 'db', 'sh', '-c', ROTATE_SCRIPT,
+                   'sh', database['user'], database['name'], timeout=60, input=password.encode() + b'\n')
+
+
+def rotate_database(agent, section, project, manifest, instance, generated):
+    """New database credentials for a running application: the role's password first, then DATABASE_URL and a restart.
+    If the application does not come back, the previous password is put back, so it never stays without a working one."""
+    if not manifest.get('database'):
+        raise ControlError('This application has no database')
+    previous = generated.get('__db_password')
+    if not isinstance(previous, str) or not re.fullmatch(r'[0-9a-f]{32,128}', previous):
+        raise ControlError('The stored database password is invalid; restore a recovery point instead')
+    fresh = package.GENERATORS['hex32']()
+    set_database_password(section, project, manifest, fresh)
+    try:
+        render_files(agent, section, project, manifest, instance, {**generated, '__db_password': fresh})
+        remember(agent, project, manifest, instance, fingerprint(section, project, manifest))
+        start(section, project, manifest)
+    except Exception as error:  # noqa: BLE001 - put the working password back whatever went wrong.
+        try:
+            set_database_password(section, project, manifest, previous)
+            render_files(agent, section, project, manifest, instance, {**generated, '__db_password': previous})
+            remember(agent, project, manifest, instance, fingerprint(section, project, manifest))
+            start(section, project, manifest)
+        except Exception as revert:  # noqa: BLE001
+            raise runtime.OutcomeUnknown(f'The new database password did not work ({error}) and the previous one could not be '
+                                         f'restored ({revert}). Check the application before changing anything else.') from revert
+        raise ControlError(f'The application did not start with new database credentials, so the previous ones were put '
+                           f'back and it runs again: {error}') from error
+    return {'rotated': True, 'detail': 'Database credentials rotated; the application restarted with the new DATABASE_URL'}
 
 
 def upgrade(agent, command, rule):
@@ -718,6 +775,8 @@ def upgrade(agent, command, rule):
     if instance.get('repository_release') and (section.get('repository_release') is not True or
                                                package.upstream(manifest, instance) != package.upstream(current, instance)):
         raise ControlError('A production release update must keep the same web service and port')
+    if package.reviewed_build(instance):
+        package.compatible(current, package.check_reviewed(manifest))
     ensure_images(manifest, section['registries'], **({'platform': 'linux/amd64'} if package.reviewed_build(instance) else {}))
     kept = {key: value for key, value in instance.items()}
     kept['branding'] = {key: value for key, value in instance.get('branding', {}).items() if key in manifest['branding']}
@@ -760,7 +819,9 @@ def upgrade(agent, command, rule):
             compose(section, project, 'up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '120', 'db',
                     timeout=180)
             migrated = run_job(section, project, manifest, updated, generated, 'migrate')
-            if migrated is not None and migrated.get('ok') is not True:
+            # A packaged CRM reports {"ok": true}; a repository's own migration command succeeds by its exit status,
+            # which run_job already turned into an error when it was not zero.
+            if migrated is not None and migrated.get('ok') is not True and not package.reviewed_build(updated):
                 raise ControlError('The migration reported a failure')
         mark('starting new')
         start(section, project, manifest)

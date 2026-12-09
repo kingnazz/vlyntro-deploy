@@ -11,6 +11,9 @@ import hashlib
 import json
 import re
 
+import appspec
+from control import ControlError
+
 WORKFLOW_PATH = '.github/workflows/vlyntro-release.yml'
 JOB = 'Build and publish release'
 PORTS = {'nextjs': 3000, 'static': 8080}
@@ -21,7 +24,7 @@ UPLOAD = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
 
 # Files detection reads, with a per-file cap. Lockfiles and configs are recognised by name only.
 READ = ('package.json', 'Dockerfile', 'next.config.js', 'next.config.mjs', 'next.config.ts', 'requirements.txt',
-        'pyproject.toml', '.nvmrc', '.node-version', '.env.example')
+        'pyproject.toml', '.nvmrc', '.node-version', '.env.example', appspec.FILE)
 MAX_FILE = 64 * 1024
 MAX_TOTAL = 256 * 1024
 MAX_NAMES = 300
@@ -33,6 +36,14 @@ OTHER = (('@remix-run/', 'Remix'), ('@react-router/dev', 'React Router (server)'
          ('@sveltejs/kit', 'SvelteKit'), ('nuxt', 'Nuxt'), ('@tanstack/react-start', 'TanStack Start'))
 SERVERS = (('@nestjs/core', 'NestJS'), ('express', 'Express'), ('fastify', 'Fastify'), ('hono', 'Hono'), ('koa', 'Koa'))
 PYTHON = (('django', 'Django'), ('fastapi', 'FastAPI'), ('flask', 'Flask'))
+# Phase 8: how a repository talks to a database. PostgreSQL clients mean the release needs vlyntro.json with a database
+# and a migrate command; other databases are not run by Deploy, so they stay external, as runtime settings.
+POSTGRES_CLIENTS = (('@prisma/client', 'Prisma'), ('prisma', 'Prisma'), ('drizzle-orm', 'Drizzle'), ('kysely', 'Kysely'),
+                    ('knex', 'Knex'), ('sequelize', 'Sequelize'), ('typeorm', 'TypeORM'), ('pg', 'node-postgres'),
+                    ('postgres', 'Postgres.js'), ('@neondatabase/serverless', 'Neon driver'), ('@vercel/postgres', 'Vercel Postgres'))
+OTHER_DATABASES = (('mongoose', 'MongoDB'), ('mongodb', 'MongoDB'), ('mysql2', 'MySQL'), ('mysql', 'MySQL'),
+                   ('better-sqlite3', 'SQLite'), ('sqlite3', 'SQLite'), ('@libsql/client', 'libSQL'), ('ioredis', 'Redis'),
+                   ('redis', 'Redis'))
 
 
 # The release workflow -----------------------------------------------------------------------------------------------
@@ -407,6 +418,11 @@ def detect(names, texts, release_text=None, release_match=None):
             return next((label for prefix, label in table
                          if any(name == prefix or (prefix.endswith('/') and name.startswith(prefix)) for name in dependencies)), None)
         other, server = first(OTHER), first(SERVERS)
+        result['database'] = first(POSTGRES_CLIENTS) or ''
+        external = result['external_database'] = first(OTHER_DATABASES) or ''
+        if external:
+            result['notes'].append(f'Uses {external}. Deploy runs PostgreSQL only: host it elsewhere and give its address as a '
+                                   'runtime setting' + (', or keep its file in a vlyntro.json data volume' if external == 'SQLite' else ''))
         if 'next' in dependencies:
             result.update(framework='nextjs', label='Next.js', supported=True, sure=other is None, port=PORTS['nextjs'])
             if other:
@@ -445,11 +461,38 @@ def detect(names, texts, release_text=None, release_match=None):
     every = env_names(texts.get('.env.example'))
     result['build_env'] = [name for name in every if name.startswith(BUILD_TIME)]
     result['env'] = [name for name in every if not name.startswith(BUILD_TIME)]
+    requirements(result, names, texts)
     if result['supported'] and result['workflow'] != 'template':
         result['missing'].append(WORKFLOW_PATH)
     if not result['supported'] and result['framework'] not in ('unknown',):
         result['notes'].append('Deploy builds Next.js apps and static Vite sites today')
     return result
+
+
+def requirements(result, names, texts):
+    """What vlyntro.json declares, checked with the same parser the release review uses, and what the code suggests it
+    should declare. A repository that uses PostgreSQL without declaring it would deploy without a database."""
+    result.setdefault('database', '')
+    result['data'] = None
+    if appspec.FILE in names:
+        raw = texts.get(appspec.FILE)
+        try:
+            spec = appspec.parse(raw.encode() if isinstance(raw, str) else b'')
+        except ControlError as error:
+            result['missing'].append(f'A valid {appspec.FILE}: {str(error).removeprefix(appspec.FILE + ": ")}')
+            return
+        result['data'] = {'database': f'PostgreSQL {spec["database"]["version"]}' if spec['database'] else '',
+                          'migrate': ' '.join(spec['migrate']['command']) if spec['migrate'] else '',
+                          'worker': ' '.join(spec['worker']['command']) if spec['worker'] else '',
+                          'volumes': dict(spec['volumes']), 'env': sorted(spec['env'])}
+        if result['framework'] == 'static' and (appspec.stateful(spec) or spec['env']):
+            result['missing'].append(f'A static site cannot use {appspec.FILE} for a database, worker, volumes or runtime settings')
+    if not result['supported'] or result['framework'] == 'static':
+        return
+    # DATABASE_URL alone means PostgreSQL unless the code uses another database's client.
+    uses = result['database'] or ('DATABASE_URL' if 'DATABASE_URL' in result['env'] and not result.get('external_database') else '')
+    if uses and not (result['data'] and result['data']['database']):
+        result['missing'].append(f'{appspec.FILE} declaring the PostgreSQL database and its migrate command (uses {uses})')
 
 
 # AI suggestion (operator asks; Claude Haiku 5.5) ---------------------------------------------------------------------

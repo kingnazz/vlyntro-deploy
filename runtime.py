@@ -236,11 +236,16 @@ def redact_logs(data):
     return '\n'.join(lines[-80:])
 
 
-def service_logs(project, rule):
+def service_logs(project, rule, service=None):
+    """Recent lines of the rule's public service, or of another service the same local rule lists (a worker, the
+    database). Nothing outside the project's own services can be named."""
     if not rule.get('logs') or project in ('caddy', 'vlyntro-deploy-preview', 'vlyntro-deploy-access'):
         raise ControlError('Logs have not been approved for this service')
+    service = service or rule['service']
+    if service != rule['service'] and service not in (rule.get('services') or []):
+        raise ControlError('This service is not part of the project')
     return redact_logs(docker('container', 'logs', '--tail', '80', '--timestamps',
-                              container_id(project, rule['service']), limit=64 * 1024, logs=True))
+                              container_id(project, service), limit=64 * 1024, logs=True))
 
 
 def prove_archive(backup_root, receipt):

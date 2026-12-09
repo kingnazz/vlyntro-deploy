@@ -432,7 +432,9 @@ class GitHubTests(Base):
                                                                      scan['workflow'], scan['commit']))
         self.assertEqual(['DATABASE_URL'], scan['env'])
         self.assertNotIn('hunter2', json.dumps(data))
-        self.assertEqual([release_kit.WORKFLOW_PATH], scan['missing'])
+        # DATABASE_URL without a database client of another kind means PostgreSQL, which vlyntro.json must declare.
+        self.assertEqual(['vlyntro.json declaring the PostgreSQL database and its migrate command (uses DATABASE_URL)',
+                          release_kit.WORKFLOW_PATH], scan['missing'])
         self.assertFalse(step(data, 'Release workflow ' + release_kit.WORKFLOW_PATH)[0])
         self.assertTrue(step(data, 'Mac Studio runner on the administrator’s list')[0])
         self.assertFalse(data['ready'])
@@ -449,6 +451,9 @@ class GitHubTests(Base):
 
         # The agent commits the files; the release run succeeds; Check again sees it.
         self.github.files[NOTES][release_kit.WORKFLOW_PATH] = text.encode()
+        self.github.files[NOTES]['vlyntro.json'] = json.dumps({'schema': 'vlyntro.app/v1',
+                                                               'database': {'engine': 'postgres', 'version': '17'},
+                                                               'migrate': {'command': ['node', 'migrate.mjs']}}).encode()
         self.github.runs = [{'status': 'completed', 'conclusion': 'success', 'head_sha': NOTES_SHA, 'created_at': '2026-12-07T10:00:00Z'}]
         with self.assertRaisesRegex(ControlError, 'Operator'):
             self.h.request('github-scan', auth=testkit.VIEW, repository='5')
@@ -456,6 +461,7 @@ class GitHubTests(Base):
         data = self.h.request('github_repository', repository='5')
         self.assertEqual(('template', []), (data['scan']['workflow'], data['scan']['missing']))
         self.assertEqual({'framework': 'nextjs', 'label': NOTES_LABEL}, data['scan']['template'])
+        self.assertEqual('PostgreSQL 17', data['scan']['data']['database'])
         self.assertTrue(step(data, 'Last release run succeeded')[0])
         self.assertIn('Read the workflow', pages_apps.github_repository(data, 'csrf', True))
 

@@ -20,6 +20,7 @@ import secrets
 import time
 import urllib.parse
 
+import appspec
 import backups
 import lifecycle
 import package
@@ -381,6 +382,7 @@ def repository_review_view(executor, actor, operator, request):
         current = {'instance': app['id'], 'project': app['project'], 'version': app['version'], 'status': app['status']}
     return {'review': row['id'], 'servers': [] if current else servers, 'current': current,
             'framework_label': repositories.FRAMEWORKS[release.get('framework', 'nextjs')]['label'],
+            'data': appspec.summary(release['manifest']),
             **{key: value for key, value in release.items() if key != 'manifest'}}
 
 
@@ -449,6 +451,8 @@ def update_repository(executor, actor, request):
     manifest, revision = approved['manifest'], approved['revision']
     if revision == row['version']:
         raise ControlError(f'{row["project"]} already runs this commit')
+    # The agent refuses it too: an update never drops the database, changes its major version or orphans a volume.
+    package.compatible(lifecycle.template(executor, row['template'], row['version']), manifest)
     job = secrets.token_hex(16)
     with executor.store.connection(write=True) as db:
         if not db.execute("UPDATE repository_reviews SET instance=? WHERE id=? AND actor=? AND expires>=? AND instance=''",
@@ -902,6 +906,29 @@ def set_secrets(executor, actor, request):
     return {'job': job}
 
 
+def rotate_database(executor, actor, request):
+    """New database credentials for an application: the agent changes the role's password, rewrites DATABASE_URL and
+    restarts; if the application does not come back it puts the previous password back. A recovery point comes first."""
+    row = managed(executor, text(request, 'instance', 16, True), ('active', 'staged'))
+    if row['spec'].get('repository') and row['spec'].get('production_release'):
+        with executor.store.connection() as db:
+            if db.execute('SELECT 1 FROM production_releases WHERE lock=?', (f'{row["server"]}/{row["project"]}',)).fetchone():
+                raise ControlError('A production release is in progress for this application')
+    if not lifecycle.template(executor, row['template'], row['version']).get('database'):
+        raise ControlError('This application has no database')
+    phrase = f'ROTATE {row["project"]}'
+    if str(request.get('confirmation', '')).strip() != phrase:
+        raise ControlError(f'Type {phrase} to rotate the database credentials')
+    job = executor.store.enqueue(actor, row['server'], row['project'], 'configure', {'rotate_database': True},
+                                 'Rotating the database credentials')
+    if job is None:
+        raise ControlError('Another job is active for this application')
+    with executor.store.connection(write=True) as db:
+        history(db, row['id'], 'configure', actor, 'Database credentials rotated', job)
+        audit(executor, db, actor, row['server'], row['project'], 'database', 'credentials rotation requested')
+    return {'job': job}
+
+
 def versions(executor, name):
     with executor.store.connection() as db:
         return [dict(item) for item in db.execute("SELECT version, digest, at FROM templates WHERE name=? AND status='active' ORDER BY at DESC, rowid DESC",
@@ -1181,8 +1208,10 @@ def app_view(executor, actor, operator, request):
         with executor.store.connection() as db:
             latest = db.execute('SELECT id, kind, revision, state FROM production_releases WHERE application=? '
                                 'ORDER BY created DESC LIMIT 1', (row['id'],)).fetchone()
+        point = row['spec'].get('release_points', {}).get(row['version'], '')
         release_state = {'production': True, 'history': row['spec'].get('production_history', []),
-                         'latest': dict(latest) if latest else None}
+                         'latest': dict(latest) if latest else None,
+                         'restore_point': point if point in {item['snapshot'] for item in points} else ''}
     return {'release_state': release_state,
             'app': {**{key: value for key, value in row.items() if key != 'spec'}, 'company': company,
                     'category': category(manifest), 'spec': {key: value for key, value in row['spec'].items() if key in (
@@ -1190,6 +1219,7 @@ def app_view(executor, actor, operator, request):
             'title': manifest['title'], 'database': manifest.get('database', {}).get('engine', '') if manifest.get('database') else '',
             'versions': [] if repository else versions(executor, row['template']), 'deployments': deployments, 'secrets': declared,
             'repository': repository, 'releases': releases if repository else [],
+            'data': appspec.summary(manifest) if repository else {},
             'framework': repositories.FRAMEWORKS.get((repository or {}).get('framework', 'nextjs'), {}).get('label', '') if repository else '',
             'domains': domains, 'credential_available': credential,
             'server_label': next((item['label'] for item in executor.fleet.servers() if item['host'] == row['server']), row['server']),
@@ -1202,7 +1232,7 @@ def install(executor, state_dir):
     executor.operator_routes.update({
         'source-connect': connect_source, 'source-refresh': refresh_source, 'zone-connect': connect_zone, 'app-deploy': deploy,
         'app-secrets': set_secrets, 'app-update': lambda executor, actor, request: update(executor, actor, request),
-        'app-rollback': rollback, 'app-clone': clone, 'app-archive': archive, 'app-unarchive': unarchive, 'app-health': check_health,
+        'app-rollback': rollback, 'app-db-rotate': rotate_database, 'app-clone': clone, 'app-archive': archive, 'app-unarchive': unarchive, 'app-health': check_health,
         'app-go-live': go_live, 'repository-review': review_repository, 'repository-deploy': deploy_repository,
         'repository-update': update_repository})
     for action in ('configure', 'upgrade'):

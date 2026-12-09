@@ -48,7 +48,7 @@ FORMS = {
     'onboard-discard': ({'server', 'confirmation'}, set(), 4096),
     'onboard-settings': ({'root', 'archive_image', 'caddy_image', 'acme_email', 'controller_url', 'registries', 'tls', 'steps'}, set(), 4096),
     'budget': ({'name', 'memory'}, set(), 4096),
-    'remote-logs': ({'server', 'project'}, set(), 4096),
+    'remote-logs': ({'server', 'project', 'service'}, set(), 4096),
     'backup-settings': ({'servers_url', 'maintenance_url', 'registrar_url', 'restic_image', 'network', 'webhook_url', 'secondary',
                          'secondary_access_key', 'secondary_secret_key', 'every_hours', 'verify_days', 'keep_last', 'keep_daily',
                          'keep_weekly', 'keep_monthly'}, set(), 8192),
@@ -85,12 +85,13 @@ FORMS = {
     'app-archive': ({'instance', 'confirmation'}, set(), 4096),
     'app-unarchive': ({'instance'}, set(), 4096),
     'app-health': ({'instance'}, set(), 4096),
+    'app-db-rotate': ({'instance', 'confirmation'}, set(), 4096),
     'app-go-live': ({'instance', 'confirmation'}, set(), 4096),
     'repository-review': ({'owner', 'repo', 'branch', 'root', 'token', 'instance'}, set(), 4096),
     'repository-deploy': ({'review', 'slug', 'server', 'domain', 'size'}, set(), 4096),
     'repository-update': ({'review', 'instance', 'confirmation'}, set(), 4096),
     'release-promote': ({'instance', 'server', 'slug', 'domain', 'size', 'target', 'confirmation'}, {'env.'}, 64 * 1024),
-    'release-rollback': ({'instance', 'confirmation'}, set(), 4096),
+    'release-rollback': ({'instance', 'confirmation', 'mode'}, set(), 4096),
     'release-resolve': ({'release', 'confirmation', 'note'}, set(), 4096),
     'github-connect': ({'app_id', 'account', 'private_key'}, set(), 16 * 1024),
     'github-disconnect': ({'confirmation'}, set(), 4096),
@@ -379,7 +380,7 @@ def destination(route, fields, result):
         return f'/applications/{result["instance"]}?ok=deploying'
     if route.startswith('app-'):
         return f'/applications/{fields["instance"]}?ok=' + {'app-secrets': 'secrets', 'app-update': 'updating', 'app-rollback': 'updating',
-                                                            'app-archive': 'archiving', 'app-unarchive': 'queued', 'app-health': 'queued',
+                                                            'app-archive': 'archiving', 'app-unarchive': 'queued', 'app-health': 'queued', 'app-db-rotate': 'queued',
                                                             'app-go-live': 'live'}[route]
     if route in ('source-connect', 'source-refresh', 'zone-connect'):
         return '/settings?ok=saved'

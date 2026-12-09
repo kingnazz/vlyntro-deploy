@@ -105,9 +105,14 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(['DATABASE_URL', 'API_KEY'], result['env'])
         self.assertEqual(['NEXT_PUBLIC_SITE'], result['build_env'])
         self.assertNotIn('hunter2', json.dumps(result))  # Names only, never values.
-        self.assertEqual([release_kit.WORKFLOW_PATH], result['missing'])
+        # DATABASE_URL means PostgreSQL, which the release must declare (Phase 8).
+        self.assertEqual([release_kit.WORKFLOW_PATH], [item for item in result['missing'] if 'vlyntro.json' not in item])
+        self.assertIn('vlyntro.json declaring the PostgreSQL database and its migrate command (uses DATABASE_URL)', result['missing'])
         text = release_kit.workflow(REPO, 'main', 'nextjs', LABEL, IMAGE)
-        done = release_kit.detect(names + ['.github'], NEXT, text, ('nextjs', LABEL))
+        declared = {**NEXT, 'vlyntro.json': json.dumps({'schema': 'vlyntro.app/v1', 'database': {'engine': 'postgres', 'version': '17'},
+                                                        'migrate': {'command': ['node', 'migrate.mjs']}})}
+        done = release_kit.detect(names + ['.github', 'vlyntro.json'], declared, text, ('nextjs', LABEL))
+        self.assertEqual('PostgreSQL 17', done['data']['database'])
         self.assertEqual(('template', []), (done['workflow'], done['missing']))
         self.assertEqual('custom', release_kit.detect(names, NEXT, text + '#', None)['workflow'])
 
@@ -129,6 +134,16 @@ class DetectionTests(unittest.TestCase):
             with self.subTest(names=names):
                 self.assertFalse(release_kit.detect(names, texts)['sure'])
         self.assertEqual(9000, release_kit.detect(['Dockerfile'], {'Dockerfile': 'EXPOSE 9000'})['port'])
+        prisma = release_kit.detect(['package.json'], {'package.json': json.dumps({'dependencies': {'next': '1', '@prisma/client': '6'}})})
+        self.assertEqual('Prisma', prisma['database'])
+        self.assertTrue(any('uses Prisma' in item for item in prisma['missing']))
+        mongo = release_kit.detect(['package.json', '.env.example'], {'package.json': json.dumps({'dependencies': {'next': '1', 'mongoose': '8'}}),
+                                                                     '.env.example': 'DATABASE_URL=\n'})
+        self.assertFalse(any('vlyntro.json' in item for item in mongo['missing']))
+        self.assertTrue(any('MongoDB' in item for item in mongo['notes']))
+        broken = release_kit.detect(['package.json', 'vlyntro.json'], {'package.json': json.dumps({'dependencies': {'next': '1'}}),
+                                                                      'vlyntro.json': '{"schema": "vlyntro.app/v1", "image": "x"}'})
+        self.assertIn('A valid vlyntro.json: unsupported keys: image', broken['missing'])
         self.assertIsNone(release_kit.bounded(b'x' * (release_kit.MAX_FILE + 1)))
         self.assertIsNone(release_kit.bounded(b'\xff'))
 

@@ -197,7 +197,11 @@ def remote_logs(executor, actor, request):
     """Logs are read-only, so they skip typed confirmation but stay operator-only and audited."""
     server, project = text(request, 'server', 63), text(request, 'project', 63)
     executor.permitted(project, 'logs', server)
-    job = executor.store.enqueue(actor, server, project, 'logs', {}, 'Requested recent log lines')
+    service = text(request, 'service', 63)
+    if service and (server == 'local' or service not in (executor.fleet.policy(server).get(project) or {}).get('services', [])):
+        raise ControlError('This service is not part of the project')  # The agent checks its own rule again.
+    job = executor.store.enqueue(actor, server, project, 'logs', {'service': service} if service else {},
+                                 f'Requested recent log lines{" of " + service if service else ""}')
     if job is None:
         raise ControlError('Another job is active for this project')
     return job

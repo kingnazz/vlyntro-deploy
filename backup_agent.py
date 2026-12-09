@@ -126,6 +126,10 @@ def ensure_image(image):
         runtime.mutate('pull', image, timeout=900)
 
 
+# A backup or restore that meets the controller's weekly prune or check waits for it rather than failing.
+RETRY_LOCK = ('--retry-lock', '10m')
+
+
 def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
     """Run restic in its container. Its own error line is reported (restic masks passwords in URLs)."""
     name = f'vlyntro-restic-{secrets.token_hex(6)}'
@@ -134,7 +138,7 @@ def restic(section, root, args, mounts=(), caps=(), timeout=3600, output=None):
     for mount in mounts:
         command += ['--mount', mount]
     command += [section['restic_image'], '--repository-file', '/run/vlyntro/repository', '--password-file',
-                '/run/vlyntro/password', '--no-cache', *args]
+                '/run/vlyntro/password', '--no-cache', *RETRY_LOCK, *args]
     with tempfile.TemporaryFile() as errors:
         try:
             result = subprocess.run(command, stdout=output if output is not None else subprocess.PIPE, stderr=errors,

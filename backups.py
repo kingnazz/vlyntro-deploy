@@ -116,12 +116,17 @@ def restic_binary():
     return binary
 
 
+# Wait for another client's lock instead of failing: weekly prune and check hold the repository exclusively, and
+# a backup or restore that starts meanwhile would otherwise fail at once.
+RETRY_LOCK = ('--retry-lock', '10m')
+
+
 def restic(repository, password, args, timeout=3600, extra_env=None, cwd=None):
     """Repository and passwords go through the environment, never argv."""
     env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': tempfile.gettempdir(), 'RESTIC_REPOSITORY': repository,
            'RESTIC_PASSWORD': password, **(extra_env or {})}
     try:
-        result = subprocess.run([restic_binary(), '--no-cache', *args], env=env, capture_output=True, timeout=timeout,
+        result = subprocess.run([restic_binary(), '--no-cache', *RETRY_LOCK, *args], env=env, capture_output=True, timeout=timeout,
                                 cwd=cwd)
     except subprocess.TimeoutExpired as error:
         raise ControlError('restic did not finish in time') from error

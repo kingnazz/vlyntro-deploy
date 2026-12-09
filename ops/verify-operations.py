@@ -1,8 +1,8 @@
 """Round-trip a synthetic Compose project on an isolated CI Docker daemon.
 
 Also proves, on the pinned PostgreSQL image a reviewed repository release runs (Phase 8), that the agent's database
-credential rotation changes the role's password through the rendered Compose project: the new password logs in over
-TCP and the previous one no longer does.
+credential rotation changes the role's password through the rendered Compose project: from a separate container on
+the project's private network, a wrong password is refused, the new password logs in and the previous one no longer does.
 """
 import hashlib
 import json
@@ -201,8 +201,12 @@ def stateful_database(path):
     compose = lambda *args: docker(*runtime.command_prefix(project, instances.files(section, project)), *args)
 
     def login(password):
-        return subprocess.run([*DOCKER, 'exec', '-e', f'PGPASSWORD={password}', runtime.container_id(project, 'db'),
-                               'psql', '-X', '-At', '-h', '127.0.0.1', '-U', 'app', '-d', 'app', '-c', 'SELECT 1'],
+        """A separate client container on the project's private network, as the application connects: by service
+        name over TCP. The image trusts connections from inside the db container (127.0.0.1), so a login from there
+        would accept any password; from another container the server requires the password (scram-sha-256)."""
+        return subprocess.run([*DOCKER, 'run', '--rm', '--network', f'{project}_private', '--pull', 'never',
+                               '--env', f'PGPASSWORD={password}', '--env', 'PGCONNECT_TIMEOUT=5', package.POSTGRES['17'],
+                               'psql', '-X', '-At', '-w', '-h', 'db', '-U', 'app', '-d', 'app', '-c', 'SELECT 1'],
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60).stdout.strip() == b'1'
 
     docker('network', 'create', '--internal', edge)
@@ -215,6 +219,8 @@ def stateful_database(path):
             time.sleep(1)
         else:
             raise AssertionError('The pinned PostgreSQL service did not accept its generated password')
+        # The probe must tell passwords apart, or the checks below would prove nothing.
+        assert not login(package.GENERATORS['hex32']()), 'A wrong password logs in: the probe does not check passwords'
         fresh = package.GENERATORS['hex32']()
         instances.set_database_password(section, project, manifest, fresh)
         assert login(fresh), 'The rotated password does not log in'

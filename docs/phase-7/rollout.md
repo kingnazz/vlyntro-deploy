@@ -1,6 +1,7 @@
 # Phase 7 rollout and rollback
 
-Nothing here has been run. Each step that touches a server, DNS, Cloudflare or the NAS needs the owner's explicit
+Step 1 ran on December 8, 2026: production runs `phase-5.17` (see the release record in
+[HANDOFF.md](../../HANDOFF.md#release-record-phase-517)). Steps 2 to 4 have not run. Each step that touches a server, DNS, Cloudflare or the NAS needs the owner's explicit
 approval at the time, and only the owner signs in to Cloudflare Access. Use the Phase 6 procedure in
 [HANDOFF.md](../../HANDOFF.md) for the release itself; this page adds what is specific to Phase 7.
 
@@ -21,7 +22,7 @@ approval at the time, and only the owner signs in to Cloudflare Access. Use the 
 | Compose | `compose.fleet.yaml` gains `VLYNTRO_PRODUCTION_NAMESPACE`, empty by default (no automatic production hostnames). No other Compose change. |
 | Feature switch | Production releases do nothing until an agent's policy opts in (step 3). After the switch, the dashboard shows the new pages, but no server is eligible. |
 | Rollback pair | `switch.sh promote` saves a new pair only when none exists. Before promoting, move the current `/etc/vlyntro-deploy/phase5/phase6-rollback` aside (it names `phase-5.5`), so the new pair records `phase-5.13` as the rollback target. |
-| Stale lock | `/root/vlyntro-phase6-rollout/.phase6-rollout.lock` is present and empty. Confirm that no rollout is running before removing it. |
+| Rollout lock | `/etc/vlyntro-deploy/phase5/.phase6-rollout.lock` is the `flock` file `switch.sh` opens on every run. It is always empty; leave it in place. |
 | Off-host backup | Take a fresh controller recovery point on TITAN before staging, as for 5.13. TITAN's configuration, retention and schedules are not changed. |
 
 Then follow HANDOFF: `stage.sh restore`, `stage.sh up`, `stage.sh check`, `stage.sh rollback` rehearsal, `switch.sh check`,

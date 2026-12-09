@@ -3,12 +3,14 @@
 For the operator (Codex on the Mac Studio) who deploys with the existing pinned SSH identity. This repository never
 holds or transfers private keys, and nothing below weakens Cloudflare Access, the agent policy or SSH hardening.
 
-**December 8, 2026, 06:23 UTC: production runs `phase-5.13`** (commit `360e8f9`), with `phase-5.5` as the
-rollback target. See [Release record: phase-5.13](#release-record-phase-513) at the end of this file. The sections
+**December 8, 2026, 18:19 UTC: production runs `phase-5.17`** (commit `d00635a`), with `phase-5.13` as the
+rollback target. See [Release record: phase-5.17](#release-record-phase-517) at the end of this file. The sections
 below are kept as the Phase 6 procedure; the December 4 note that follows is historical.
 
-**Phase 7 (production releases of repository applications)** is on a branch for review, not released: see
-[docs/phase-7](docs/phase-7/README.md) and its [rollout notes](docs/phase-7/rollout.md).
+**Phase 7 (production releases of repository applications)** is released in `phase-5.17` but switched off: no
+production agent has opted in, so **Promote to production** refuses on every server. See
+[docs/phase-7](docs/phase-7/README.md) and its [rollout notes](docs/phase-7/rollout.md) for the opt-in and the
+disposable-server rehearsal that comes first.
 
 **December 4, 2026, 11:47 a.m. Pacific — rollout held before production or staging changes.** A pinned SSH probe
 on `vlyntro-core-01` found `phase-5.4`, commit `1b9918f3148b305f5afbc2d4e9bb96b1b0b0e38b`, on the
@@ -294,3 +296,24 @@ Found on the way:
 - **The candidate image is private on GHCR.** It was pulled on the target with a short-lived `read:packages` login,
   and `docker logout` left `/root/.docker/config.json` empty.
 
+## Release record: phase-5.17
+
+Promoted December 8, 2026 at 18:19 UTC on the owner's instruction. There was no independent review of #21 or #22
+before the merge. Operator acceptance passed within the 15-minute window; viewer sign-in was not checked.
+
+| Item | Value |
+| --- | --- |
+| Merged | [#21](https://github.com/kingnazz/vlyntro-deploy/pull/21) (Phase 7 production releases) as `7cf8355`, then [#22](https://github.com/kingnazz/vlyntro-deploy/pull/22) (Mac Studio runner kit, not applied) as `d00635a`. Also carries [#20](https://github.com/kingnazz/vlyntro-deploy/pull/20) (Connect GitHub). |
+| Verify on `main` | [Run 48124633934](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48124633934) on `d00635a`: all four jobs green on `vlyntro-deploy-mac-studio`. |
+| Release | [Run 48124633929](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48124633929) on `d00635a`, version `phase-5.17`. |
+| `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:5cfdf74dc0eb9701ddb837352e7098715a39d9ed0c195f2ea705d3c85f84fa4e`, checked on the target for OCI revision `d00635a` and `linux/amd64`. |
+| `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:4a4f78b1860378f2667a280a77e831e753875348c159da015258bc57083bacfc` (published; the backup server on TITAN was not changed). |
+| Schema and Compose | Additive: table `production_releases` and index `production_release_state` (`user_version` 8). `compose.fleet.yaml` gains `VLYNTRO_PRODUCTION_NAMESPACE` (#21) and the two Connect GitHub variables (#20), all empty by default. |
+| Off-host backup | Fresh controller recovery point `3744d46c` on the TITAN repository, taken with **Back up Deploy now** before staging. |
+| Staging | `stage.sh restore` passed journal chain (404 entries) and identity. `stage.sh check` passed `runs_candidate`, `observe_only`, `clean_start`, `anonymous_refused` and `production_unchanged`. |
+| Rollback rehearsal | `stage.sh rollback` with the exact `phase-5.13` image passed controller start, journal and identity, anonymous refusal and unchanged production. The staging copy was destroyed. |
+| Promotion | The `phase-5.5` pair was moved to `phase6-rollback.phase-5.5-20261208`, then `switch.sh check` and `switch.sh promote`. Only the four Deploy services changed in the probe diff; the tunnel and every application container were identical. Public `302` to Cloudflare Access, certificate valid. All four servers Online. **Production releases** lists none, and **Promote to production** reports that no production server accepts releases. No errors or restarts on the four services. |
+| Live rollback target | `phase-5.13`, commit `360e8f94200cabaf95dc21b10d58ffae57953a77`, `ghcr.io/kingnazz/vlyntro-deploy@sha256:daca1f97ec17ce8afa84a3fead847fadc37ded5bbd3ad075b9b6579fdd79554f`. Saved pair at `/etc/vlyntro-deploy/phase5/phase6-rollback`. |
+
+Found on the way: `/etc/vlyntro-deploy/phase5/.phase6-rollout.lock` is the `flock` file that `switch.sh` opens on every
+run. It is always empty and needs no clean-up; the Phase 7 rollout notes called it stale by mistake.

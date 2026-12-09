@@ -140,7 +140,7 @@ def repository_form(token, values):
                       attrs='autocomplete="off"')
               + f'<div class="actions">{button("Review release")}</div>')
     return ('<section class="hero"><p class="crumb"><a href="/applications/new">Deploy an application</a></p>'
-            '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js or static Vite release built by your approved Mac Studio workflow.</p></section>'
+            '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js app, Node.js server or static Vite release built by your approved Mac Studio workflow.</p></section>'
             f'<section class="panel">{form("repository-review", token, {}, fields, "/applications/new", "stack")}</section>')
 
 
@@ -660,7 +660,8 @@ def github_repository(data, token, operator):
             f'Open on GitHub</a></p></section>' + ''.join(sections))
 
 
-FRAMEWORK_LABELS = {'nextjs': 'Next.js', 'static': 'Static site (Vite)'}
+# The labels of repositories.FRAMEWORKS; a test keeps them in step.
+FRAMEWORK_LABELS = {'nextjs': 'Next.js', 'node': 'Node.js server', 'static': 'Static site (Vite)'}
 
 
 def github_draft(data, token, values):

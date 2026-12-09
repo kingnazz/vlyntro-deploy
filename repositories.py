@@ -19,9 +19,13 @@ GITHUB = 'https://api.github.com'
 # Each framework has its own release artifact, so evidence from one publisher can never be read as another's.
 # The dependency is read from package.json at the reviewed commit and must match the administrator's policy.
 FRAMEWORKS = {
-    'nextjs': {'artifact': 'vlyntro-nextjs-release', 'dependency': 'next', 'label': 'Next.js', 'runtime_env': True},
-    'static': {'artifact': 'vlyntro-static-release', 'dependency': 'vite', 'label': 'Static site (Vite)', 'runtime_env': False},
+    'nextjs': {'artifact': 'vlyntro-nextjs-release', 'dependencies': ('next',), 'label': 'Next.js', 'runtime_env': True},
+    'node': {'artifact': 'vlyntro-node-release', 'dependencies': ('express', 'fastify', 'hono', 'koa'), 'start': True,
+             'label': 'Node.js server', 'runtime_env': True},
+    'static': {'artifact': 'vlyntro-static-release', 'dependencies': ('vite',), 'label': 'Static site (Vite)', 'runtime_env': False},
 }
+# Recognised servers Deploy does not build. NestJS lists Express only through its own platform package.
+UNSUPPORTED_SERVERS = ('@nestjs/core',)
 ARTIFACT = FRAMEWORKS['nextjs']['artifact']
 # Values inlined into the browser bundle at build time. They belong in the Mac Studio build, never in Deploy.
 BUILD_TIME_ENV = ('NEXT_PUBLIC_', 'VITE_')
@@ -66,15 +70,23 @@ def validate(entry):
 
 
 def framework_of(metadata):
-    """Next.js wins when both are present: a Next.js app may use Vite for tooling."""
+    """The first profile whose dependency package.json names, in FRAMEWORKS order. Next.js wins over everything: a Next.js
+    app may use Express or Vite for tooling. A Node.js server (Express, Fastify, Hono or Koa) needs a start script, the
+    command its image runs, and then wins over Vite, which such a server may use to build its pages. NestJS is not built."""
     try:
         dependencies = {**metadata.get('dependencies', {}), **metadata.get('devDependencies', {})}
+        scripts = metadata.get('scripts', {})
+        start = scripts.get('start') if isinstance(scripts, dict) else None
     except (TypeError, AttributeError) as error:
         raise ControlError('The application root needs a valid package.json') from error
+    unsupported = any(isinstance(dependencies.get(name), str) for name in UNSUPPORTED_SERVERS)
     for name, entry in FRAMEWORKS.items():
-        if isinstance(dependencies.get(entry['dependency']), str):
+        if entry.get('start') and (unsupported or not isinstance(start, str) or not start.strip()):
+            continue
+        if any(isinstance(dependencies.get(dependency), str) for dependency in entry['dependencies']):
             return name
-    raise ControlError('This repository deployment supports Next.js and static Vite applications')
+    raise ControlError('This repository deployment supports Next.js apps, Node.js servers (Express, Fastify, Hono or Koa '
+                       'with a start script) and static Vite sites')
 
 
 def package_name(repository):
@@ -242,7 +254,8 @@ def runtime_env(env, framework):
 
 
 def release_manifest(repository, sha, image, raw, framework='nextjs', requirements=None):
-    """The release workflow publishes one stateless, read-only web process (Next.js or a static site server). Phase 8 adds
+    """The release workflow publishes one stateless, read-only web process (Next.js, a Node.js server or a static site
+    server). Phase 8 adds
     what vlyntro.json at the same commit declares (database, migration, worker, volumes, runtime names) and checks the
     result as a reviewed shape, the same check the agent repeats before it runs anything."""
     try:

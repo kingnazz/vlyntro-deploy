@@ -119,7 +119,7 @@ version the action uses, and the action prefers its own copy.
 
 ## Not changed here, on purpose
 
-The reference workflows (`reference-nextjs.yml`, `reference-static.yml`) and the release template that Deploy
+The reference workflows (`reference-nextjs.yml`, `reference-node.yml`, `reference-static.yml`) and the release template that Deploy
 generates for application repositories still let the action choose Buildx. Their Git blob hashes are pinned by the
 repository approvals, so editing them would mark every approved repository as drifted and stop its releases. Pin
 them in a separate change that is re-approved at the same time.

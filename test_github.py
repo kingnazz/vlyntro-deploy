@@ -286,7 +286,7 @@ class GitHubTests(Base):
                                     ('image', 'docker.io/kingnazz/app', 'allowed prefix'),
                                     ('image', 'ghcr.io/kingnazz/App', 'lowercase'),
                                     ('image', IMAGE + ':latest', 'without a tag'),
-                                    ('framework', 'django', 'Next.js or static'),
+                                    ('framework', 'django', 'Next.js, Node.js server or static'),
                                     ('confirmation', 'APPROVE', f'Type APPROVE {SOURCE}')):
             with self.subTest(field=field, value=value):
                 with self.assertRaisesRegex(ControlError, error):
@@ -448,6 +448,11 @@ class GitHubTests(Base):
         self.assertIn('Tell your coding agent', page)
         self.assertIn('vlyntro-release.yml', page)
         self.assertEqual('static', self.h.request('github_workflow', repository='5', framework='static')['framework'])
+        node = self.h.request('github_workflow', repository='5', framework='node')
+        self.assertEqual(('node', 'vlyntro-start.mjs'), (node['framework'], node['files'][-1][0]))
+        node_page = pages_apps.github_workflow(node)
+        self.assertIn('<strong>Node.js server</strong>', node_page)
+        self.assertIn('name: vlyntro-node-release', node_page)
 
         # The agent commits the files; the release run succeeds; Check again sees it.
         self.github.files[NOTES][release_kit.WORKFLOW_PATH] = text.encode()

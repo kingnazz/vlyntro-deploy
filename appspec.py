@@ -34,6 +34,8 @@ LABEL = re.compile(r'[^<>&\x00-\x1f]{1,80}')
 ARG = re.compile(r'[^{}\x00-\x1f]{1,512}')
 BUILD_TIME = ('NEXT_PUBLIC_', 'VITE_')
 TOP = {'schema', 'database', 'migrate', 'worker', 'volumes', 'env'}
+# Profiles that run a server process of their own (repositories.FRAMEWORKS). A static site has none.
+SERVER_FRAMEWORKS = ('nextjs', 'node')
 
 
 def fail(message):
@@ -133,7 +135,7 @@ def apply(manifest, spec, framework):
     """The release manifest with the declared requirements added, validated as a whole and as a reviewed shape."""
     if not spec:
         return manifest
-    if framework != 'nextjs' and (stateful(spec) or spec['env']):
+    if framework not in SERVER_FRAMEWORKS and (stateful(spec) or spec['env']):
         fail('a static site has no server process, so it cannot have a database, worker, volumes or runtime settings')
     out = json.loads(json.dumps(manifest))
     web = out['services']['web']

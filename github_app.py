@@ -717,7 +717,7 @@ def approve(executor, actor, request):
         runner, _, label = applications.text(request, 'runner', 201, True).partition('/')
         image = applications.text(request, 'image', 200, True)
     if framework not in repositories.FRAMEWORKS:
-        raise ControlError('Choose Next.js or static Vite')
+        raise ControlError('Choose Next.js, Node.js server or static Vite')
     if not JOB.fullmatch(job):
         raise ControlError('Enter the build job’s name exactly as the workflow names it')
     if not runner_allowed(repository, runner, label):
@@ -810,7 +810,7 @@ def checklist(repo, scan_data, approval, trusted, administered, connected, stagi
     approved = administered or bool(approval and approval['workflow_state'] == 'current')
     steps = [
         ('GitHub App connected', connected, 'Connect GitHub in Settings.', True),
-        ('A Next.js app or static Vite site', supported,
+        ('A Next.js app, Node.js server or static Vite site', supported,
          scan_data.get('error') or ('Not checked yet.' if not scan_data else
                                     f'Detected {scan_data.get("label", "nothing Deploy recognises")}. See How it builds.'), False),
         (f'Release workflow {(trusted or {}).get("workflow") or release_kit.WORKFLOW_PATH}',

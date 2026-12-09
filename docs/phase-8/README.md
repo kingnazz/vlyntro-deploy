@@ -18,6 +18,7 @@ Each update of an application with data is preceded by a recovery point that is 
 Related documents:
 
 - [Codex review handoff](codex-review.md)
+- [Framework profiles and support matrix](frameworks.md)
 - [`vlyntro.json` reference](#3-vlyntrojson-reference)
 - [Schema-change recovery](#5-when-an-update-goes-wrong)
 

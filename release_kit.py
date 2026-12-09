@@ -16,7 +16,7 @@ from control import ControlError
 
 WORKFLOW_PATH = '.github/workflows/vlyntro-release.yml'
 JOB = 'Build and publish release'
-PORTS = {'nextjs': 3000, 'static': 8080}
+PORTS = {'nextjs': 3000, 'node': 3000, 'static': 8080}
 NODE_IMAGE = 'node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f'
 CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'
 BUILDX = 'docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f'
@@ -35,6 +35,8 @@ BUILD_TIME = ('NEXT_PUBLIC_', 'VITE_')
 OTHER = (('@remix-run/', 'Remix'), ('@react-router/dev', 'React Router (server)'), ('astro', 'Astro'),
          ('@sveltejs/kit', 'SvelteKit'), ('nuxt', 'Nuxt'), ('@tanstack/react-start', 'TanStack Start'))
 SERVERS = (('@nestjs/core', 'NestJS'), ('express', 'Express'), ('fastify', 'Fastify'), ('hono', 'Hono'), ('koa', 'Koa'))
+# The servers the Node.js server profile builds, with a start script (repositories.FRAMEWORKS['node']). NestJS is not one.
+NODE_SERVERS = ('Express', 'Fastify', 'Hono', 'Koa')
 PYTHON = (('django', 'Django'), ('fastapi', 'FastAPI'), ('flask', 'Flask'))
 # Phase 8: how a repository talks to a database. PostgreSQL clients mean the release needs vlyntro.json with a database
 # and a migrate command; other databases are not run by Deploy, so they stay external, as runtime settings.
@@ -220,6 +222,23 @@ USER node
 EXPOSE 8080
 CMD ["node", "serve.mjs"]
 """,
+    # Any build step runs here; the runtime image keeps production dependencies only, owned by root and readable by the
+    # node user whatever the Mac worker's umask was. vlyntro-start.mjs runs the start script and forwards stop signals.
+    'node': f"""FROM {NODE_IMAGE} AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY . .
+RUN npm run build --if-present && npm prune --omit=dev --no-audit --no-fund && chmod -R a+rX,go-w /app
+
+FROM {NODE_IMAGE}
+WORKDIR /app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
+COPY --from=build --chown=root:root /app ./
+USER node
+EXPOSE 3000
+CMD ["node", "vlyntro-start.mjs"]
+""",
 }
 
 NEXT_HEALTH = """export function GET(request) {
@@ -314,11 +333,46 @@ createServer(async (request, response) => {
 }).listen(PORT, '0.0.0.0');
 """
 
+# The Node.js server launcher (ops/reference-node/vlyntro-start.mjs); a test keeps this copy identical.
+LAUNCHER = r"""// Runs the package.json "start" script for Vlyntro Deploy and passes stop signals on to it. Neither `npm start` (which
+// writes logs under a read-only root) nor `node --run start` (which does not forward SIGTERM) fits a container, so a
+// stop would otherwise kill the server without letting it close its connections. No dependencies; writes nothing.
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { constants } from 'node:os';
+import { delimiter, join } from 'node:path';
+
+const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts || {};
+if (typeof scripts.start !== 'string' || !scripts.start.trim()) {
+  console.error('package.json needs a "start" script');
+  process.exit(1);
+}
+const child = spawn('/bin/sh', ['-c', scripts.start], {
+  stdio: 'inherit',
+  detached: true,
+  env: { ...process.env, PATH: join(process.cwd(), 'node_modules', '.bin') + delimiter + process.env.PATH },
+});
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(signal, () => {
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      // The script has already exited.
+    }
+  });
+}
+child.on('exit', (code, signal) => process.exit(code ?? 128 + (constants.signals[signal] || 0)));
+"""
+
 
 def files(framework):
     """The files a repository commits next to the workflow, as (path, text) pairs."""
-    extra = ([('app/health/route.js', NEXT_HEALTH)] if framework == 'nextjs' else [('serve.mjs', SERVE)])
+    extra = {'nextjs': [('app/health/route.js', NEXT_HEALTH)], 'node': [('vlyntro-start.mjs', LAUNCHER)],
+             'static': [('serve.mjs', SERVE)]}[framework]
     return [('Dockerfile', DOCKERFILES[framework]), ('.dockerignore', DOCKERIGNORE)] + extra
+
+
+KINDS = {'nextjs': 'Next.js app', 'node': 'Node.js server', 'static': 'static Vite site'}
 
 
 def instructions(repository, framework):
@@ -327,11 +381,18 @@ def instructions(repository, framework):
         'nextjs': ['Set `output: \'standalone\'` in next.config, and keep a `public/` folder (it may be empty).',
                    'Add `app/health/route.js` as given. It must answer GET /health with 200.',
                    'The app listens on port 3000 inside the container.'],
+        'node': ['Add a `start` script to package.json that starts the server, for example `node server.js`. If the server '
+                 'needs compiling (TypeScript), add a `build` script: it runs during the image build, and devDependencies '
+                 'are removed afterwards.',
+                 'Listen on the port in `PORT` (3000) on all interfaces. Fastify needs `host: \'0.0.0.0\'`.',
+                 'Answer GET /health with 200 without contacting a database or another service.',
+                 'Add `vlyntro-start.mjs` as given. It runs the start script and passes stop signals on, so the server can '
+                 'close its connections when Deploy stops it.'],
         'static': ['Build with `vite build` into `dist/`.',
                    'Add `serve.mjs` as given. It serves `dist/` on port 8080 and answers /health.'],
     }[framework]
     return '\n'.join([
-        f'Make {repository} deployable by Vlyntro Deploy as a {"Next.js app" if framework == "nextjs" else "static Vite site"}.',
+        f'Make {repository} deployable by Vlyntro Deploy as a {KINDS[framework]}.',
         '',
         *[f'{number}. {item}' for number, item in enumerate(steps, 1)],
         f'{len(steps) + 1}. Use npm and commit package-lock.json.',
@@ -432,15 +493,23 @@ def detect(names, texts, release_text=None, release_match=None):
                 result['missing'].append("next.config with output: 'standalone'")
         elif other:
             result.update(framework='other', label=other, sure=True)
+        elif server in NODE_SERVERS and isinstance(scripts.get('start'), str) and scripts['start'].strip():
+            result.update(framework='node', label=f'Node.js server ({server})', supported=True, sure='vite' not in dependencies,
+                          port=PORTS['node'])
+            if 'vite' in dependencies:
+                result['notes'].append('Also builds with Vite. Deploy runs the start script, which must serve the built pages')
         elif 'vite' in dependencies:
             result.update(framework='static', label='Static site (Vite)', supported=True,
                           sure=server is None and 'vite build' in result['build'], port=PORTS['static'])
             if server:
-                result['notes'].append(f'Also depends on {server}, so it may need a server')
+                result['notes'].append(f'Also depends on {server}, so it may need a server'
+                                       + ('. Add a start script to build it as a Node.js server' if server in NODE_SERVERS else ''))
             if 'vite build' not in result['build']:
                 result['notes'].append('The build script does not run vite build')
         elif server:
             result.update(framework='other', label=server, sure=True)
+            if server in NODE_SERVERS:
+                result['notes'].append('Add a start script to package.json to build it as a Node.js server')
         if result['supported']:
             if len(managers) > 1:
                 result['notes'].append('More than one lockfile: ' + ', '.join(managers))
@@ -450,6 +519,8 @@ def detect(names, texts, release_text=None, release_match=None):
                 result['missing'].append('Dockerfile')
             if result['framework'] == 'static' and 'serve.mjs' not in names:
                 result['missing'].append('serve.mjs')
+            if result['framework'] == 'node' and 'vlyntro-start.mjs' not in names:
+                result['missing'].append('vlyntro-start.mjs')
     elif 'requirements.txt' in names or 'pyproject.toml' in names:
         text = ((texts.get('requirements.txt') or '') + '\n' + (texts.get('pyproject.toml') or '')).lower()
         label = next((label for key, label in PYTHON if re.search(rf'(^|[\s"\'\[]){key}\b', text)), 'Python')
@@ -465,7 +536,8 @@ def detect(names, texts, release_text=None, release_match=None):
     if result['supported'] and result['workflow'] != 'template':
         result['missing'].append(WORKFLOW_PATH)
     if not result['supported'] and result['framework'] not in ('unknown',):
-        result['notes'].append('Deploy builds Next.js apps and static Vite sites today')
+        result['notes'].append('Deploy builds Next.js apps, Node.js servers (Express, Fastify, Hono, Koa) and static Vite '
+                               'sites today')
     return result
 
 
@@ -504,7 +576,7 @@ SECRET_NAME = re.compile(r'(^|/)\.env($|\.)|\.pem$|key|secret|credential|token',
 SCHEMA = {
     'type': 'object',
     'properties': {
-        'framework': {'type': 'string', 'enum': ['nextjs', 'static', 'unsupported', 'unknown']},
+        'framework': {'type': 'string', 'enum': ['nextjs', 'node', 'static', 'unsupported', 'unknown']},
         'summary': {'type': 'string'},
         'root': {'type': 'string'},
         'package_manager': {'type': 'string', 'enum': ['npm', 'pnpm', 'yarn', 'bun', 'none']},
@@ -522,8 +594,10 @@ SCHEMA = {
 }
 SYSTEM = """You look at a software repository and propose how Vlyntro Deploy could build and run it.
 
-Vlyntro Deploy builds exactly two kinds of app, each as one container on a read-only filesystem with 256 MB of memory:
+Vlyntro Deploy builds exactly three kinds of app, each as one container on a read-only filesystem with 256 MB of memory:
 - "nextjs": a Next.js app built with output: 'standalone', listening on port 3000, answering GET /health with 200.
+- "node": a Node.js HTTP server on Express, Fastify, Hono or Koa (not NestJS), started by the package.json "start" script,
+  listening on port 3000 on all interfaces, answering GET /health with 200.
 - "static": a Vite site built with `vite build` into dist/, served by a small Node server on port 8080.
 Anything else is "unsupported"; use "unknown" only when the files do not say what the repository is.
 
@@ -536,7 +610,7 @@ Answer with:
 - build_command, start_command, port: what the app uses today ("" or 0 when unknown).
 - runtime_env: names of settings the running app reads. build_env: names baked in at build time (NEXT_PUBLIC_, VITE_).
   Names only, never values.
-- changes: at most eight short steps that would make the repository fit one of the two kinds, or [] if it already does.
+- changes: at most eight short steps that would make the repository fit one of the three kinds, or [] if it already does.
 - confidence: how sure you are."""
 
 

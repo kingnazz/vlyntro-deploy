@@ -1,5 +1,6 @@
 """Applications: the list, the deployment wizard and the management page. Server-rendered, no JavaScript."""
 import re
+import urllib.parse
 from charts import esc
 import charts
 import pages_releases
@@ -128,7 +129,8 @@ def wizard(data, customers, servers, provisions, query, token, values=None, oper
 
 # Managing one application ------------------------------------------------------------------------------------
 
-def repository_form(token, values):
+def repository_fields(token, values):
+    """The owner/repository form, for repositories the connected GitHub App does not list."""
     fields = ('<div class="grid-2">'
               + field('GitHub owner', 'owner', values.get('owner', ''), required=True, ident=True, attrs='maxlength="39"')
               + field('Repository', 'repo', values.get('repo', ''), required=True, ident=True, attrs='maxlength="100"')
@@ -139,9 +141,80 @@ def repository_form(token, values):
               + field('GitHub read token', 'token', '', 'password', hint='Only for private repositories outside the connected GitHub account.',
                       attrs='autocomplete="off"')
               + f'<div class="actions">{button("Review release")}</div>')
+    return form('repository-review', token, {}, fields, '/applications/new?source=github', 'stack')
+
+
+def repository_form(token, values):
     return ('<section class="hero"><p class="crumb"><a href="/applications/new">Deploy an application</a></p>'
             '<h1>Deploy from GitHub</h1><p class="lede">Review a Next.js app, Node.js server or static Vite release built by your approved Mac Studio workflow.</p></section>'
-            f'<section class="panel">{form("repository-review", token, {}, fields, "/applications/new", "stack")}</section>')
+            f'<section class="panel">{repository_fields(token, values)}</section>')
+
+
+READY_STATES = ('current', 'administrator')
+
+
+def repository_picker(data, token):
+    """Deploy from GitHub with the App connected: choose a repository from the list instead of typing it."""
+    rows = [repo for repo in data.get('repositories', []) if repo['present'] and not repo['fork'] and not repo['archived']]
+    ready = [repo for repo in rows if repo['state'] in READY_STATES]
+    others = [repo for repo in rows if repo['state'] not in READY_STATES]
+
+    def options(items, word):
+        return ''.join(f'<option value="{int(repo["id"])}">{esc(repo["name"])} · {word}</option>' for repo in items)
+    groups = ((f'<optgroup label="Approved">{options(ready, "approved")}</optgroup>' if ready else '')
+              + (f'<optgroup label="Set up first">{options(others, "set up")}</optgroup>' if others else ''))
+    picker = ('<form class="stack" method="get" action="/applications/github/open">'
+              '<div class="field"><label class="field-label" for="pick-repository">Repository</label>'
+              f'<select id="pick-repository" name="repository" required>{groups}</select></div>'
+              f'<div class="actions">{button("Continue")}</div></form>') if rows else empty(
+                  'No repositories yet', 'The GitHub App lists none. Check its repository access on GitHub.')
+    hint = ('<p class="muted">An approved repository opens with a Deploy button. Any other opens with what it still needs, '
+            'and the files to add on GitHub in one click each.</p>')
+    return ('<section class="hero"><p class="crumb"><a href="/applications/new">Deploy an application</a></p>'
+            '<h1>Deploy from GitHub</h1><p class="lede">Choose a repository from your connected GitHub account.</p></section>'
+            f'<section class="panel">{picker}{hint if rows else ""}</section>'
+            '<details class="band"><summary>A repository the GitHub App does not list</summary>'
+            f'{repository_fields(token, {})}</details>')
+
+
+# GitHub's new-file page accepts a file name and its contents in the link. Beyond about 6 KB GitHub refuses the link.
+GITHUB_LINK_LIMIT = 6000
+LINK_SAFE = "/:@,.-_~$'(){}[]*!"
+
+
+def github_new_file(repository, branch, path, text):
+    """A link to GitHub's new-file page with the file filled in, or None when it would be too long for GitHub."""
+    url = (f'https://github.com/{repository}/new/{urllib.parse.quote(branch, safe="/")}'
+           f'?filename={urllib.parse.quote_plus(path, safe=LINK_SAFE)}&value={urllib.parse.quote_plus(text, safe=LINK_SAFE)}')
+    return url if len(url) <= GITHUB_LINK_LIMIT else None
+
+
+def github_add_files(data):
+    """One-click links that open GitHub with each release file filled in. Committing stays on GitHub, under your account."""
+    kit, repo = data.get('kit'), data['repository']
+    committed = (data.get('scan') or {}).get('workflow') in ('template', 'custom') or data.get('trusted')
+    if not kit or committed:
+        return ''
+    base = f'/applications/github/{int(repo["id"])}/workflow'
+    workflow = github_new_file(repo['name'], kit['branch'], kit['path'], kit['workflow'])
+    main = (f'<a class="button button-primary" href="{esc(workflow)}" rel="noopener">Add the workflow on GitHub</a>' if workflow else
+            f'<a class="button button-primary" href="{base}">Copy the workflow</a>')
+    extra = []
+    for path, text in kit['files']:
+        link = github_new_file(repo['name'], kit['branch'], path, text)
+        extra.append(f'<li><a class="text-link" href="{esc(link)}" rel="noopener"><code translate="no">{esc(path)}</code></a></li>' if link else
+                     f'<li><code translate="no">{esc(path)}</code> (copy it from <a class="text-link" href="{base}">Release workflow</a>)</li>')
+    framework = FRAMEWORK_LABELS.get(kit['framework'], kit['framework'])
+    builder = ('<p>The Mac Studio builder for this repository is ready.</p>' if kit['listed'] else
+               '<p><strong>Builder:</strong> this repository also needs its own Mac Studio builder, set up once. '
+               f'<a class="text-link" href="{base}">See how</a>.</p>')
+    return ('<section class="band" id="add-files"><h2>Add the files on GitHub</h2>'
+            f'<p>Each link opens GitHub with the file filled in, for a {esc(framework)} app on {esc(kit["branch"])}. '
+            'Select <strong>Commit changes</strong> there, then come back. Keep the workflow exactly as generated and approving it '
+            'takes one click.</p>'
+            f'<div class="actions">{main}</div>'
+            '<p class="muted">Also add these if the repository does not have them yet:</p>'
+            f'<ul class="github-needs">{"".join(extra)}</ul>{builder}</section>')
 
 
 def repository_update_confirm(data, token):
@@ -158,10 +231,13 @@ def repository_update_confirm(data, token):
 def repository_confirm(data, token, values):
     back = f'/applications/new/{data["review"]}'
     servers = [(item['host'], item['label']) for item in data['servers']]
+    suggested = re.sub(r'[^a-z0-9]+', '-', data['repository'].split('/')[-1].lower()).strip('-')[:30].strip('-')
     fields = (
         '<div class="grid-2">'
-        + field('Application name', 'slug', values.get('slug', ''), required=True, ident=True, attrs='maxlength="30"')
-        + select('Staging server', 'server', [('', 'Choose a server')] + servers, values.get('server', ''), required=True)
+        + field('Application name', 'slug', values.get('slug', suggested), required=True, ident=True, attrs='maxlength="30"',
+                hint='Lowercase letters, digits and hyphens. Part of the staging address.')
+        + select('Staging server', 'server', [('', 'Choose a server')] + servers,
+                 values.get('server', servers[0][0] if len(servers) == 1 else ''), required=True)
         + '</div>'
         + field('Custom hostname', 'domain', values.get('domain', ''), ident=True,
                 hint='Optional. Add its DNS record at your provider. The automatic staging URL is included.',
@@ -632,12 +708,13 @@ def github_repository(data, token, operator):
     deploy = ''
     if trusted and operator and data['ready']:
         owner, repository = name.split('/')
-        deploy = (f'<div class="actions"><a class="button button-primary" href="/applications/new?source=github&amp;owner={esc(owner)}'
-                  f'&amp;repo={esc(repository)}&amp;branch={esc(trusted["branch"])}">Deploy from GitHub</a></div>')
+        deploy = form('repository-review', token, {'owner': owner, 'repo': repository, 'branch': trusted['branch'], 'root': ''},
+                      f'<div class="actions">{button("Deploy")}</div>', base)
     sections.append(f'<section class="band" id="steps"><h2>{"Ready to deploy" if data["ready"] else "Steps to deploy"}</h2>'
                     f'{github_checklist(data["checks"])}{deploy}'
                     '<p class="muted">Deployment goes to staging servers. Keep branch protection on the release branch, so only '
                     'you push the commits the trusted workflow builds.</p></section>')
+    sections.append(github_add_files(data))
     sections.append(github_scan(data, token, operator, base))
     if operator and not data['administered'] and repo['present'] and not repo['fork'] and not repo['archived'] and data['connected']:
         label = 'Review the new version' if data['state'] in ('changed', 'missing') else 'Approve again' if approval else 'Approve for deployment'

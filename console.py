@@ -192,6 +192,9 @@ def _page(handler, path, query, values):
         if operator and (query.get('source') == ['github'] or 'repo' in values):
             # Linked from an approved repository's page: owner, repository and branch arrive in the query.
             values = values or {key: query[key][0][:100] for key in ('owner', 'repo', 'branch') if key in query}
+            github = view(handler, 'github')
+            if github.get('connection') and not values:
+                return 'Deploy from GitHub', '/applications', pages_apps.repository_picker(github, token)
             return 'Deploy from GitHub', '/applications', pages_apps.repository_form(token, values)
         servers = [row for row in view(handler, 'fleet').get('servers', []) if row['presence'] == 'online']
         return 'Deploy an application', '/applications', pages_apps.wizard(view(handler, 'apps'), view(handler, 'customers'), servers,
@@ -205,7 +208,12 @@ def _page(handler, path, query, values):
                 [('Applications', '/applications'), ('GitHub repositories', '/applications/github'),
                  (name, f'/applications/github/{int(data["repository"]["id"])}'), ('Release workflow', None)])
     if len(parts) == 3 and parts[:2] == ['applications', 'github']:
-        data = view(handler, 'github_repository', repository=parts[2])
+        # The picker's GET form names the repository in the query; links name it in the path.
+        ident = query.get('repository', [''])[0][:20] if parts[2] == 'open' else parts[2]
+        data = view(handler, 'github_repository', repository=ident)
+        if operator and data['repository']['present'] and data['connected'] and not data['administered']:
+            data['kit'] = view(handler, 'github_workflow', repository=ident,
+                               framework=(data.get('scan') or {}).get('framework') or '')
         return (data['repository']['name'], '/applications', pages_apps.github_repository(data, token, operator), False,
                 [('Applications', '/applications'), ('GitHub repositories', '/applications/github'), (data['repository']['name'], None)])
     if len(parts) == 3 and parts[:2] == ['applications', 'approve'] and operator:

@@ -25,10 +25,13 @@ RUN = 321
 ROOT = Path(__file__).resolve().parent
 APP_ROOT = 'ops/reference-nextjs'
 STATIC_ROOT = 'ops/reference-static'
+NODE_ROOT = 'ops/reference-node'
 WORKFLOW = '.github/workflows/reference-nextjs.yml'
 STATIC_WORKFLOW = '.github/workflows/reference-static.yml'
+NODE_WORKFLOW = '.github/workflows/reference-node.yml'
 REF_IMAGE = 'ghcr.io/kingnazz/vlyntro-deploy-nextjs-reference@sha256:' + 'b' * 64
 STATIC_IMAGE = 'ghcr.io/kingnazz/vlyntro-deploy-static-reference@sha256:' + 'c' * 64
+NODE_IMAGE = 'ghcr.io/kingnazz/vlyntro-deploy-node-reference@sha256:' + 'd' * 64
 CF_TOKEN = 'cf-token-' + 'x' * 30
 GITHUB_TOKEN = 'github_pat_' + 'a' * 40
 ADDRESS = '192.0.2.41'
@@ -43,6 +46,7 @@ def publisher(root):
 
 reference = publisher(APP_ROOT)
 static_reference = publisher(STATIC_ROOT)
+node_reference = publisher(NODE_ROOT)
 
 
 class GitHubRelease:
@@ -50,9 +54,10 @@ class GitHubRelease:
 
     def __init__(self, image=REF_IMAGE, framework='nextjs', revision=REVISION, run=RUN):
         self.framework = framework
-        self.root, self.workflow_path, module, job = (
-            (APP_ROOT, WORKFLOW, reference, 'Build and publish Next.js reference') if framework == 'nextjs' else
-            (STATIC_ROOT, STATIC_WORKFLOW, static_reference, 'Build and publish static reference'))
+        self.root, self.workflow_path, module, job = {
+            'nextjs': (APP_ROOT, WORKFLOW, reference, 'Build and publish Next.js reference'),
+            'node': (NODE_ROOT, NODE_WORKFLOW, node_reference, 'Build and publish Node.js reference'),
+            'static': (STATIC_ROOT, STATIC_WORKFLOW, static_reference, 'Build and publish static reference')}[framework]
         self.module = module
         self.workflow = (ROOT / self.workflow_path).read_bytes()
         self.metadata = (ROOT / self.root / 'package.json').read_bytes()
@@ -212,9 +217,17 @@ class RepositoryTests(Base):
         self.git.metadata = b'{"dependencies":{"vite":"1"}}'
         with self.assertRaisesRegex(ControlError, 'approved workflow publishes Next.js, but this directory is Static'):
             self.review()
-        self.git.metadata = b'{"dependencies":{"express":"5"}}'
-        with self.assertRaisesRegex(ControlError, 'supports Next.js and static Vite'):
+        self.git.metadata = b'{"dependencies":{"express":"5"},"scripts":{"start":"node server.js"}}'
+        with self.assertRaisesRegex(ControlError, 'approved workflow publishes Next.js, but this directory is Node.js server'):
             self.review()
+        # A server without a start script, NestJS, or nothing Deploy builds.
+        for metadata in (b'{"dependencies":{"express":"5"}}', b'{"dependencies":{"express":"5"},"scripts":{"start":" "}}',
+                         b'{"dependencies":{"@nestjs/core":"11","express":"5"},"scripts":{"start":"node dist/main"}}',
+                         b'{"dependencies":{"react":"19"}}'):
+            with self.subTest(metadata=metadata):
+                self.git.metadata = metadata
+                with self.assertRaisesRegex(ControlError, 'supports Next.js apps, Node.js servers'):
+                    self.review()
         self.git.metadata = b' ' * (repositories.MAX_FILE + 10)
         with self.assertRaisesRegex(ControlError, '128 KiB'):
             self.review()
@@ -340,6 +353,26 @@ class RepositoryTests(Base):
         self.assertEqual(('static', 'Static site (Vite)'), (view['repository']['framework'], view['framework']))
         self.assertEqual([], view['secrets'])
 
+    def test_node_server_is_reviewed_against_its_own_publisher_and_artifact(self):
+        self.use(GitHubRelease(NODE_IMAGE, framework='node'))
+        self.git.release['manifest']['env'] = {'API_BASE_URL': {'label': 'API base URL', 'supply': True, 'required': True,
+                                                                'profiles': ['demo', 'production']}}
+        review = self.review(root=NODE_ROOT)
+        self.assertEqual(('node', NODE_IMAGE), (review['framework'], review['image']))
+        artifacts = [query for _, path, query in self.git.calls if path.endswith('/artifacts')]
+        self.assertEqual(['vlyntro-node-release'], [query['name'] for query in artifacts])
+        page = pages_apps.repository_confirm(self.h.request('repository_review', review=review['review']), 'csrf', {})
+        self.assertIn('Node.js server', page)
+        made = self.staged(review)
+        view = self.h.request('app', instance=made['instance'])
+        self.assertEqual(('node', 'Node.js server'), (view['repository']['framework'], view['framework']))
+        # A server takes operator-supplied runtime settings, like Next.js and unlike a static site.
+        self.assertEqual([{'name': 'API_BASE_URL', 'label': 'API base URL', 'required': True, 'set': False}], view['secrets'])
+
+    def test_every_framework_label_shows_on_the_pages(self):
+        self.assertEqual({key: value['label'] for key, value in repositories.FRAMEWORKS.items()}, pages_apps.FRAMEWORK_LABELS)
+        self.assertEqual(['nextjs', 'node', 'static'], list(repositories.FRAMEWORKS))  # Detection order: Next.js wins.
+
     def test_framework_evidence_cannot_be_swapped(self):
         self.use(GitHubRelease(STATIC_IMAGE, framework='static'))
         self.git.release['framework'] = 'nextjs'
@@ -350,6 +383,11 @@ class RepositoryTests(Base):
         self.git.framework = 'static'
         with self.assertRaisesRegex(ControlError, 'exactly one Next.js release artifact'):
             self.review()
+        # Nor does a Node.js server policy accept Next.js evidence, though both listen on port 3000.
+        self.use(GitHubRelease(NODE_IMAGE, framework='node'))
+        self.git.release['framework'] = 'nextjs'
+        with self.assertRaisesRegex(ControlError, 'does not match'):
+            self.review(root=NODE_ROOT)
 
     def test_runtime_variables_are_operator_supplied_and_never_build_time(self):
         supplied = {'label': 'API base URL', 'supply': True, 'profiles': ['demo', 'production']}

@@ -55,7 +55,7 @@ means a public path that skips Access. This design does not add one.
    `.github/workflows/` at that branch's current commit.
 2. **Read the workflow.** Deploy shows the file's full text, its commit and its Git blob hash. This is the
    review the environment JSON relied on happening elsewhere.
-3. **Builder.** Choose the framework (Next.js or static Vite), the job name, the runner and the image:
+3. **Builder.** Choose the framework (Next.js, Node.js server or static Vite), the job name, the runner and the image:
    - **Runner**: picked from an administrator list in `fleet.env` (`VLYNTRO_GITHUB_RUNNERS`, each a runner name and
      label). An operator cannot type a new one.
    - **Image**: prefilled as `ghcr.io/<owner>/<repository>`; it must start with a prefix in `VLYNTRO_GITHUB_IMAGE_PREFIXES`.
@@ -78,9 +78,9 @@ Afterwards:
 
 Approval only pins what already exists. Each repository also needs:
 
-1. **A release workflow.** Copy `.github/workflows/reference-nextjs.yml` (or `reference-static.yml`), then change the
+1. **A release workflow.** Copy `.github/workflows/reference-nextjs.yml` (or `reference-node.yml` or `reference-static.yml`), then change the
    repository and actor guard, the `IMAGE`, the `paths` filter and the build directory. It must publish exactly one
-   `vlyntro-nextjs-release` (or `vlyntro-static-release`) artifact holding `release.json`. Its manifest is named
+   `vlyntro-nextjs-release` (or `vlyntro-node-release` or `vlyntro-static-release`) artifact holding `release.json`. Its manifest is named
    `repo-` plus the first 24 hex characters of SHA-256 of the lowercased `owner/repository`, as the reference does.
 2. **A Mac Studio runner.** Personal-account repositories cannot share runners, so each repository gets its own
    runner, following the per-repository Multipass VM pattern (`<repo>-ci-arm64`), with a unique label. Add that

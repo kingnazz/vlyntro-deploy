@@ -105,6 +105,16 @@ class SpecTests(unittest.TestCase):
             with self.subTest(data=data[:8]), self.assertRaisesRegex(ControlError, error):
                 appspec.parse(data)
 
+    def test_a_node_server_keeps_a_database_worker_and_volumes_like_nextjs(self):
+        node = test_repositories.node_reference.release(SOURCE, REVISION, RUN, test_repositories.NODE_IMAGE)['manifest']
+        manifest = repositories.release_manifest(SOURCE, REVISION, test_repositories.NODE_IMAGE, node, 'node',
+                                                 appspec.parse(raw(LIVE_SPEC)))
+        self.assertEqual(('postgres', {'migrate'}, {'web', 'worker'}, {'uploads': '/data/uploads'}),
+                         (manifest['database']['engine'], set(manifest['jobs']), set(manifest['services']),
+                          manifest['services']['web']['volumes']))
+        self.assertEqual({'DATABASE_URL', 'SMTP_URL'}, set(manifest['env']))
+        self.assertEqual(3000, manifest['services']['web']['port'])
+
     def test_a_static_site_cannot_have_data_or_runtime_settings(self):
         static = test_repositories.static_reference.release(SOURCE, REVISION, RUN, STATIC_IMAGE)['manifest']
         for spec in (SPEC, {'schema': 'vlyntro.app/v1', 'env': {'API_KEY': {}}},

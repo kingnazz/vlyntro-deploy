@@ -5,6 +5,8 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +70,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(release_kit.match(text, REPO, 'main', ['other'], IMAGE))
         self.assertIsNone(release_kit.match(text, REPO, 'main', [LABEL], 'ghcr.io/kingnazz/other'))
         self.assertIsNone(release_kit.match(text, 'kingnazz/other', 'main', [LABEL], IMAGE))
+        # Next.js and Node.js servers share port 3000; the artifact name still tells the two templates apart.
+        for framework in ('nextjs', 'node'):
+            text = release_kit.workflow(REPO, 'main', framework, LABEL, IMAGE)
+            self.assertEqual((framework, LABEL), release_kit.match(text, REPO, 'main', [LABEL], IMAGE))
 
     def test_the_kit_matches_the_reference_apps(self):
         self.assertEqual((HERE / 'ops/reference-static/serve.mjs').read_text(), release_kit.SERVE)
@@ -81,6 +87,37 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(action, reference_workflow)
         self.assertIn(release_kit.WORKFLOW_PATH, release_kit.instructions(REPO, 'nextjs'))
         self.assertEqual(['Dockerfile', '.dockerignore', 'serve.mjs'], [path for path, _ in release_kit.files('static')])
+        self.assertEqual((HERE / 'ops/reference-node/vlyntro-start.mjs').read_text(), release_kit.LAUNCHER)
+        self.assertEqual(['Dockerfile', '.dockerignore', 'vlyntro-start.mjs'], [path for path, _ in release_kit.files('node')])
+        # The reference runs exactly the image the template's runtime stage builds; only what it copies to build differs.
+        runtime = release_kit.DOCKERFILES['node'].split('\n\nFROM ', 1)[1]
+        self.assertEqual(runtime, (HERE / 'ops/reference-node/Dockerfile').read_text().split('\n\nFROM ', 1)[1])
+        self.assertIn('USER node\n', runtime)
+        self.assertIn('CMD ["node", "vlyntro-start.mjs"]', runtime)
+        instructions = release_kit.instructions(REPO, 'node')
+        self.assertIn('as a Node.js server.', instructions)
+        self.assertIn('`start` script', instructions)
+        self.assertIn('vlyntro-start.mjs', instructions)
+
+    @unittest.skipUnless(shutil.which('node'), 'needs Node.js')
+    def test_the_launcher_runs_the_start_script_and_forwards_a_stop(self):
+        script = ("node -e \"process.on('SIGTERM',()=>{console.log('closed');process.exit(0)});"
+                  "console.log('ready');setInterval(()=>{},1000)\"")
+        with tempfile.TemporaryDirectory() as folder:
+            pathlib.Path(folder, 'package.json').write_text(json.dumps({'scripts': {'start': script}}))
+            pathlib.Path(folder, 'vlyntro-start.mjs').write_text(release_kit.LAUNCHER)
+            launcher = subprocess.Popen(['node', 'vlyntro-start.mjs'], cwd=folder, stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual('ready\n', launcher.stdout.readline())
+                launcher.send_signal(signal.SIGTERM)
+                self.assertEqual(0, launcher.wait(timeout=10))
+                self.assertEqual('closed\n', launcher.stdout.read())
+            finally:
+                launcher.kill()
+                launcher.stdout.close()
+            pathlib.Path(folder, 'package.json').write_text('{"scripts": {}}')
+            missing = subprocess.run(['node', 'vlyntro-start.mjs'], cwd=folder, capture_output=True, text=True, timeout=10)
+            self.assertEqual((1, 'package.json needs a "start" script\n'), (missing.returncode, missing.stderr))
 
     def test_runner_name_follows_the_mac_studio_provisioner(self):
         self.assertEqual('ci-kingnazz-field-notes-' + __import__('hashlib').sha256(b'kingnazz/field-notes').hexdigest()[:10] + '-arm64',
@@ -115,6 +152,56 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual('PostgreSQL 17', done['data']['database'])
         self.assertEqual(('template', []), (done['workflow'], done['missing']))
         self.assertEqual('custom', release_kit.detect(names, NEXT, text + '#', None)['workflow'])
+
+    def test_a_node_server_with_a_start_script_is_supported(self):
+        server = {'package.json': json.dumps({'scripts': {'start': 'node server.js'}, 'dependencies': {'express': '5.1.0'}}),
+                  '.env.example': 'DATABASE_URL=\nSESSION_SECRET=\n'}
+        names = ['package.json', 'package-lock.json', 'Dockerfile', 'vlyntro-start.mjs', '.env.example', 'server.js']
+        result = release_kit.detect(names, server)
+        self.assertEqual(('node', 'Node.js server (Express)', True, True, 3000, 'node server.js'),
+                         (result['framework'], result['label'], result['supported'], result['sure'], result['port'], result['start']))
+        self.assertEqual(['DATABASE_URL', 'SESSION_SECRET'], result['env'])
+        # Like Next.js, a server that reads DATABASE_URL must declare its database.
+        self.assertEqual([release_kit.WORKFLOW_PATH], [item for item in result['missing'] if 'vlyntro.json' not in item])
+        self.assertTrue(any('uses DATABASE_URL' in item for item in result['missing']))
+        bare = release_kit.detect(['package.json'], {'package.json': json.dumps({'scripts': {'start': 'node .'},
+                                                                                 'dependencies': {'koa': '3'}})})
+        self.assertEqual(['package-lock.json (npm)', 'Dockerfile', 'vlyntro-start.mjs', release_kit.WORKFLOW_PATH], bare['missing'])
+        for name, label in (('fastify', 'Fastify'), ('hono', 'Hono'), ('koa', 'Koa')):
+            with self.subTest(server=name):
+                found = release_kit.detect(['package.json'], {'package.json': json.dumps({'scripts': {'start': 'node .'},
+                                                                                          'dependencies': {name: '1'}})})
+                self.assertEqual(('node', f'Node.js server ({label})', True), (found['framework'], found['label'], found['supported']))
+        # A server that also builds pages with Vite is a server, but Deploy is not sure the start script serves them.
+        both = release_kit.detect(['package.json'], {'package.json': json.dumps({
+            'scripts': {'build': 'vite build', 'start': 'node server.js'}, 'dependencies': {'hono': '4'}, 'devDependencies': {'vite': '7'}})})
+        self.assertEqual(('node', True, False), (both['framework'], both['supported'], both['sure']))
+        self.assertTrue(any('Also builds with Vite' in note for note in both['notes']))
+        # Next.js wins over a server; Remix and NestJS stay unsupported; no start script means not a server yet.
+        nextjs = release_kit.detect(['package.json'], {'package.json': json.dumps({'scripts': {'start': 'node server.js'},
+                                                                                   'dependencies': {'next': '16', 'express': '5'}})})
+        self.assertEqual('nextjs', nextjs['framework'])
+        for dependencies, label in (({'@nestjs/core': '11', 'express': '5'}, 'NestJS'), ({'@remix-run/express': '2', 'express': '5'}, 'Remix')):
+            with self.subTest(label=label):
+                other = release_kit.detect(['package.json'], {'package.json': json.dumps({'scripts': {'start': 'node dist/main'},
+                                                                                          'dependencies': dependencies})})
+                self.assertEqual(('other', label, False), (other['framework'], other['label'], other['supported']))
+                self.assertIn('Deploy builds Next.js apps, Node.js servers (Express, Fastify, Hono, Koa) and static Vite sites today',
+                              other['notes'])
+        startless = release_kit.detect(['package.json'], {'package.json': json.dumps({'dependencies': {'fastify': '5'}})})
+        self.assertEqual(('other', 'Fastify', False), (startless['framework'], startless['label'], startless['supported']))
+        self.assertIn('Add a start script to package.json to build it as a Node.js server', startless['notes'])
+
+    def test_the_node_reference_app_is_detected_and_reviewed_as_a_server(self):
+        root = HERE / 'ops/reference-node'
+        names = [path.name for path in root.iterdir()]
+        texts = {name: (root / name).read_text() for name in release_kit.READ if (root / name).is_file()}
+        text = release_kit.workflow(REPO, 'main', 'node', LABEL, IMAGE)
+        result = release_kit.detect(names, texts, text, ('node', LABEL))
+        self.assertEqual(('node', 'Node.js server (Hono)', True, True, [], 'Node.js >=22'),
+                         (result['framework'], result['label'], result['supported'], result['sure'], result['missing'],
+                          result['runtime']))
+        self.assertEqual('node', repositories.framework_of(json.loads(texts['package.json'])))
 
     def test_what_is_missing_and_what_is_unsure(self):
         bare = release_kit.detect(['package.json'], {'package.json': json.dumps({'dependencies': {'next': '1'}})})

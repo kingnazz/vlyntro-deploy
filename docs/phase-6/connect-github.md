@@ -2,11 +2,13 @@
 
 Status: built, December 7, 2026. The owner chose:
 - **All repositories**, refreshed every 10 minutes plus **Refresh now**.
-- Operator approval from administrator lists, with the App key pasted in Settings.
+- Operator approval from administrator lists. The App is created with one click (GitHub's App manifest flow); pasting
+  the key of an App made by hand also works.
 - For the easy path (sections 6 and 7): the Mac Studio's one-command provisioner, one-click approval of an unchanged
   template, production as a separate phase, and detection plus an AI suggestion that runs only when an operator asks.
 
-Not deployed.
+In production since `phase-5.17`; the administrator lists were set on December 10, 2026. The one-click setup is new
+in the next release.
 
 ## What changes for you
 
@@ -15,7 +17,8 @@ Today a repository appears in Deploy only after someone with root on `vlyntro-co
 
 With this change:
 
-1. You connect your GitHub account once, in **Settings → GitHub**.
+1. You connect your GitHub account once, in **Settings → GitHub → Connect GitHub**: GitHub opens, you select
+   **Create GitHub App** and then **Install**.
 2. Every repository you own, including ones you create later, appears in **Applications → GitHub repositories**.
 3. A listed repository is **not** deployable yet. An operator opens it, reviews its release workflow, and approves it.
    The approval pins the same things the environment JSON pins today.
@@ -23,7 +26,33 @@ With this change:
 
 ## 1. The GitHub App
 
-You create a private GitHub App on your account. Deploy never creates it for you.
+### One click (recommended)
+
+1. In Deploy, **Settings → GitHub → Connect GitHub**. Deploy explains what it will ask for; select **Continue to GitHub**.
+2. GitHub opens with a private App already filled in: read-only Metadata, Contents and Actions, no webhook, installable
+   only on your account. Select **Create GitHub App**. If GitHub says the name is taken, go back and add your account
+   name to the App name.
+3. GitHub sends you back to Deploy with a one-time code. Deploy exchanges it with GitHub for the App's ID and private
+   key, checks the permissions are exactly read-only, and seals the key with the controller's vault. Nobody downloads
+   or copies a key file. GitHub also returns a client secret and a webhook secret; Deploy discards both.
+4. GitHub's **Install** page opens. Choose **All repositories** (or select some) and select **Install**.
+5. GitHub sends you back again, and Deploy lists your repositories.
+
+How it stays safe without JavaScript and without a public path:
+
+- The App manifest is a plain HTML form that your browser posts to `github.com`. Only that one hand-off page allows a
+  form to leave Deploy (`form-action 'self' https://github.com`); every other page keeps `form-action 'self'`.
+- GitHub's two returns (`/github/created` and `/github/installed`) reach Deploy through your own browser, behind
+  Cloudflare Access like every page. They are GET requests by GitHub's design, so instead of the form token each one
+  carries a one-time `state` that Deploy issued to you. The first works only for the operator who started and only once;
+  both expire after an hour, like GitHub's code.
+- Between creating and installing, the sealed key waits as a pending App. If GitHub does not bring you back after the
+  installation, **Finish connecting** in Settings completes it; **Start over** deletes the pending key (then also
+  delete the App on GitHub).
+
+### By hand
+
+You can still create the App yourself and paste its ID and key, under **Use an App you created yourself**:
 
 1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**.
 2. Name: `Vlyntro Deploy (kingnazz)`. Homepage URL: `https://deploy.vlyntro.com`.

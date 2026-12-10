@@ -743,8 +743,29 @@ def github_settings(data, token, operator):
                    + form('github-disconnect', token, {}, phrase_field('DISCONNECT GitHub', 'disconnect')
                           + f'<div class="actions">{button("Disconnect", "danger")}</div>', '/settings', 'stack') + '</details>'
                    if operator else ''))
+    elif operator and data.get('pending'):
+        pending = data['pending']
+        body = (f'<p>The App <strong>{esc(pending["name"])}</strong> was created on GitHub for {esc(pending["account"])} '
+                f'{esc(when(pending["created"]))}. Install it on your account to finish.</p>'
+                f'<div class="actions"><a class="button button-primary" href="https://github.com/apps/{esc(pending["slug"])}/installations/new" '
+                'rel="noopener">Install on GitHub</a></div>'
+                '<p class="muted">Already installed it? GitHub normally brings you back here on its own. If it did not:</p>'
+                + form('github-manifest-finish', token, {}, f'<div class="actions">{button("Finish connecting", "secondary")}</div>',
+                       '/settings', 'stack')
+                + '<details><summary>Start over</summary><p>Deletes the App’s key from Deploy. Also delete the App on GitHub, under '
+                  'Settings → Developer settings → GitHub Apps.</p>'
+                + form('github-manifest-cancel', token, {}, f'<div class="actions">{button("Start over", "danger")}</div>',
+                       '/settings', 'stack') + '</details>')
     elif operator:
-        body = ('<p>Create a private GitHub App on your account with read-only Metadata, Contents and Actions permissions and no '
+        body = ('<p>Connect your GitHub account in two clicks on GitHub: <strong>Create</strong>, then <strong>Install</strong>. '
+                'Deploy asks GitHub for a private App that can only read your repositories and their builds, with no webhook. '
+                'GitHub hands its key straight to Deploy, which stores it encrypted.</p>'
+                + form('github-manifest-start', token, {},
+                       field('App name', 'name', 'Vlyntro Deploy', required=True, ident=True, attrs='maxlength="34"',
+                             hint='GitHub App names are unique across GitHub. If GitHub says it is taken, add your account name.')
+                       + f'<div class="actions">{button("Connect GitHub")}</div>', '/settings', 'stack')
+                + '<details><summary>Use an App you created yourself</summary>'
+                '<p>Create a private GitHub App on your account with read-only Metadata, Contents and Actions permissions and no '
                 'webhook, install it on All repositories, and paste its ID and private key here. '
                 '<a class="text-link" href="https://github.com/settings/apps/new" rel="noopener">New GitHub App</a></p>'
                 + form('github-connect', token, {},
@@ -755,7 +776,8 @@ def github_settings(data, token, operator):
                        '<textarea id="github-key" name="private_key" rows="6" required spellcheck="false" autocapitalize="none" '
                        'autocorrect="off" autocomplete="off" aria-describedby="github-key-hint"></textarea>'
                        '<span class="hint" id="github-key-hint">Stored encrypted with the controller’s key, like the Cloudflare token.</span></div>'
-                       + f'<div class="actions">{button("Connect GitHub", "secondary")}</div>', '/settings', 'stack'))
+                       + f'<div class="actions">{button("Connect GitHub", "secondary")}</div>', '/settings', 'stack')
+                + '</details>')
     else:
         body = '<p class="muted">Not connected.</p>'
     ai = data.get('ai')
@@ -780,6 +802,22 @@ def github_settings(data, token, operator):
     return (f'<section class="band" id="github"><h2>GitHub</h2><p>New repositories on your account appear under Applications. '
             f'Each deploys only after an operator approves its release workflow.</p>{body}<h3>Trusted builders</h3>{lists}'
             f'{ai_section}</section>')
+
+
+def github_handoff(data):
+    """The step before GitHub: what will happen, and the App manifest the browser posts to GitHub."""
+    permissions = ''.join(f'<li>{esc(label)}: read-only</li>' for label in ('Metadata', 'Contents', 'Actions'))
+    return (f'<section class="hero"><p class="crumb"><a href="/settings#github">Settings</a></p><h1>Connect GitHub</h1>'
+            '<p class="lede">GitHub opens with the App filled in. Check it and select <strong>Create GitHub App</strong>. '
+            'GitHub then asks where to install it: choose <strong>All repositories</strong> so new ones appear here on their own, '
+            'and select <strong>Install</strong>.</p></section>'
+            f'<section class="panel"><h2>{esc(data["name"])}</h2><p>A private App on your account that can:</p><ul>{permissions}</ul>'
+            '<p class="muted">It cannot push code, change settings or start builds, and GitHub sends it no events. '
+            'You can delete it on GitHub at any time.</p>'
+            f'<form class="stack" method="post" action="{esc(data["url"])}">'
+            f'<input type="hidden" name="manifest" value="{esc(data["manifest"])}">'
+            f'<div class="actions">{button("Continue to GitHub")}'
+            '<a class="button button-quiet" href="/settings#github">Cancel</a></div></form></section>')
 
 
 def github_workflow(data):

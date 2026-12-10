@@ -66,6 +66,7 @@ class FakeGitHub:
         self.workflows = [WORKFLOW, '.github/workflows/verify.yml']
         self.tokens, self.calls, self.down = [], [], False
         self.files, self.runs = {}, []  # Other repositories' files at NOTES_SHA, and their release runs.
+        self.conversions = {}  # One-time manifest codes and the App GitHub created for each.
 
     def __call__(self, method, url, token, body=None):
         parsed = urllib.parse.urlsplit(url)
@@ -74,6 +75,11 @@ class FakeGitHub:
         self.calls.append((method, path, query, token))
         if self.down:
             raise OSError('unreachable')
+        if path.startswith('/app-manifests/') and path.endswith('/conversions'):
+            code = path.split('/')[2]
+            if method != 'POST' or token or code not in self.conversions:
+                return 404, {}
+            return 201, self.conversions.pop(code)  # GitHub's codes work once.
         if path.startswith('/app'):
             try:
                 claims = jwt.decode(token, self.public, algorithms=['RS256'])
@@ -212,6 +218,107 @@ class GitHubTests(Base):
                          {name: item['state'] for name, item in self.repositories().items()})
         events = [(row['event'], row['detail']) for row in self.h.request('audit')['entries'] if row['action'] == 'github']
         self.assertIn(('connected', f'App {APP_ID}, installation {INSTALLATION}, all repositories'), events)
+
+    def created_app(self, **extra):
+        return {'id': APP_ID, 'slug': 'vlyntro-deploy-kingnazz', 'name': 'Vlyntro Deploy', 'owner': {'login': 'kingnazz', 'id': 9},
+                'pem': pem(self.key), 'permissions': dict(github_app.PERMISSIONS), 'client_id': 'Iv1.abc',
+                'client_secret': 'client-secret-' + 'x' * 30, 'webhook_secret': 'hook-secret-' + 'y' * 30, **extra}
+
+    def start(self, **fields):
+        result = self.h.request('github-manifest-start', **{'origin': 'https://deploy.example.test', **fields})
+        return result, urllib.parse.parse_qs(urllib.parse.urlsplit(result['url']).query)['state'][0]
+
+    def test_one_click_setup_creates_installs_and_connects_without_copying_a_key(self):
+        with self.assertRaisesRegex(ControlError, 'Operator'):
+            self.h.request('github-manifest-start', auth=testkit.VIEW, origin='https://deploy.example.test')
+        with self.assertRaisesRegex(ControlError, 'public address'):
+            self.h.request('github-manifest-start', origin='http://deploy.example.test')
+        with self.assertRaisesRegex(ControlError, 'App name'):
+            self.start(name='<script>')
+        result, state = self.start()
+        self.assertTrue(result['url'].startswith('https://github.com/settings/apps/new?state='))
+        manifest = json.loads(result['manifest'])
+        self.assertEqual(github_app.PERMISSIONS, manifest['default_permissions'])
+        self.assertEqual({'url': 'https://deploy.example.test/', 'active': False}, manifest['hook_attributes'])
+        self.assertEqual(('https://deploy.example.test/github/created', 'https://deploy.example.test/github/installed', False, []),
+                         (manifest['redirect_url'], manifest['setup_url'], manifest['public'], manifest['default_events']))
+
+        # The state is single-use and belongs to the operator who started.
+        self.github.conversions['code-one-time-1'] = self.created_app()
+        with self.assertRaisesRegex(ControlError, 'expired'):
+            self.h.request('github-manifest-created', code='code-one-time-1', state='x' * 43)
+        result, state = self.start()
+        with self.h.executor.store.connection(write=True) as db:
+            entry = json.loads(db.execute("SELECT value FROM settings WHERE key='github.manifest'").fetchone()[0])
+            db.execute("UPDATE settings SET value=? WHERE key='github.manifest'", (json.dumps({**entry, 'actor': 'other@example.test'}),))
+        with self.assertRaisesRegex(ControlError, 'someone else'):
+            self.h.request('github-manifest-created', code='code-one-time-1', state=state)
+
+        # An App with more than read access is refused, and nothing is kept.
+        result, state = self.start()
+        self.github.conversions['code-one-time-2'] = self.created_app(permissions={**github_app.PERMISSIONS, 'contents': 'write'})
+        with self.assertRaisesRegex(ControlError, 'Remove these permissions'):
+            self.h.request('github-manifest-created', code='code-one-time-2', state=state)
+        self.assertIsNone(self.h.request('github')['pending'])
+
+        result, state = self.start()
+        created = self.h.request('github-manifest-created', code='code-one-time-1', state=state)
+        self.assertRegex(created['url'], r'^https://github\.com/apps/vlyntro-deploy-kingnazz/installations/new\?state=[A-Za-z0-9_-]{40,}$')
+        with self.assertRaisesRegex(ControlError, 'expired'):
+            self.h.request('github-manifest-created', code='code-one-time-1', state=state)
+        pending = self.h.request('github', auth=testkit.VIEW)['pending']
+        self.assertEqual(('vlyntro-deploy-kingnazz', 'kingnazz', ''), (pending['slug'], pending['account'], pending['actor']))
+        with self.h.executor.store.connection() as db:
+            dump = '\n'.join(db.iterdump())
+        for secret in ('PRIVATE KEY', pem(self.key).splitlines()[1], 'client-secret-', 'hook-secret-'):
+            self.assertNotIn(secret, dump)
+        with self.assertRaisesRegex(ControlError, 'already created'):
+            self.start()
+
+        install_state = urllib.parse.parse_qs(urllib.parse.urlsplit(created['url']).query)['state'][0]
+        with self.assertRaisesRegex(ControlError, 'expired'):
+            self.h.request('github-manifest-installed', installation=str(INSTALLATION), state='y' * 43)
+        with self.assertRaisesRegex(ControlError, 'Install the App'):
+            self.h.request('github-manifest-installed', installation='999', state=install_state)
+        self.assertEqual({'account': 'kingnazz'},
+                         self.h.request('github-manifest-installed', installation=str(INSTALLATION), state=install_state))
+        view = self.h.request('github')
+        self.assertIsNone(view['pending'])
+        self.assertEqual((APP_ID, INSTALLATION, 'all'), (view['connection']['app_id'], view['connection']['installation'],
+                                                         view['connection']['selection']))
+        self.assertIn('kingnazz/vlyntro-deploy', self.repositories())
+        events = [row['event'] for row in self.h.request('audit')['entries'] if row['action'] == 'github']
+        self.assertIn('app created', events)
+        self.assertIn('connected', events)
+        with self.assertRaisesRegex(ControlError, 'already connected'):
+            self.start()
+
+    def test_a_waiting_app_can_be_finished_without_the_redirect_or_discarded_and_expires(self):
+        result, state = self.start()
+        self.github.conversions['code-one-time-3'] = self.created_app()
+        self.h.request('github-manifest-created', code='code-one-time-3', state=state)
+        with self.assertRaisesRegex(ControlError, 'Operator'):
+            self.h.request('github-manifest-finish', auth=testkit.VIEW)
+        self.github.installations = []
+        with self.assertRaisesRegex(ControlError, 'Install the App'):
+            self.h.request('github-manifest-finish')
+        self.assertIsNotNone(self.h.request('github')['pending'])
+        self.github.installations = [{'id': INSTALLATION, 'account': {'login': 'kingnazz', 'id': 9}, 'repository_selection': 'all'}]
+        later = github_app.now() + github_app.MANIFEST_LIFETIME + 1
+        with patch('github_app.now', lambda: later):
+            self.assertIsNone(self.h.request('github')['pending'])
+            with self.assertRaisesRegex(ControlError, 'no App waiting'):
+                self.h.request('github-manifest-finish')
+        self.assertEqual({'account': 'kingnazz'}, self.h.request('github-manifest-finish'))
+        self.h.request('github-disconnect', confirmation='DISCONNECT GitHub')
+
+        result, state = self.start()
+        self.github.conversions['code-one-time-4'] = self.created_app()
+        self.h.request('github-manifest-created', code='code-one-time-4', state=state)
+        self.h.request('github-manifest-cancel')
+        self.assertIsNone(self.h.request('github')['pending'])
+        events = [row['event'] for row in self.h.request('audit')['entries'] if row['action'] == 'github']
+        self.assertIn('app discarded', events)
 
     def test_new_repositories_appear_on_the_schedule_and_removed_ones_are_marked(self):
         self.connect()
@@ -658,6 +765,55 @@ class GitHubConsoleTests(unittest.TestCase):
         body = self.fetch('/settings')[1]
         self.assertNotIn('z' * 40, body)
         self.assertIn('Remove the AI key', body)
+
+    def test_one_click_connect_over_http(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        github = FakeGitHub(key, GitHubRelease())
+        self.h.executor.service_transport = lambda service: github
+        env = patch.dict(os.environ, {'VLYNTRO_GITHUB_RUNNERS': RUNNERS, 'VLYNTRO_GITHUB_IMAGE_PREFIXES': PREFIXES,
+                                     'VLYNTRO_REPOSITORY_POLICY': ''})
+        env.start()
+        self.addCleanup(env.stop)
+        status, body, headers = self.fetch('/settings')
+        self.assertIn('/control/github-manifest-start', body)
+        self.assertIn("form-action 'self';", headers['Content-Security-Policy'])
+        self.assertEqual(403, self.fetch('/control/github-manifest-start', test_console.VIEW,
+                                         data={'csrf': self.csrf(test_console.VIEW), 'back': '/settings', 'name': 'Vlyntro Deploy'})[0])
+        self.assertEqual(400, self.fetch('/control/github-manifest-start',
+                                         data={'csrf': self.csrf(), 'back': '/settings', 'origin': 'https://evil.example'})[0])
+        status, body, headers = self.fetch('/control/github-manifest-start',
+                                           data={'csrf': self.csrf(), 'back': '/settings', 'name': 'Vlyntro Deploy'})
+        self.assertEqual(200, status)
+        self.assertIn("form-action 'self' https://github.com;", headers['Content-Security-Policy'])
+        self.assertNotIn('<script', body)
+        action = re.search(r'<form class="stack" method="post" action="([^"]+)">', body).group(1)
+        self.assertTrue(action.startswith('https://github.com/settings/apps/new?state='))
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(action.replace('&amp;', '&')).query)['state'][0]
+        value = re.search(r'name="manifest" value="([^"]+)"', body).group(1)
+        manifest = json.loads(value.replace('&quot;', '"').replace('&#x27;', "'").replace('&amp;', '&'))
+        self.assertEqual('https://deploy.example.test/github/created', manifest['redirect_url'])
+
+        github.conversions['code-over-http-1'] = {
+            'id': APP_ID, 'slug': 'vlyntro-deploy-kingnazz', 'name': 'Vlyntro Deploy', 'owner': {'login': 'kingnazz', 'id': 9},
+            'pem': pem(key), 'permissions': dict(github_app.PERMISSIONS)}
+        query = urllib.parse.urlencode({'code': 'code-over-http-1', 'state': state})
+        self.assertEqual(403, self.fetch('/github/created?' + query, test_console.VIEW)[0])
+        status, _, headers = self.fetch('/github/created?' + query)
+        self.assertEqual(303, status)
+        self.assertTrue(headers['Location'].startswith('https://github.com/apps/vlyntro-deploy-kingnazz/installations/new?state='))
+        install_state = urllib.parse.parse_qs(urllib.parse.urlsplit(headers['Location']).query)['state'][0]
+        status, body, _ = self.fetch('/github/created?' + query)  # A reused link explains itself instead of failing silently.
+        self.assertEqual(409, status)
+        self.assertIn('expired', body)
+        status, body, _ = self.fetch('/github/installed?installation_id=77&setup_action=install')
+        self.assertEqual(200, status)
+        self.assertIn('Finish connecting', body)
+        status, _, headers = self.fetch('/github/installed?' + urllib.parse.urlencode(
+            {'installation_id': str(INSTALLATION), 'setup_action': 'install', 'state': install_state}))
+        self.assertEqual((303, '/settings?ok=github#github'), (status, headers['Location']))
+        body = self.fetch('/settings')[1]
+        self.assertIn('kingnazz', body)
+        self.assertNotIn('github-manifest-start', body)
 
 
 if __name__ == '__main__':

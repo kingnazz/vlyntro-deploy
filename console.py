@@ -103,6 +103,9 @@ FORMS = {
     'github-suggest': ({'repository'}, set(), 4096),
     'github-ai-key': ({'api_key'}, set(), 4096),
     'github-ai-remove': ({'confirmation'}, set(), 4096),
+    'github-manifest-start': ({'name'}, set(), 4096),
+    'github-manifest-finish': (set(), set(), 4096),
+    'github-manifest-cancel': (set(), set(), 4096),
 }
 SECRET_FIELDS = SECRET_FIELDS + ('secondary_secret_key', 'secondary_access_key', 'token', 'secret.', 'private_key', 'api_key', 'env.')
 
@@ -307,9 +310,32 @@ def _page(handler, path, query, values):
     return None
 
 
+def github_return(handler, path, query):
+    """GitHub sends the operator's browser back here after creating the App, then after installing it.
+
+    These are GET requests by GitHub's design, so they act only with a one-time state Deploy issued to this operator."""
+    if not handler.is_operator():
+        return handler.respond(403, 'Operator role required', 'text/plain')
+
+    def one(key):
+        return (query.get(key) or [''])[0]
+    try:
+        if path == '/github/created':
+            result = handler.control('github-manifest-created', code=one('code'), state=one('state'))
+            return handler.respond(303, '', 'text/plain', {'Location': result['url']})
+        if not one('state'):
+            return get(handler, '/settings', {}, 'GitHub installed the App. Select Finish connecting to list your repositories.')
+        handler.control('github-manifest-installed', installation=one('installation_id'), state=one('state'))
+    except ControlError as error:
+        return get(handler, '/settings', {}, '!' + str(error), 409)
+    return handler.respond(303, '', 'text/plain', {'Location': '/settings?ok=github#github'})
+
+
 def get(handler, path, query, notice='', status=200, values=None):
     if not PATH.fullmatch(path):
         return handler.respond(404, 'Not found', 'text/plain')
+    if path in ('/github/created', '/github/installed'):
+        return github_return(handler, path, query)
     ok = query.get('ok', [''])[0]
     notice = notice or pages.OK_MESSAGES.get(ok, '')
     try:
@@ -384,6 +410,10 @@ def destination(route, fields, result):
                                                             'app-go-live': 'live'}[route]
     if route in ('source-connect', 'source-refresh', 'zone-connect'):
         return '/settings?ok=saved'
+    if route == 'github-manifest-finish':
+        return '/settings?ok=github#github'
+    if route == 'github-manifest-cancel':
+        return '/settings?ok=saved#github'
     if route in ('github-connect', 'github-disconnect'):
         return f'/settings?ok={"github" if route == "github-connect" else "saved"}#github'
     if route == 'github-refresh':
@@ -419,10 +449,15 @@ def post(handler, route, fields):
         back = '/'
     if route not in FORMS or not allowed(route, fields):
         return handler.respond(400, 'Invalid operation fields', 'text/plain')
+    if route == 'github-manifest-start':
+        fields = {**fields, 'origin': handler.public_origin}
     try:
         result = handler.control(route, **fields)
     except ControlError as error:
         return get(handler, back, {}, '!' + str(error), 409, fields)
+    if route == 'github-manifest-start':
+        return handler.respond(200, pages.layout('Connect GitHub', '/settings', pages_apps.github_handoff(result), '',
+                                                 handler.actor or '', 'Operator'), forms='https://github.com')
     if route == 'review':
         mode = 'Operator'
         return handler.respond(200, pages.layout('Confirm', back, pages.confirm(result, handler.csrf()), '', handler.actor or '', mode))

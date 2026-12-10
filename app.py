@@ -142,9 +142,11 @@ class Handler(BaseHTTPRequestHandler):
         binding = hashlib.sha256(self.assertion.encode()).hexdigest() if self.access else 'local'
         return hmac.new(os.environ['CSRF_SECRET'].encode(),
                         ('vlyntro-form-v2:' + binding).encode(), hashlib.sha256).hexdigest()
-    def respond(self,status,body='',kind='text/html; charset=utf-8',extra=None):
+    def respond(self,status,body='',kind='text/html; charset=utf-8',extra=None,forms=''):
+        # forms: one extra form target for this response only (the GitHub App hand-off page posts to github.com).
+        targets = "'self'" + (' ' + forms if forms in ('https://github.com',) else '')
         self.send_response(status)
-        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header('Content-Type',kind); self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','same-origin' if self.access else 'no-referrer');self.send_header('X-Frame-Options','DENY');self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'; form-action " + targets + "; frame-ancestors 'none'; base-uri 'none'")
         for k,v in (extra or {}).items(): self.send_header(k,v)
         raw=body if isinstance(body, bytes) else body.encode();self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
     def guard(self):

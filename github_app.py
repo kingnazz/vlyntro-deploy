@@ -1,6 +1,9 @@
 """Connect GitHub: a private, read-only GitHub App lists the owner's repositories; operators approve which may deploy.
 
-The owner creates the App on GitHub and pastes its ID and private key in Settings. Deploy seals the key like the
+The owner creates the App with one click: Deploy sends GitHub an App manifest (read-only metadata, contents and
+Actions, no webhook), GitHub sends the browser back with a one-time code, and Deploy exchanges it for the App's ID and
+private key, so nobody copies a key file. The owner then installs the App, and GitHub sends the browser back again.
+Pasting the ID and key of an App made by hand still works. Deploy seals the key like the
 Cloudflare token and mints one-hour installation tokens limited to read-only metadata, contents and Actions. The
 controller tick re-lists the installation's repositories every ten minutes; nothing reaches Deploy from GitHub.
 
@@ -12,6 +15,7 @@ image prefix can only be chosen from administrator lists in the controller envir
 """
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -49,6 +53,15 @@ SEAL = ('github-app', 'installation')
 AI_SEAL = ('anthropic', 'scan')
 AI_KEY = re.compile(r'sk-ant-[A-Za-z0-9_-]{20,300}')
 SCAN_PER_SYNC = 5
+# One-click setup (GitHub's App manifest flow). GitHub's conversion code lasts an hour; so do Deploy's states.
+MANIFEST_LIFETIME = 3600
+APP_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._()-]{1,33}')
+CODE = re.compile(r'[A-Za-z0-9_-]{8,200}')
+SLUG = re.compile(r'[a-z0-9][a-z0-9-]{0,99}')
+ORIGIN = re.compile(r'https://[a-z0-9.-]{1,253}(?::[0-9]{1,5})?')
+STATE = re.compile(r'[A-Za-z0-9_-]{20,100}')
+STARTED, PENDING = 'github.manifest', 'github.pending'
+PENDING_SEAL = ('github-app', 'pending')
 STATES = {'current': 'Approved', 'changed': 'Workflow changed', 'missing': 'Workflow not found', 'unknown': 'Approved (not checked)'}
 
 
@@ -204,6 +217,13 @@ def connect(executor, actor, request):
     if account and not applications.OWNER.fullmatch(account):
         raise ControlError('Enter the GitHub account the App is installed on, for example kingnazz')
     key = private_key(request.get('private_key'))
+    return attach(executor, actor, app_id, key, account)
+
+
+def attach(executor, actor, app_id, key, account='', installation=None):
+    """Check the App and its installation on GitHub, seal the key and list the repositories.
+
+    installation, when GitHub named it in the setup redirect, must be one of this App's installations."""
     if connection(executor):
         raise ControlError('GitHub is already connected. Disconnect it before connecting another App.')
     bearer = app_jwt(app_id, key)
@@ -213,7 +233,8 @@ def connect(executor, actor, request):
     granted = checked_permissions(app.get('permissions'))
     found = api(executor, 'GET', '/app/installations', bearer, query={'per_page': 100}, kind=list)
     matches = [item for item in found if isinstance(item, dict) and isinstance(item.get('account'), dict)
-               and (not account or str(item['account'].get('login', '')).lower() == account)]
+               and (not account or str(item['account'].get('login', '')).lower() == account)
+               and (installation is None or item.get('id') == installation)]
     if not matches:
         raise ControlError('Install the App on your GitHub account first')
     if len(matches) > 1:
@@ -241,6 +262,133 @@ def connect(executor, actor, request):
     except ControlError:
         pass  # Recorded on the connection; Settings shows it and Refresh now retries.
     return {'account': login}
+
+
+# One-click setup -------------------------------------------------------------------------------------------------
+
+def digest(state):
+    return hashlib.sha256(state.encode()).hexdigest()
+
+
+def saved(db, key):
+    row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def store(db, key, value):
+    db.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)', (key, json.dumps(value)))
+
+
+def fresh(entry):
+    return bool(entry) and now() - int(entry.get('created', 0)) < MANIFEST_LIFETIME
+
+
+def claim(db, key, state, actor=None):
+    """Use a saved state once: it must match, be under an hour old and, when actor is given, belong to that operator."""
+    entry = saved(db, key)
+    ok = (isinstance(state, str) and STATE.fullmatch(state) and fresh(entry)
+          and hmac.compare_digest(entry.get('state', ''), digest(state)) and (actor is None or entry.get('actor') == actor))
+    return entry if ok else None
+
+
+def manifest(origin, name):
+    return {'name': name, 'url': origin, 'description': 'Lets Vlyntro Deploy list your repositories and read their release '
+            'workflows and builds. Read-only.', 'public': False,
+            'hook_attributes': {'url': origin + '/', 'active': False}, 'redirect_url': origin + '/github/created',
+            'setup_url': origin + '/github/installed', 'setup_on_update': False, 'request_oauth_on_install': False,
+            'default_permissions': dict(PERMISSIONS), 'default_events': []}
+
+
+def manifest_start(executor, actor, request):
+    """The App manifest and the GitHub address the operator's browser posts it to. Nothing is created yet."""
+    origin = applications.text(request, 'origin', 300, True).rstrip('/')
+    name = applications.text(request, 'name', 34).strip() or 'Vlyntro Deploy'
+    if not ORIGIN.fullmatch(origin):
+        raise ControlError('The dashboard’s public address is not configured')
+    if not APP_NAME.fullmatch(name):
+        raise ControlError('Use 2 to 34 letters, digits, spaces, dots, dashes or brackets for the App name')
+    if connection(executor):
+        raise ControlError('GitHub is already connected. Disconnect it before connecting another App.')
+    state = secrets.token_urlsafe(32)
+    with executor.store.connection(write=True) as db:
+        if fresh(saved(db, PENDING)):
+            raise ControlError('An App was already created on GitHub. Install it, or start over below.')
+        store(db, STARTED, {'state': digest(state), 'actor': actor, 'created': now()})
+    return {'url': 'https://github.com/settings/apps/new?state=' + state, 'manifest': json.dumps(manifest(origin, name)),
+            'name': name}
+
+
+def manifest_created(executor, actor, request):
+    """GitHub sent the browser back with a one-time code: exchange it for the App's ID and private key."""
+    code, state = str(request.get('code', '')), str(request.get('state', ''))
+    with executor.store.connection(write=True) as db:
+        started = claim(db, STARTED, state, actor)
+        db.execute('DELETE FROM settings WHERE key=?', (STARTED,))
+    if not started:
+        raise ControlError('This GitHub sign-up link has expired or was started by someone else. Start again in Settings.')
+    if not CODE.fullmatch(code):
+        raise ControlError('GitHub did not send a usable code. Start again in Settings.')
+    app = api(executor, 'POST', f'/app-manifests/{code}/conversions', '', ok=(201,))
+    app_id, slug, owner = app.get('id'), app.get('slug'), app.get('owner')
+    login = owner.get('login') if isinstance(owner, dict) else None
+    if (type(app_id) is not int or not APP_ID.fullmatch(str(app_id)) or not isinstance(slug, str) or not SLUG.fullmatch(slug)
+            or not isinstance(login, str) or not applications.OWNER.fullmatch(login)):
+        raise ControlError('GitHub returned an unreadable App')
+    checked_permissions(app.get('permissions'))
+    key = private_key(app.get('pem'))
+    # The client secret and webhook secret GitHub also returns are not needed and are never stored.
+    install_state = secrets.token_urlsafe(32)
+    name = str(app.get('name') or slug)[:100]
+    with executor.store.connection(write=True) as db:
+        store(db, PENDING, {'app_id': app_id, 'slug': slug, 'name': name, 'account': login, 'actor': actor, 'created': now(),
+                            'state': digest(install_state), 'secret': applications.seal(executor, *PENDING_SEAL, key)})
+        audit(executor, db, actor, login, 'app created', f'App {app_id} ({slug}) created on GitHub; waiting for its installation')
+    return {'url': f'https://github.com/apps/{slug}/installations/new?state={install_state}', 'slug': slug}
+
+
+def finish(executor, actor, state=None, installation=None):
+    with executor.store.connection() as db:
+        pending = claim(db, PENDING, state) if state is not None else saved(db, PENDING)
+    if not pending or not fresh(pending):
+        raise ControlError('This GitHub installation link has expired. Start again in Settings.' if state is not None
+                           else 'There is no App waiting to be connected')
+    key = applications.unseal(executor, *PENDING_SEAL, pending['secret'])
+    result = attach(executor, actor, str(pending['app_id']), key, pending['account'].lower(), installation)
+    with executor.store.connection(write=True) as db:
+        db.execute('DELETE FROM settings WHERE key IN (?,?)', (PENDING, STARTED))
+    return result
+
+
+def manifest_installed(executor, actor, request):
+    """GitHub sent the browser back after the installation."""
+    raw = str(request.get('installation', ''))
+    if not raw.isdigit() or not 0 < len(raw) <= 12:
+        raise ControlError('GitHub did not name the installation. Select Finish connecting in Settings.')
+    return finish(executor, actor, str(request.get('state', '')), int(raw))
+
+
+def manifest_finish(executor, actor, request):
+    """For when GitHub's setup redirect did not arrive: connect the waiting App to its installation."""
+    return finish(executor, actor)
+
+
+def manifest_cancel(executor, actor, request):
+    with executor.store.connection(write=True) as db:
+        pending = saved(db, PENDING)
+        db.execute('DELETE FROM settings WHERE key IN (?,?)', (PENDING, STARTED))
+        if pending:
+            audit(executor, db, actor, pending.get('account', ''), 'app discarded',
+                  f'Sealed key of App {pending.get("app_id")} deleted. Delete the App on GitHub too.')
+    return {}
+
+
+def public_pending(executor, operator):
+    with executor.store.connection() as db:
+        pending = saved(db, PENDING)
+    if not pending or not fresh(pending):
+        return None
+    return {'name': pending['name'], 'slug': pending['slug'], 'account': pending['account'], 'created': pending['created'],
+            'actor': pending['actor'] if operator else ''}
 
 
 def disconnect(executor, actor, request):
@@ -795,7 +943,8 @@ def github_view(executor, actor, operator, request):
                          'branch': json.loads(approval['policy'])['branch'], 'pushed': 0, 'present': 0, 'state': 'removed',
                          'scan': {}})
     key = ai_key(executor)
-    return {'connection': public_connection(connection(executor), operator), 'repositories': rows,
+    return {'connection': public_connection(connection(executor), operator), 'pending': public_pending(executor, operator),
+            'repositories': rows,
             'runners': runners(), 'prefixes': image_prefixes(), 'every': SYNC_EVERY,
             'ai': {'created': key['created'], 'actor': key['actor'] if operator else ''} if key else None,
             'model': release_kit.MODEL}
@@ -877,5 +1026,7 @@ def install(executor, state_dir):
     executor.operator_routes.update({'github-connect': connect, 'github-disconnect': disconnect, 'github-refresh': refresh,
                                      'github-inspect': inspect, 'github-approve': approve, 'github-revoke': revoke,
                                      'github-scan': scan_now, 'github-suggest': suggest, 'github-ai-key': save_ai_key,
-                                     'github-ai-remove': remove_ai_key})
+                                     'github-ai-remove': remove_ai_key, 'github-manifest-start': manifest_start,
+                                     'github-manifest-created': manifest_created, 'github-manifest-installed': manifest_installed,
+                                     'github-manifest-finish': manifest_finish, 'github-manifest-cancel': manifest_cancel})
     executor.ticks.append(tick)

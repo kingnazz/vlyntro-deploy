@@ -3,8 +3,8 @@
 For the operator (Codex on the Mac Studio) who deploys with the existing pinned SSH identity. This repository never
 holds or transfers private keys, and nothing below weakens Cloudflare Access, the agent policy or SSH hardening.
 
-**December 9, 2026, 04:51 UTC: production runs `phase-5.19`** (commit `c72c6dc`, Phase 8), with `phase-5.17` as
-the rollback target. See [Release record: phase-5.19](#release-record-phase-519) at the end of this file. The sections
+**December 10, 2026, 06:20 UTC: production runs `phase-5.21`** (commit `c93b290`), with `phase-5.19` as the
+rollback target. See [Release record: phase-5.21](#release-record-phase-521) at the end of this file. The sections
 below are kept as the Phase 6 procedure; the December 4 note that follows is historical.
 
 **Phase 7 (production releases of repository applications)** is released in `phase-5.17` but switched off: no
@@ -342,4 +342,28 @@ section, `restore-offsite` allowed, and a backup repository for the application.
 `instances.py`, `agent.py` and `runtime.py` reach a server only when its agent is updated, which is a separate,
 owner-approved step. Stateful applications have not yet run on a real production agent; that needs a disposable-server
 rehearsal first.
+
+## Release record: phase-5.21
+
+Promoted December 10, 2026 at 06:20 UTC on the owner's instruction, after the gates below. Operator and viewer
+acceptance passed within the 15-minute window.
+
+| Item | Value |
+| --- | --- |
+| Merged | [#26](https://github.com/kingnazz/vlyntro-deploy/pull/26) (restic waits for locks, and the phase-5.19 record) as `ebab46f`, then [#25](https://github.com/kingnazz/vlyntro-deploy/pull/25) (Node.js server profile: Express, Fastify, Hono, Koa) as `c93b290`, each at the head its Verify had passed. |
+| Verify on `main` | [Run 48471941115](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48471941115) on `c93b290`: all four jobs green on the first attempt, including backup and disaster recovery acceptance. |
+| Release | [Run 48471941119](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48471941119) on `c93b290`, version `phase-5.21`. |
+| `vlyntro-deploy` | `ghcr.io/kingnazz/vlyntro-deploy@sha256:12b00eae40974633eab8315613b26fdbba14302648102b7cf597f5c1ed487761`, checked on the target for OCI revision `c93b290`, `linux/amd64` and version `phase-5.21`. |
+| `vlyntro-backup-server` | `ghcr.io/kingnazz/vlyntro-backup-server@sha256:b39e20805fe861916801d524097f0c2dc5b8d5cb09d031c22986f45ef3902d55` (published; the backup server on TITAN was not changed). |
+| Node.js reference | [Run 48471941081](https://github.com/kingnazz/vlyntro-deploy/actions/runs/48471941081) built and published `ghcr.io/kingnazz/vlyntro-deploy-node-reference` on the Mac Studio runner for the first time. It has not been reviewed, staged or promoted: an administrator must first approve `reference-node.yml` and allow that image prefix. |
+| Schema and Compose | No schema change and no Compose file change since `c72c6dc`. |
+| Off-host backup | Fresh controller recovery point `222d3a2f` on the TITAN repository, taken by the owner with **Back up Deploy now** before staging. |
+| Staging | `stage.sh restore` passed journal chain (464 entries) and identity. `stage.sh check` passed `runs_candidate`, `observe_only`, `clean_start`, `anonymous_refused` and `production_unchanged`, with no errors in the staging logs. |
+| Rollback rehearsal | `stage.sh rollback` with the exact `phase-5.19` image passed controller start, journal and identity, anonymous refusal and unchanged production. The staging copy was destroyed. |
+| Promotion | The `phase-5.17` pair was moved to `phase6-rollback.phase-5.17-20261210`, then `switch.sh check` and `switch.sh promote`. Only the four Deploy services changed in the probe diff; the tunnel and every application container were identical. Public `302` to Cloudflare Access, CRM health `ok`, all four servers reporting within seconds, and no errors in the Deploy logs. |
+| Live rollback target | `phase-5.19`, commit `c72c6dca67cd635b075e33dfe59561bd7c18e375`, `ghcr.io/kingnazz/vlyntro-deploy@sha256:ef8dea781dfacd1c6b5a4b2647b9ac1077fbbff24a2e7e8add5232d7e553a2a3`. Saved pair at `/etc/vlyntro-deploy/phase5/phase6-rollback`; `/root/stage.env.phase-5.19-20261210` keeps the previous staging settings. |
+
+The lock wait from #26 is live on the controller, for its maintenance, self-backup and secondary copies. Its agent half,
+and the agent-side Phase 8 checks, reach a server only when that server's agent is updated, which is still a separate,
+owner-approved step.
 

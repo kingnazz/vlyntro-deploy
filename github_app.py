@@ -35,7 +35,7 @@ import repositories
 from control import ControlError
 
 APP_ID = re.compile(r'[1-9][0-9]{0,11}')
-TOKEN = re.compile(r'[A-Za-z0-9_]{20,255}')
+TOKEN = applications.GITHUB_TOKEN
 RUNNER = re.compile(r'[A-Za-z0-9._-]{1,100}')
 PREFIX = re.compile(r'[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/(?:[a-z0-9][a-z0-9._-]*/)*')
 PERMISSION = re.compile(r'[a-z_]{1,60}')
@@ -55,6 +55,9 @@ AI_KEY = re.compile(r'sk-ant-[A-Za-z0-9_-]{20,300}')
 SCAN_PER_SYNC = 5
 # One-click setup (GitHub's App manifest flow). GitHub's conversion code lasts an hour; so do Deploy's states.
 MANIFEST_LIFETIME = 3600
+# A created App waits this long to be installed: its key is sealed like a connected one, and starting over would
+# leave an orphan App on GitHub.
+PENDING_LIFETIME = 7 * 86400
 APP_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._()-]{1,33}')
 CODE = re.compile(r'[A-Za-z0-9_-]{8,200}')
 SLUG = re.compile(r'[a-z0-9][a-z0-9-]{0,99}')
@@ -279,14 +282,14 @@ def store(db, key, value):
     db.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)', (key, json.dumps(value)))
 
 
-def fresh(entry):
-    return bool(entry) and now() - int(entry.get('created', 0)) < MANIFEST_LIFETIME
+def fresh(entry, lifetime=MANIFEST_LIFETIME):
+    return bool(entry) and now() - int(entry.get('created', 0)) < lifetime
 
 
 def claim(db, key, state, actor=None):
-    """Use a saved state once: it must match, be under an hour old and, when actor is given, belong to that operator."""
+    """Use a saved state once: it must match, be fresh and, when actor is given, belong to that operator."""
     entry = saved(db, key)
-    ok = (isinstance(state, str) and STATE.fullmatch(state) and fresh(entry)
+    ok = (isinstance(state, str) and STATE.fullmatch(state) and fresh(entry, PENDING_LIFETIME if key == PENDING else MANIFEST_LIFETIME)
           and hmac.compare_digest(entry.get('state', ''), digest(state)) and (actor is None or entry.get('actor') == actor))
     return entry if ok else None
 
@@ -311,7 +314,7 @@ def manifest_start(executor, actor, request):
         raise ControlError('GitHub is already connected. Disconnect it before connecting another App.')
     state = secrets.token_urlsafe(32)
     with executor.store.connection(write=True) as db:
-        if fresh(saved(db, PENDING)):
+        if fresh(saved(db, PENDING), PENDING_LIFETIME):
             raise ControlError('An App was already created on GitHub. Install it, or start over below.')
         store(db, STARTED, {'state': digest(state), 'actor': actor, 'created': now()})
     return {'url': 'https://github.com/settings/apps/new?state=' + state, 'manifest': json.dumps(manifest(origin, name)),
@@ -349,7 +352,7 @@ def manifest_created(executor, actor, request):
 def finish(executor, actor, state=None, installation=None):
     with executor.store.connection() as db:
         pending = claim(db, PENDING, state) if state is not None else saved(db, PENDING)
-    if not pending or not fresh(pending):
+    if not pending or not fresh(pending, PENDING_LIFETIME):
         raise ControlError('This GitHub installation link has expired. Start again in Settings.' if state is not None
                            else 'There is no App waiting to be connected')
     key = applications.unseal(executor, *PENDING_SEAL, pending['secret'])
@@ -385,7 +388,7 @@ def manifest_cancel(executor, actor, request):
 def public_pending(executor, operator):
     with executor.store.connection() as db:
         pending = saved(db, PENDING)
-    if not pending or not fresh(pending):
+    if not pending or not fresh(pending, PENDING_LIFETIME):
         return None
     return {'name': pending['name'], 'slug': pending['slug'], 'account': pending['account'], 'created': pending['created'],
             'actor': pending['actor'] if operator else ''}

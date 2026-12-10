@@ -94,7 +94,8 @@ class FakeGitHub:
             if path == f'/app/installations/{INSTALLATION}/access_tokens' and method == 'POST':
                 if body != {'permissions': github_app.PERMISSIONS}:
                     return 422, {}
-                self.tokens.append(f'ghs_{len(self.tokens):036d}')
+                # The format GitHub issues now: long, with dots and dashes.
+                self.tokens.append(f'ghs_{len(self.tokens):036d}.' + 'eyJhbGciOiJSUzI1NiJ9-' * 16 + 'x_y')
                 return 201, {'token': self.tokens[-1], 'expires_at': '2026-12-08T00:00:00Z'}
             return 404, {}
         if token not in self.tokens and token != GITHUB_TOKEN:
@@ -304,7 +305,10 @@ class GitHubTests(Base):
             self.h.request('github-manifest-finish')
         self.assertIsNotNone(self.h.request('github')['pending'])
         self.github.installations = [{'id': INSTALLATION, 'account': {'login': 'kingnazz', 'id': 9}, 'repository_selection': 'all'}]
-        later = github_app.now() + github_app.MANIFEST_LIFETIME + 1
+        hour_later = github_app.now() + github_app.MANIFEST_LIFETIME + 1
+        with patch('github_app.now', lambda: hour_later):
+            self.assertIsNotNone(self.h.request('github')['pending'])  # Waiting to be installed outlasts GitHub's code.
+        later = github_app.now() + github_app.PENDING_LIFETIME + 1
         with patch('github_app.now', lambda: later):
             self.assertIsNone(self.h.request('github')['pending'])
             with self.assertRaisesRegex(ControlError, 'no App waiting'):

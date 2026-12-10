@@ -43,6 +43,9 @@ ZONE = re.compile(r'(?=.{3,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-
 SECRET_NAME = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 HEALTH_ATTEMPTS = 30
 GITHUB = 'https://api.github.com'
+# GitHub tokens: classic (ghp_…, 40 characters) and the longer installation tokens GitHub issues since late 2026
+# (ghs_…, several hundred characters with dots and dashes). Nothing that could break an HTTP header.
+GITHUB_TOKEN = re.compile(r'[A-Za-z0-9_.-]{20,2048}')
 CLOUDFLARE = 'https://api.cloudflare.com/client/v4'
 ACTIVE = ('provisioning', 'waiting for server', 'active', 'staged', 'suspended', 'archived')
 
@@ -154,7 +157,7 @@ def connect_source(executor, actor, request):
         raise ControlError('Use a branch or tag name and a .json path inside the repository')
     token = request.get('token') if isinstance(request.get('token'), str) else ''
     token = token.strip()
-    if token and not re.fullmatch(r'[A-Za-z0-9_]{20,255}', token):
+    if token and not GITHUB_TOKEN.fullmatch(token):
         raise ControlError('Paste the GitHub token exactly as GitHub shows it, or leave it empty for a public repository')
     row = {'owner': owner, 'repo': repo, 'ref': ref, 'path': path}
     sha, manifest = github_manifest(executor, row, token)
@@ -311,12 +314,12 @@ def review_repository(executor, actor, request):
     owner, repo = text(request, 'owner', 39, True), text(request, 'repo', 100, True)
     branch = text(request, 'branch', 100, True)
     root = text(request, 'root', 160)
-    token = text(request, 'token', 255)
+    token = text(request, 'token', 2048)
     if not OWNER.fullmatch(owner) or not REPO.fullmatch(repo) or repo in ('.', '..'):
         raise ControlError('Enter the GitHub owner and repository name')
     if not REF.fullmatch(branch) or '..' in branch or not repositories.ROOT.fullmatch(root):
         raise ControlError('Enter a branch and a relative application directory')
-    if token and not re.fullmatch(r'[A-Za-z0-9_]{20,255}', token):
+    if token and not GITHUB_TOKEN.fullmatch(token):
         raise ControlError('Paste a read-only GitHub token for the selected repository')
     repository = f'{owner}/{repo}'.lower()
     trusted = trusted_policy(executor, repository)

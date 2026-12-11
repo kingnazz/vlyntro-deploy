@@ -13,7 +13,7 @@ KIND_WORDS = {'production': 'Production', 'demo': 'Demo', 'development': 'Develo
 STEP_LABELS = {'provision': 'Install', 'dns': 'Domain', 'https': 'HTTPS and health', 'backups': 'Backups', 'run': 'Run'}
 HISTORY_WORDS = {'deploy': 'Deployed', 'update': 'Updated', 'rollback': 'Rolled back', 'configure': 'Settings changed',
                  'archive': 'Archived', 'unarchive': 'Unarchived', 'health': 'Health check', 'pause': 'Paused', 'resume': 'Resumed',
-                 'go-live': 'Went live'}
+                 'go-live': 'Went live', 'delete': 'Deleted'}
 STEP_TONES = {'done': 'done', 'running': 'in progress', 'pending': 'pending', 'failed': 'failed', 'skipped': 'skipped'}
 
 
@@ -331,6 +331,22 @@ def steps_list(deployment):
     return f'<ol class="deploy-steps">{items}</ol>'
 
 
+def delete_section(data, token):
+    """Delete for good, typed. Production also needs a backup from the last 24 hours, checked by the controller."""
+    app = data['app']
+    if app['status'] in ('deleted', 'retired', 'replaced'):
+        return ''
+    if not data.get('deletable'):
+        return ('<details><summary>Delete</summary><p class="muted">This server’s agent policy does not allow deleting '
+                'applications. Add <code>teardown</code> to its package actions on the server, or archive the application.</p></details>')
+    backup = (' Production needs a backup from the last 24 hours first.' if app['kind'] == 'production' else '')
+    return ('<details><summary>Delete</summary><p>Removes the application from its server for good: containers, database and '
+            'file volumes, its route and its files. Backups are kept and expire under their usual retention, so it can still be '
+            f'restored. DNS records Deploy created stay until you remove them in Cloudflare.{backup}</p>'
+            + form('app-delete', token, {'instance': app['id']}, phrase_field(f'DELETE {app["project"]}', 'delete')
+                   + button('Delete application', 'danger'), '/applications', 'stack') + '</details>')
+
+
 def app_page(data, token, operator, tab=None):
     """One application. tab picks Overview, Metrics, Settings or Activity; None shows every section."""
     app = data['app']
@@ -360,6 +376,9 @@ def app_page(data, token, operator, tab=None):
     if operator and app['status'] in ('active', 'staged', 'suspended', 'archived'):
         launch = go_live(data, token, back)
         controls = management(data, token, f'{base}/settings' if tab else back)
+    elif operator and app['status'] in ('failed', 'waiting for server'):
+        # A deployment that never came up: nothing to manage, but it can still be cleaned up.
+        controls = f'<section class="band"><h2>Manage</h2>{delete_section(data, token)}</section>'
     if tab == 'settings' and not controls:
         controls = empty('Nothing to change here', 'Operators can change settings, versions and the application’s state.')
     history = ''.join(f'<tr><td>{esc(when(item["created"]))}</td><th scope="row">{esc(HISTORY_WORDS.get(item["kind"], item["kind"]))}</th>'
@@ -479,8 +498,9 @@ def management(data, token, back):
         archive = ('<details><summary>Archive</summary><p>Stops the application and shows a paused notice. Data, volumes and backups are kept; '
                    'unarchive to bring it back.</p>' + form('app-archive', token, instance, phrase_field(f'ARCHIVE {app["project"]}', 'archive')
                                                              + button('Archive', 'secondary'), back, 'stack') + '</details>')
+    delete = delete_section(data, token)
     blocks.append(data_section(data, token, back))
-    blocks.append(f'<section class="band"><h2>Manage</h2><div class="actions">{"".join(actions)}</div>{clone}{archive}</section>')
+    blocks.append(f'<section class="band"><h2>Manage</h2><div class="actions">{"".join(actions)}</div>{clone}{archive}{delete}</section>')
     return ''.join(blocks)
 
 

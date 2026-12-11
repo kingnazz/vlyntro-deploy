@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+import pages_infra
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -133,7 +135,22 @@ class FleetTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlError, 'Rejected'):
             agent.poll()
         self.assertEqual(self.h.request('fleet')['servers'][0]['presence'], 'revoked')
+        # An application still recorded on the server blocks removal until it is deleted.
+        with self.h.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO instances (id, customer, server, project, kind, template, version, status, created, updated) "
+                       "VALUES ('i1', '', 'vlyntro-dev', 'dev-left', 'development', 't', '1', 'archived', 0, 0)")
+        revoked = {'host': 'vlyntro-dev', 'status': 'revoked'}
+        page = pages_infra.server_removal(revoked, [{'project': 'dev-left', 'status': 'archived'}], 'csrf', '/servers/vlyntro-dev/settings')
+        self.assertIn('Delete these applications first', page)
+        self.assertNotIn('remove-server', page)
+        self.assertIn('value="remove-server"', pages_infra.server_removal(revoked, [], 'csrf', '/'))
+        self.assertIn('value="revoke"', pages_infra.server_removal({**revoked, 'status': 'enrolled'}, [], 'csrf', '/'))
+        with self.assertRaisesRegex(ControlError, 'Delete or move its applications first: dev-left'):
+            self.h.request('review', server='controller', project='vlyntro-dev', action='remove-server')
+        with self.h.executor.store.connection(write=True) as db:
+            db.execute("UPDATE instances SET status='deleted' WHERE id='i1'")
         draft = self.h.request('review', server='controller', project='vlyntro-dev', action='remove-server')
+        self.assertEqual('REMOVE-SERVER vlyntro-dev@controller', draft['phrase'])
         self.h.request('confirm', id=draft['id'], confirmation=draft['phrase'])
         self.h.executor.run_job()
         self.assertEqual(self.h.request('fleet')['servers'], [])

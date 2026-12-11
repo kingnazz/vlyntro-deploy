@@ -190,6 +190,12 @@ def registry_check(kind):
             raise ControlError('Server is already revoked')
         if kind == 'remove' and row['status'] == 'enrolled':
             raise ControlError('Revoke the server before removing it')
+        if kind == 'remove':
+            with executor.store.connection() as db:
+                left = [item['project'] for item in db.execute(
+                    "SELECT project FROM instances WHERE server=? AND status NOT IN ('deleted', 'retired', 'replaced')", (project,))]
+            if left:
+                raise ControlError('Delete or move its applications first: ' + ', '.join(left[:5]))
     return check
 
 

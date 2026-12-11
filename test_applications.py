@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import applications
 import backups
+import pages_apps
 import testkit
 from control import ControlError
 from test_lifecycle import add_host
@@ -374,6 +375,41 @@ class ManagementTests(Base):
         self.h.request('app-unarchive', instance=self.id)
         self.drain()
         self.assertEqual('staged', self.h.request('app', instance=self.id)['app']['status'])
+
+    def test_delete_is_typed_needs_production_archived_and_keeps_backups(self):
+        with self.assertRaisesRegex(ControlError, 'Take a backup first: production is deleted only'):
+            self.h.request('app-delete', instance=self.id, confirmation='DELETE crm-northwind')
+        with self.h.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backups (id, server, project, created, status) VALUES ('b1', 'vlyntro-core-01', 'crm-northwind', ?, "
+                       "'succeeded')", (int(time.time()),))
+        self.h.request('app-archive', instance=self.id, confirmation='ARCHIVE crm-northwind')
+        self.drain()
+        # The server's own policy decides: without teardown in its package actions, deleting is refused.
+        self.assertFalse(self.h.request('app', instance=self.id)['deletable'])
+        with self.assertRaisesRegex(ControlError, 'does not allow deleting'):
+            self.h.request('app-delete', instance=self.id, confirmation='DELETE crm-northwind')
+        self.report('crm-northwind', ('dns-check', 'health-check', 'configure', 'upgrade', 'suspend', 'resume', 'go-live', 'logs', 'teardown'))
+        self.host.actions['teardown'] = self.fake('teardown')
+        self.assertTrue(self.h.request('app', instance=self.id)['deletable'])
+        page = pages_apps.app_page(self.h.request('app', instance=self.id), 'csrf', True)
+        self.assertIn('action="/control/app-delete"', page)
+        self.assertIn('DELETE crm-northwind', page)
+        self.assertFalse(self.h.request('app', auth=testkit.VIEW, instance=self.id)['deletable'])
+        with self.assertRaisesRegex(ControlError, 'Operator role'):
+            self.h.request('app-delete', auth=testkit.VIEW, instance=self.id, confirmation='DELETE crm-northwind')
+        with self.assertRaisesRegex(ControlError, 'Type DELETE crm-northwind'):
+            self.h.request('app-delete', instance=self.id, confirmation='DELETE')
+        self.h.request('app-delete', instance=self.id, confirmation='DELETE crm-northwind')
+        self.drain()
+        teardown = [command for action, command in self.calls if action == 'teardown'][-1]
+        self.assertEqual('DELETE crm-northwind', teardown['args']['confirm'])  # The agent's own confirmation.
+        self.assertEqual('deleted', self.h.request('app', instance=self.id)['app']['status'])
+        self.assertEqual(('delete', 'succeeded'), self.history()[0])
+        self.assertNotIn(self.id, [app['id'] for app in self.h.request('apps')['apps']])
+        with self.h.executor.store.connection() as db:
+            self.assertEqual(1, db.execute("SELECT count(*) FROM backups WHERE project='crm-northwind'").fetchone()[0])
+        with self.assertRaisesRegex(ControlError, 'already deleted'):
+            self.h.request('app-delete', instance=self.id, confirmation='DELETE crm-northwind')
 
     def test_clone_restores_on_the_same_server_and_keeps_the_sources_backups(self):
         with self.assertRaisesRegex(ControlError, 'Back this application up first'):

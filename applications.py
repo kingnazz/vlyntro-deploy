@@ -1005,6 +1005,8 @@ def finished(db, job, status, result):
         db.execute('UPDATE instances SET spec=? WHERE id=?', (json.dumps(spec), row['instance']))
     if row['kind'] == 'go-live' and status == 'succeeded':
         db.execute("UPDATE instances SET status='active', updated=? WHERE id=?", (now(), row['instance']))
+    if row['kind'] == 'delete' and status == 'succeeded':
+        db.execute("UPDATE instances SET status='deleted', updated=? WHERE id=?", (now(), row['instance']))
     if row['kind'] in ('archive', 'unarchive') and status == 'succeeded':
         target = 'archived' if row['kind'] == 'archive' else json.loads(
             db.execute('SELECT spec FROM instances WHERE id=?', (row['instance'],)).fetchone()['spec']).get('before_archive', 'active')
@@ -1072,6 +1074,38 @@ def archive(executor, actor, request):
         db.execute('UPDATE instances SET spec=? WHERE id=?', (json.dumps(spec), row['id']))
         history(db, row['id'], 'archive', actor, 'Archived; data kept', job)
     return {'job': job}
+
+
+GONE = ('deleted', 'retired', 'replaced')
+
+
+def delete_app(executor, actor, request):
+    """Remove an application from its server for good: containers, volumes, network, route and files. Typed.
+
+    Backups stay and expire under their retention, so a deleted application can still be restored elsewhere. Production
+    needs a recovery point from the last 24 hours, as archiving does. The server's own policy must allow teardown: that
+    is the server owner's local approval, not something the controller can grant."""
+    row = lifecycle.instance_row(executor, text(request, 'instance', 16, True))
+    if row['status'] in GONE:
+        raise ControlError(f'This application is already {row["status"]}')
+    if row['kind'] == 'production':
+        points = backups.recovery_points(executor, row['server'], row['project'])
+        if not points or points[0]['created'] < now() - 86400:
+            raise ControlError('Take a backup first: production is deleted only with a recovery point from the last 24 hours')
+    if str(request.get('confirmation', '')).strip() != f'DELETE {row["project"]}':
+        raise ControlError(f'Type DELETE {row["project"]} to delete')
+    try:
+        executor.permitted(row['project'], 'teardown', row['server'])
+    except ControlError:
+        raise ControlError('This server’s agent policy does not allow deleting applications. Add teardown to its package '
+                           'actions on the server, or archive the application instead.') from None
+    job = secrets.token_hex(16)
+    if executor.store.enqueue(actor, row['server'], row['project'], 'teardown', {}, 'Deleting', job) is None:
+        raise ControlError('Another job is active for this application')
+    with executor.store.connection(write=True) as db:
+        db.execute('UPDATE instances SET job=?, updated=? WHERE id=?', (job, now(), row['id']))
+        history(db, row['id'], 'delete', actor, 'Deleted: containers, volumes, route and files removed; backups kept', job)
+    return {'job': job, 'instance': row['id']}
 
 
 def unarchive(executor, actor, request):
@@ -1225,6 +1259,7 @@ def app_view(executor, actor, operator, request):
             'data': appspec.summary(manifest) if repository else {},
             'framework': repositories.FRAMEWORKS.get((repository or {}).get('framework', 'nextjs'), {}).get('label', '') if repository else '',
             'domains': domains, 'credential_available': credential,
+            'deletable': operator and row['status'] not in GONE and 'teardown' in executor.remote_actions(row['server'], row['project']),
             'server_label': next((item['label'] for item in executor.fleet.servers() if item['host'] == row['server']), row['server']),
             'backups': {'points': len(points), 'latest': points[0]['created'] if points else 0,
                         'every': policy['every'] if policy else 0}, 'clones': clones}
@@ -1235,7 +1270,7 @@ def install(executor, state_dir):
     executor.operator_routes.update({
         'source-connect': connect_source, 'source-refresh': refresh_source, 'zone-connect': connect_zone, 'app-deploy': deploy,
         'app-secrets': set_secrets, 'app-update': lambda executor, actor, request: update(executor, actor, request),
-        'app-rollback': rollback, 'app-db-rotate': rotate_database, 'app-clone': clone, 'app-archive': archive, 'app-unarchive': unarchive, 'app-health': check_health,
+        'app-rollback': rollback, 'app-db-rotate': rotate_database, 'app-clone': clone, 'app-archive': archive, 'app-unarchive': unarchive, 'app-delete': delete_app, 'app-health': check_health,
         'app-go-live': go_live, 'repository-review': review_repository, 'repository-deploy': deploy_repository,
         'repository-update': update_repository})
     for action in ('configure', 'upgrade'):

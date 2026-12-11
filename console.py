@@ -84,6 +84,7 @@ FORMS = {
     'app-clone': ({'instance', 'slug', 'domain'}, set(), 4096),
     'app-archive': ({'instance', 'confirmation'}, set(), 4096),
     'app-unarchive': ({'instance'}, set(), 4096),
+    'app-delete': ({'instance', 'confirmation'}, set(), 4096),
     'app-health': ({'instance'}, set(), 4096),
     'app-db-rotate': ({'instance', 'confirmation'}, set(), 4096),
     'app-go-live': ({'instance', 'confirmation'}, set(), 4096),
@@ -312,6 +313,9 @@ def _page(handler, path, query, values):
             item = next((entry for entry in infrastructure['servers'] if entry['host'] == parts[1]), None)
             manage = pages_infra.server_management(item, view(handler, 'customers'), view(handler, 'providers') if operator else {},
                                                    token, operator, f'/servers/{parts[1]}/settings')
+            if operator:
+                apps = [row for row in view(handler, 'apps').get('apps', []) if row['server'] == parts[1]]
+                manage += pages_infra.server_removal(detail['server'], apps, token, f'/servers/{parts[1]}/settings')
         trail = crumbs(('Servers', '/servers'), detail['server']['label'], f'/servers/{parts[1]}', pages.SERVER_TABS, tab)
         return (detail['server']['label'], '/servers', pages.server(detail, onboarding, token, operator, tab, manage),
                 waiting and tab == 'overview', trail)
@@ -412,6 +416,8 @@ def destination(route, fields, result):
         return f'/applications/{result["instance"]}?ok=updating'
     if route == 'app-clone':
         return f'/applications/{result["instance"]}?ok=deploying'
+    if route == 'app-delete':
+        return f'/applications/{fields["instance"]}?ok=deleting'
     if route.startswith('app-'):
         return f'/applications/{fields["instance"]}?ok=' + {'app-secrets': 'secrets', 'app-update': 'updating', 'app-rollback': 'updating',
                                                             'app-archive': 'archiving', 'app-unarchive': 'queued', 'app-health': 'queued', 'app-db-rotate': 'queued',

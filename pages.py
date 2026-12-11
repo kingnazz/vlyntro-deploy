@@ -62,6 +62,7 @@ OK_MESSAGES = {
     'secrets': 'Saved. The application restarts with the new values in a few seconds.',
     'updating': 'Started. A recovery point is taken first; the result appears under History.',
     'archiving': 'Archiving. The application stops and shows a paused notice; its data is kept.',
+    'deleting': 'Deleting. Containers, volumes, route and files are removed from the server; backups are kept.',
     'github': 'GitHub connected. Your repositories are listed under Applications → GitHub repositories.',
     'refreshed': 'Repository list refreshed.',
     'promoting': 'Promotion started. Each step appears below as it finishes; this page updates on its own.',
@@ -1394,7 +1395,9 @@ def confirm(draft, token):
         extra = f'<details open><summary>Change preview</summary><pre>{esc(preview["diff"])}</pre></details>'
     phrase = draft['phrase']
     descriptions = {'bootstrap': 'Connects once over SSH with the pinned host key, installs Docker, the agent, the proxy, firewall and SSH hardening, then removes the bootstrap key.',
-                    'revoke': 'Rejects this server’s agent key from now on.', 'resources': 'Applies the limits and recreates the listed services.'}
+                    'revoke': 'Rejects this server’s agent key from now on and cancels its pending commands. The machine keeps running.',
+                    'remove-server': 'Removes this revoked server from Deploy, with its metrics and command history. The audit log keeps the record.',
+                    'resources': 'Applies the limits and recreates the listed services.'}
     return f'''<section class="hero"><h1>Confirm: {esc(draft["action"])} {esc(draft["project"])}</h1>
       <p class="lede">{esc(descriptions.get(draft["action"], "Applies this action through the server’s agent."))}</p></section>
       <section class="panel">{extra}{form("confirm", token, {"id": draft["id"]}, phrase_field(phrase) + '<div class="actions">' + button("Confirm") + '<a class="button button-quiet" href="/">Cancel</a></div>', "/", "stack")}</section>'''

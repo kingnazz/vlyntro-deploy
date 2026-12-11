@@ -261,6 +261,28 @@ def server_management(item, customers, providers_data, token, operator, back=Non
       <details><summary>Edit</summary>{edit}</details>{link}<h3>Maintenance: {"on" if item["maintenance"] else "off"}</h3>{toggle}{power}</section>'''
 
 
+def server_removal(server, apps, token, back):
+    """Revoke, then remove from Deploy. Each step goes through the typed confirmation page."""
+    live = [app for app in apps if app['status'] not in ('deleted', 'retired', 'replaced')]
+    names = ', '.join(app['project'] for app in live[:5]) + ('…' if len(live) > 5 else '')
+    if server['status'] == 'enrolled':
+        warning = (f'<p><strong>Applications still run here:</strong> {esc(names)}. They keep running after you revoke, but '
+                   'Deploy can no longer manage, update or back them up. Delete or move them first.</p>' if live else '')
+        step = ('<p>Step 1 of 2. Revoking rejects this server’s agent key from now on and cancels its pending commands. '
+                'The server itself keeps running and nothing on it is deleted.</p>' + warning
+                + form('review', token, {'server': 'controller', 'project': server['host'], 'action': 'revoke'},
+                       button('Revoke this server', 'danger'), back))
+    else:
+        step = ('<p>Step 2 of 2. The agent is revoked. Removing deletes the server from Deploy with its metrics and command '
+                'history. The audit log keeps the record.</p>'
+                + (f'<p><strong>Delete these applications first:</strong> {esc(names)}.</p>' if live else
+                   form('review', token, {'server': 'controller', 'project': server['host'], 'action': 'remove-server'},
+                        button('Remove from Deploy', 'danger'), back)))
+    return (f'<section class="panel" id="remove"><h2>Remove this server</h2>{step}'
+            '<p class="muted">This does not delete the machine at your provider. Cancel or delete it there, or reuse it by '
+            'enrolling it again.</p></section>')
+
+
 # Settings: providers and spending -----------------------------------------------------------
 
 def provider_settings(providers_data, provisions_data, token, operator):

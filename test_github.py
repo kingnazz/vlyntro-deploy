@@ -1,4 +1,5 @@
 """Connect GitHub: the read-only App, the repository list, operator approval and its use by repository reviews."""
+import html
 import json
 import os
 import re
@@ -565,6 +566,22 @@ class GitHubTests(Base):
         self.assertIn('<strong>Node.js server</strong>', node_page)
         self.assertIn('name: vlyntro-node-release', node_page)
 
+        # The repository page links to GitHub's new-file page with each file filled in, byte for byte.
+        operator_view = {**self.h.request('github_repository', repository='5'), 'kit': self.h.request('github_workflow', repository='5')}
+        page = pages_apps.github_repository(operator_view, 'csrf', True)
+        links = [html.unescape(href) for href in re.findall(r'href="(https://github\.com/kingnazz/notes/new/main\?[^"]+)"', page)]
+        filled = {urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)['filename'][0]:
+                  urllib.parse.parse_qs(urllib.parse.urlsplit(link).query)['value'][0] for link in links}
+        self.assertEqual(text, filled[release_kit.WORKFLOW_PATH])
+        self.assertEqual(dict(release_kit.files('nextjs')), {path: value for path, value in filled.items() if path != release_kit.WORKFLOW_PATH})
+        self.assertTrue(all(len(link) <= pages_apps.GITHUB_LINK_LIMIT for link in links))
+        self.assertIn('Add the workflow on GitHub', page)
+        self.assertNotIn('Add the files on GitHub', pages_apps.github_repository(data, 'csrf', False))  # Viewers get no kit.
+        self.assertIsNone(pages_apps.github_new_file(NOTES, 'main', 'big.txt', 'x' * 7000))  # Too long for GitHub: copy instead.
+        # A runner listed for every repository is not this repository's builder: personal-account runners belong to one.
+        with patch.dict(os.environ, {'VLYNTRO_GITHUB_RUNNERS': RUNNERS}):
+            self.assertFalse(step(self.h.request('github_repository', repository='5'), 'Mac Studio runner on the administrator’s list')[0])
+
         # The agent commits the files; the release run succeeds; Check again sees it.
         self.github.files[NOTES][release_kit.WORKFLOW_PATH] = text.encode()
         self.github.files[NOTES]['vlyntro.json'] = json.dumps({'schema': 'vlyntro.app/v1',
@@ -597,6 +614,13 @@ class GitHubTests(Base):
         events = [row['detail'] for row in self.h.request('audit')['entries'] if row['event'] == 'approved' and row['project'] == NOTES]
         self.assertIn('unchanged Vlyntro template', events[0])
         self.assertTrue(self.h.request('github_repository', repository='5')['ready'])
+        # Approved: the page deploys straight to the review, the picker lists it first and nothing needs typing.
+        ready = pages_apps.github_repository(self.h.request('github_repository', repository='5'), 'csrf', True)
+        self.assertIn('action="/control/repository-review"', ready)
+        self.assertIn('name="repo" value="notes"', ready)
+        picker = pages_apps.repository_picker(self.h.request('github'), 'csrf')
+        self.assertRegex(picker, r'<optgroup label="Approved"><option value="5">kingnazz/notes · approved</option>')
+        self.assertIn('action="/applications/github/open"', picker)
 
         # One changed byte means a full review with the typed confirmation.
         self.github.files[NOTES][release_kit.WORKFLOW_PATH] = text.replace('--memory 256m', '--memory 2g').encode()
@@ -738,6 +762,17 @@ class GitHubConsoleTests(unittest.TestCase):
                     self.assertIn("default-src 'none'", headers['Content-Security-Policy'])
         self.assertIn('href="/applications/github"', self.fetch('/applications', test_console.VIEW)[1])
         self.assertEqual(404, self.fetch('/applications/github/424242')[0])
+        # Deploy from GitHub is a list to choose from once GitHub is connected; its GET form opens the repository's page.
+        status, body, headers = self.fetch('/applications/new?source=github')
+        self.assertEqual(200, status)
+        self.assertIn('<select id="pick-repository" name="repository" required>', body)
+        self.assertIn('A repository the GitHub App does not list', body)
+        self.assertIn("form-action 'self'", headers['Content-Security-Policy'])
+        for email in (test_console.OP, test_console.VIEW):
+            status, body, _ = self.fetch(f'/applications/github/open?repository={REPOSITORY_ID}', email)
+            self.assertEqual(200, status)
+            self.assertIn('kingnazz/vlyntro-deploy', body)
+        self.assertEqual(404, self.fetch('/applications/github/open?repository=nope')[0])
         status, _, headers = self.fetch('/control/github-inspect', data={'csrf': self.csrf(), 'back': f'/applications/github/{REPOSITORY_ID}',
                                                                         'repository': str(REPOSITORY_ID), 'branch': 'main'})
         self.assertEqual(303, status)

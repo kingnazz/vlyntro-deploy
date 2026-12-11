@@ -957,7 +957,9 @@ def checklist(repo, scan_data, approval, trusted, administered, connected, stagi
     """Every step from "listed" to "deployable", with what to do next. ``needed`` marks the steps a deployment needs."""
     supported = bool(scan_data.get('supported'))
     workflow = scan_data.get('workflow')
-    listed_runner = bool(runners_for(repo['name']))
+    # GitHub runners on a personal account belong to one repository, so only a runner listed for this repository
+    # counts. The generated workflow asks for exactly that runner.
+    listed_runner = any(item['repositories'] is not None for item in runners_for(repo['name']))
     run = scan_data.get('run') or {}
     approved = administered or bool(approval and approval['workflow_state'] == 'current')
     steps = [
@@ -971,7 +973,7 @@ def checklist(repo, scan_data, approval, trusted, administered, connected, stagi
         ('Mac Studio runner on the administrator’s list',
          administered or (trusted is not None and runner_allowed(repo['name'], trusted['runner'], trusted['label'])) or
          (trusted is None and listed_runner),
-         'Create it with provision-repository.py and add it to VLYNTRO_GITHUB_RUNNERS. See Release workflow.', True),
+         'This repository needs its own Mac Studio builder, set up once. See Release workflow.', True),
         ('Approved for deployment', approved,
          'The workflow changed since approval. Review the new version.' if approval and not approved else
          'An operator approves the release workflow below.', True),

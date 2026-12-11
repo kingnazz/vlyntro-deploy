@@ -24,6 +24,21 @@ With this change:
    The approval pins the same things the environment JSON pins today.
 4. After approval, **Deploy from GitHub** works for that repository exactly as it does now.
 
+### Deploying a repository, step by step
+
+1. **Applications → Deploy an application → Deploy from GitHub** lists your repositories in a dropdown: approved ones
+   first, then the ones to set up. Choose one and select **Continue**. A repository the App does not list can still be
+   typed in, under **A repository the GitHub App does not list**.
+2. A repository that is not set up shows **Add the files on GitHub**. Each link opens GitHub's new-file page with the
+   file already filled in (the release workflow, then the Dockerfile and other files the app needs if it lacks them).
+   Select **Commit changes** on GitHub. Deploy never writes to GitHub: the App stays read-only and you commit under your
+   own account. A file too long for a GitHub link (about 6 KB) is shown on **Release workflow** to copy instead.
+3. The first time, the repository also needs its own Mac Studio builder (see section 3). The page says so until an
+   administrator lists a runner for that repository.
+4. **Read the workflow**, then **Approve**. An unchanged generated workflow needs no typed confirmation.
+5. **Deploy** on the repository's page goes straight to the review. The application name is suggested from the
+   repository and the only staging server is preselected, so **Deploy to staging** is the last click.
+
 ## 1. The GitHub App
 
 ### One click (recommended)
@@ -116,6 +131,8 @@ Approval only pins what already exists. Each repository also needs:
    runner's name and label to `VLYNTRO_GITHUB_RUNNERS` (an administrator change in `fleet.env`). In an organization
    such as `Vlyntro`, a runner group limited to selected repositories and workflows can replace per-repository
    runners, but Deploy still pins one runner name per repository.
+   A runner in `VLYNTRO_GITHUB_RUNNERS` without `repositories` does not count as any repository's builder on its
+   page: list the repository in the runner's `repositories`.
 3. **Image access.** The workflow pushes to GHCR with its own `GITHUB_TOKEN`. If the package is private, the staging
    agent needs pull-only access, and its registry prefix must be allowed in the agent policy.
 4. **Branch protection** on the release branch, so only you can push the commits the trusted workflow builds.

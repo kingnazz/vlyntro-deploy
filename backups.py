@@ -375,6 +375,7 @@ def backup_finished(db, job, status, payload):
         db.execute('UPDATE backup_policies SET last_run=?, last_success=?, failures=0, detail=? WHERE server=? AND project=?',
                    (now(), now(), payload.get('detail', ''), server, project))
         later(lambda executor: notify.clear(executor.store, f'backup-failed:{server}/{project}'))
+        later(lambda executor: notify.clear(executor.store, f'overdue:{server}/{project}'))
         later(lambda executor: maintain_if_due(executor, server, project))
     else:
         detail = (db.execute('SELECT detail FROM jobs WHERE id=?', (job['id'],)).fetchone() or [''])[0]
@@ -776,19 +777,27 @@ def tick(executor):
     values, at = settings(executor), now()
     with executor.store.connection() as db:
         policies = [dict(row) for row in db.execute(
-            "SELECT p.* FROM backup_policies p JOIN backup_repositories r ON r.server=p.server AND r.project=p.project "
+            "SELECT p.*, r.created AS since FROM backup_policies p JOIN backup_repositories r ON r.server=p.server AND r.project=p.project "
             "WHERE p.enabled=1 AND r.status='active'")]
     for policy in policies:
         server, project = policy['server'], policy['project']
         if at - policy['last_run'] >= policy['every']:
+            # Whether or not it could be queued (another job may hold the project's slot), the overdue check below still runs.
             enqueue(executor, server, project, 'backup-offsite', {'kind': 'scheduled'}, 'Scheduled backup')
-            continue
-        points = recovery_points(executor, server, project)
-        if points and at - policy['last_verify'] >= policy['verify_every']:
-            enqueue(executor, server, project, 'restore-test', {'snapshot': points[0]['snapshot']}, 'Scheduled restore test')
-        if policy['last_success'] and at - policy['last_success'] > 2 * policy['every'] + 3600:
+        else:
+            points = recovery_points(executor, server, project)
+            if points and at - policy['last_verify'] >= policy['verify_every']:
+                key = f'restore-test-blocked:{server}/{project}'
+                if enqueue(executor, server, project, 'restore-test', {'snapshot': points[0]['snapshot']}, 'Scheduled restore test'):
+                    notify.clear(executor.store, key)
+                else:
+                    alert(executor, key, 'warning', f'Restore test of {project} could not be queued',
+                          'Another job is active or awaiting review for this project. Finish or cancel it so scheduled tests can run.')
+        # A policy that never succeeded is measured from when its repository was created.
+        since = policy['last_success'] or policy['since']
+        if at - since > 2 * policy['every'] + 3600:
             alert(executor, f'overdue:{server}/{project}', 'critical', f'No successful backup of {project} for '
-                  f'{(at - policy["last_success"]) // 3600} hours', 'Check the server, the agent and the backup server.')
+                  f'{(at - since) // 3600} hours', 'Check the server, the agent and the backup server, and any job awaiting review.')
     control = policy_row(executor, 'controller', CONTROLLER_PROJECT)
     if control is None or at - control['last_run'] >= values['controller_every']:
         enqueue(executor, 'controller', CONTROLLER_PROJECT, 'controller-backup', {}, 'Controller self-backup')

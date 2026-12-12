@@ -247,6 +247,71 @@ class NotifyTests(unittest.TestCase):
         self.assertIn('not configured', events)
 
 
+class OverdueTests(unittest.TestCase):
+    """A job stuck in 'needs review' holds the project's slot; the scheduler must say so instead of going quiet."""
+    HOOK = {'webhook_url': 'https://hooks.example/backups', 'webhook_secret': 's' * 32}
+
+    def setUp(self):
+        self.h = harness(self)
+        self.executor = self.h.executor
+        self.at = int(time.time())
+
+    def seed(self, created_ago, last_success_ago=0, last_run_ago=None, stuck=True, points=False):
+        with self.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) "
+                       "VALUES ('alpha-vps', 'crm-alpha', 'r-alpha', 'x', 'y', 'active', ?)", (self.at - created_ago,))
+            backups.ensure_policy(db, 'alpha-vps', 'crm-alpha', backups.settings(self.executor), every=86400)
+            db.execute('UPDATE backup_policies SET last_success=?, last_run=?, last_verify=0',
+                       (self.at - last_success_ago if last_success_ago else 0,
+                        self.at - (last_run_ago if last_run_ago is not None else 2 * 86400)))
+            if points:
+                db.execute("INSERT INTO backups (id, server, project, created, status, snapshot) VALUES ('b1', 'alpha-vps', "
+                           "'crm-alpha', ?, 'succeeded', ?)", (self.at - 100, 'c' * 64))
+            if stuck:
+                db.execute("INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server) VALUES "
+                           "('stuck', 'op', 'crm-alpha', 'stop', 'needs review', 1, 1, '', 'alpha-vps')")
+
+    def tick(self):
+        sent = []
+        with patch('backups.configured', return_value=True), patch('backups.refresh_usage'), \
+                patch('backups.notification_settings', return_value=self.HOOK), \
+                patch('notify.deliver', side_effect=lambda url, secret, event: sent.append(event) or True):
+            backups.tick(self.executor)
+        return [event['key'] for event in sent]
+
+    def test_due_backup_that_cannot_be_queued_still_alerts_once_overdue(self):
+        self.seed(created_ago=30 * 86400, last_success_ago=3 * 86400)
+        self.assertEqual(self.tick(), ['overdue:alpha-vps/crm-alpha'])
+        self.assertEqual(self.tick(), [], 'throttled: no alert on every tick')
+
+    def test_not_yet_overdue_policy_stays_quiet(self):
+        self.seed(created_ago=30 * 86400, last_success_ago=86400 + 7200)
+        self.assertEqual(self.tick(), [])
+
+    def test_never_succeeded_policy_alerts_after_two_intervals_and_an_hour(self):
+        self.seed(created_ago=2 * 86400 + 3600 - 60)
+        self.assertEqual(self.tick(), [])
+        with self.executor.store.connection(write=True) as db:
+            db.execute('UPDATE backup_repositories SET created=?', (self.at - 2 * 86400 - 3700,))
+        self.assertEqual(self.tick(), ['overdue:alpha-vps/crm-alpha'])
+
+    def test_success_clears_the_alert_so_the_next_lapse_is_reported(self):
+        self.seed(created_ago=30 * 86400, last_success_ago=3 * 86400)
+        self.assertEqual(self.tick(), ['overdue:alpha-vps/crm-alpha'])
+        job = {'id': 'ok', 'server': 'alpha-vps', 'project': 'crm-alpha'}
+        with self.executor.store.connection(write=True) as db:
+            backups.backup_finished(db, job, 'succeeded', {'snapshot': 'd' * 64})
+        backups.drain(self.executor)
+        with self.executor.store.connection(write=True) as db:
+            db.execute('UPDATE backup_policies SET last_success=?, last_verify=?', (self.at - 3 * 86400, self.at))
+        self.assertEqual(self.tick(), ['overdue:alpha-vps/crm-alpha'])
+
+    def test_restore_test_that_cannot_be_queued_is_reported(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, points=True)
+        self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
+        self.assertEqual(self.tick(), [])
+
+
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.h = harness(self)

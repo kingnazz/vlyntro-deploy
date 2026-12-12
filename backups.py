@@ -769,6 +769,19 @@ def adopt_job(executor, row):
     return {'detail': f'Backups, policy and recovery points moved from {previous} to {server}'}
 
 
+# A restore test that cannot be queued is only reported once it is this much later than due: the scheduler's own
+# queued test, or a deploy that briefly holds the project's slot, would otherwise raise a false warning every cycle.
+RESTORE_TEST_GRACE = 6 * 3600
+
+
+def alert_quietly(executor, *args):
+    """A failure to send one alert (for example unreadable notification settings) must not stop the rest of the tick."""
+    try:
+        alert(executor, *args)
+    except ControlError:
+        pass
+
+
 # Scheduler --------------------------------------------------------------------------------------
 
 def tick(executor):
@@ -790,13 +803,13 @@ def tick(executor):
                 key = f'restore-test-blocked:{server}/{project}'
                 if enqueue(executor, server, project, 'restore-test', {'snapshot': points[0]['snapshot']}, 'Scheduled restore test'):
                     notify.clear(executor.store, key)
-                else:
-                    alert(executor, key, 'warning', f'Restore test of {project} could not be queued',
+                elif at - policy['last_verify'] >= policy['verify_every'] + RESTORE_TEST_GRACE:
+                    alert_quietly(executor, key, 'warning', f'Restore test of {project} could not be queued',
                           'Another job is active or awaiting review for this project. Finish or cancel it so scheduled tests can run.')
         # A policy that never succeeded is measured from when its repository was created.
         since = policy['last_success'] or policy['since']
         if at - since > 2 * policy['every'] + 3600:
-            alert(executor, f'overdue:{server}/{project}', 'critical', f'No successful backup of {project} for '
+            alert_quietly(executor, f'overdue:{server}/{project}', 'critical', f'No successful backup of {project} for '
                   f'{(at - since) // 3600} hours', 'Check the server, the agent and the backup server, and any job awaiting review.')
     control = policy_row(executor, 'controller', CONTROLLER_PROJECT)
     if control is None or at - control['last_run'] >= values['controller_every']:

@@ -311,6 +311,50 @@ class OverdueTests(unittest.TestCase):
         self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
         self.assertEqual(self.tick(), [])
 
+    def verified_ago(self, seconds):
+        with self.executor.store.connection(write=True) as db:
+            db.execute('UPDATE backup_policies SET last_verify=?', (self.at - seconds,))
+
+    def test_scheduler_own_queued_restore_test_is_not_reported_as_blocked(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, stuck=False, points=True)
+        self.verified_ago(7 * 86400 + 60)
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.tick(), [], 'the restore test queued on the first tick still holds the slot')
+
+    def test_short_lived_job_holding_the_slot_is_not_reported(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, stuck=False, points=True)
+        self.verified_ago(7 * 86400 + 60)
+        with self.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server) VALUES "
+                       "('deploy', 'op', 'crm-alpha', 'deploy', 'running', 1, 1, '', 'alpha-vps')")
+        self.assertEqual(self.tick(), [])
+
+    def test_job_in_needs_review_past_the_grace_is_reported(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, points=True)
+        self.verified_ago(7 * 86400 + backups.RESTORE_TEST_GRACE - 60)
+        self.assertEqual(self.tick(), [])
+        self.verified_ago(7 * 86400 + backups.RESTORE_TEST_GRACE + 60)
+        self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
+
+    def test_blocked_warning_is_cleared_when_the_restore_test_is_queued_again(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, points=True)
+        self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
+        with self.executor.store.connection(write=True) as db:
+            db.execute("DELETE FROM jobs WHERE id='stuck'")
+        self.assertEqual(self.tick(), [])  # queued: the throttle for the key is cleared
+        with self.executor.store.connection(write=True) as db:
+            db.execute("DELETE FROM jobs WHERE action='restore-test'")
+            db.execute("INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server) VALUES "
+                       "('stuck', 'op', 'crm-alpha', 'stop', 'needs review', 1, 1, '', 'alpha-vps')")
+        self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'], 'reported again at once, not throttled')
+
+    def test_a_failing_alert_does_not_stop_the_rest_of_the_tick(self):
+        self.seed(created_ago=30 * 86400, last_success_ago=3 * 86400)
+        with patch('backups.configured', return_value=True), patch('backups.refresh_usage') as usage, \
+                patch('backups.notification_settings', side_effect=ControlError('unreadable')):
+            backups.tick(self.executor)
+        usage.assert_called_once()
+
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):

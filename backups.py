@@ -30,6 +30,7 @@ import backup_registrar
 import lifecycle
 import notify
 import package
+import schema
 import vault
 from control import ControlError
 
@@ -778,8 +779,15 @@ def alert_quietly(executor, *args):
     """A failure to send one alert (for example unreadable notification settings) must not stop the rest of the tick."""
     try:
         alert(executor, *args)
-    except ControlError:
-        pass
+    except (vault.VaultError, ValueError, sqlite3.Error, ControlError, OSError) as error:
+        # ValueError covers binascii.Error and JSONDecodeError from a damaged sealed secret or settings row.
+        print(f'backups: alert {args[0]} ({args[1]}) not sent: {type(error).__name__}: {str(error)[:160]}', flush=True)
+
+
+def restore_test_holds_slot(executor, server, project):
+    with executor.store.connection() as db:
+        return db.execute(f"SELECT 1 FROM jobs WHERE server=? AND project=? AND action='restore-test' AND status IN {schema.ACTIVE}",
+                          (server, project)).fetchone() is not None
 
 
 # Scheduler --------------------------------------------------------------------------------------
@@ -803,7 +811,11 @@ def tick(executor):
                 key = f'restore-test-blocked:{server}/{project}'
                 if enqueue(executor, server, project, 'restore-test', {'snapshot': points[0]['snapshot']}, 'Scheduled restore test'):
                     notify.clear(executor.store, key)
-                elif at - policy['last_verify'] >= policy['verify_every'] + RESTORE_TEST_GRACE:
+                # Warn only when something other than a restore test holds the slot, and has for long enough. A
+                # policy never verified has last_verify 0, so the wait is measured from its oldest recovery point,
+                # the earliest moment a test could have been due.
+                elif (not restore_test_holds_slot(executor, server, project)
+                      and at - (policy['last_verify'] or points[-1]['created']) >= policy['verify_every'] + RESTORE_TEST_GRACE):
                     alert_quietly(executor, key, 'warning', f'Restore test of {project} could not be queued',
                           'Another job is active or awaiting review for this project. Finish or cancel it so scheduled tests can run.')
         # A policy that never succeeded is measured from when its repository was created.

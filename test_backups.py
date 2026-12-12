@@ -3,6 +3,7 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -308,6 +309,7 @@ class OverdueTests(unittest.TestCase):
 
     def test_restore_test_that_cannot_be_queued_is_reported(self):
         self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, points=True)
+        self.verified_ago(7 * 86400 + backups.RESTORE_TEST_GRACE + 60)
         self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
         self.assertEqual(self.tick(), [])
 
@@ -338,6 +340,7 @@ class OverdueTests(unittest.TestCase):
 
     def test_blocked_warning_is_cleared_when_the_restore_test_is_queued_again(self):
         self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, points=True)
+        self.verified_ago(7 * 86400 + backups.RESTORE_TEST_GRACE + 60)
         self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
         with self.executor.store.connection(write=True) as db:
             db.execute("DELETE FROM jobs WHERE id='stuck'")
@@ -348,12 +351,60 @@ class OverdueTests(unittest.TestCase):
                        "('stuck', 'op', 'crm-alpha', 'stop', 'needs review', 1, 1, '', 'alpha-vps')")
         self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'], 'reported again at once, not throttled')
 
-    def test_a_failing_alert_does_not_stop_the_rest_of_the_tick(self):
+    def test_never_verified_policy_with_its_own_queued_restore_test_is_not_reported(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, stuck=False, points=True)  # last_verify = 0
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.tick(), [], 'the restore test queued on the first tick still holds the slot')
+
+    def test_never_verified_policy_with_a_short_deploy_in_the_slot_is_not_reported(self):
+        self.seed(created_ago=86400, last_success_ago=100, last_run_ago=100, stuck=False, points=True)
+        with self.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO jobs (id, actor, project, action, status, created, updated, detail, server) VALUES "
+                       "('deploy', 'op', 'crm-alpha', 'deploy', 'running', 1, 1, '', 'alpha-vps')")
+        self.assertEqual(self.tick(), [])
+
+    def test_never_verified_policy_is_reported_once_its_first_test_is_long_overdue(self):
+        self.seed(created_ago=30 * 86400, last_success_ago=100, last_run_ago=100, points=True)
+        with self.executor.store.connection(write=True) as db:
+            db.execute('UPDATE backups SET created=?', (self.at - 7 * 86400 - backups.RESTORE_TEST_GRACE - 60,))
+        self.assertEqual(self.tick(), ['restore-test-blocked:alpha-vps/crm-alpha'])
+
+    def test_unreadable_notification_secret_does_not_stop_the_tick(self):
+        """A real failure: the sealed webhook secret is damaged, so alert() raises (VaultError), not ControlError."""
         self.seed(created_ago=30 * 86400, last_success_ago=3 * 86400)
+        self.seed_second_policy()
+        backups.save_secret_values(self.executor, {'webhook_secret': 's' * 32})
+        with self.executor.store.connection(write=True) as db:
+            row = db.execute('SELECT value FROM settings WHERE key=?', (backups.SECRETS,)).fetchone()
+            blob = bytearray(base64.b64decode(json.loads(row[0])))
+            blob[-5] ^= 0xFF
+            db.execute('UPDATE settings SET value=? WHERE key=?',
+                       (json.dumps(base64.b64encode(bytes(blob)).decode()), backups.SECRETS))
+        out = io.StringIO()
         with patch('backups.configured', return_value=True), patch('backups.refresh_usage') as usage, \
-                patch('backups.notification_settings', side_effect=ControlError('unreadable')):
+                patch('sys.stdout', out):
             backups.tick(self.executor)
         usage.assert_called_once()
+        self.assertIn('alert overdue:alpha-vps/crm-alpha (critical) not sent: VaultError', out.getvalue())
+        self.assertIn('alert overdue:beta-vps/crm-beta (critical) not sent', out.getvalue(), 'the second policy was still processed')
+
+    def test_non_base64_notification_secret_does_not_stop_the_tick(self):
+        self.seed(created_ago=30 * 86400, last_success_ago=3 * 86400)
+        with self.executor.store.connection(write=True) as db:
+            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (backups.SECRETS, json.dumps('not base64 !!')))
+        out = io.StringIO()
+        with patch('backups.configured', return_value=True), patch('backups.refresh_usage') as usage, patch('sys.stdout', out):
+            backups.tick(self.executor)
+        usage.assert_called_once()
+        self.assertIn('not sent: Error', out.getvalue())
+
+    def seed_second_policy(self):
+        with self.executor.store.connection(write=True) as db:
+            db.execute("INSERT INTO backup_repositories (server, project, user, rest_secret, password_secret, status, created) "
+                       "VALUES ('beta-vps', 'crm-beta', 'r-beta', 'x', 'y', 'active', ?)", (self.at - 30 * 86400,))
+            backups.ensure_policy(db, 'beta-vps', 'crm-beta', backups.settings(self.executor), every=86400)
+            db.execute("UPDATE backup_policies SET last_success=?, last_run=?, last_verify=0 WHERE project='crm-beta'",
+                       (self.at - 3 * 86400, self.at - 100))
 
 
 class ControllerTests(unittest.TestCase):

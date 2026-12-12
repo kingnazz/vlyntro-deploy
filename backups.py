@@ -30,6 +30,7 @@ import backup_registrar
 import lifecycle
 import notify
 import package
+import schema
 import vault
 from control import ControlError
 
@@ -375,6 +376,7 @@ def backup_finished(db, job, status, payload):
         db.execute('UPDATE backup_policies SET last_run=?, last_success=?, failures=0, detail=? WHERE server=? AND project=?',
                    (now(), now(), payload.get('detail', ''), server, project))
         later(lambda executor: notify.clear(executor.store, f'backup-failed:{server}/{project}'))
+        later(lambda executor: notify.clear(executor.store, f'overdue:{server}/{project}'))
         later(lambda executor: maintain_if_due(executor, server, project))
     else:
         detail = (db.execute('SELECT detail FROM jobs WHERE id=?', (job['id'],)).fetchone() or [''])[0]
@@ -768,6 +770,26 @@ def adopt_job(executor, row):
     return {'detail': f'Backups, policy and recovery points moved from {previous} to {server}'}
 
 
+# A restore test that cannot be queued is only reported once it is this much later than due: the scheduler's own
+# queued test, or a deploy that briefly holds the project's slot, would otherwise raise a false warning every cycle.
+RESTORE_TEST_GRACE = 6 * 3600
+
+
+def alert_quietly(executor, *args):
+    """A failure to send one alert (for example unreadable notification settings) must not stop the rest of the tick."""
+    try:
+        alert(executor, *args)
+    except (vault.VaultError, ValueError, sqlite3.Error, ControlError, OSError) as error:
+        # ValueError covers binascii.Error and JSONDecodeError from a damaged sealed secret or settings row.
+        print(f'backups: alert {args[0]} ({args[1]}) not sent: {type(error).__name__}: {str(error)[:160]}', flush=True)
+
+
+def restore_test_holds_slot(executor, server, project):
+    with executor.store.connection() as db:
+        return db.execute(f"SELECT 1 FROM jobs WHERE server=? AND project=? AND action='restore-test' AND status IN {schema.ACTIVE}",
+                          (server, project)).fetchone() is not None
+
+
 # Scheduler --------------------------------------------------------------------------------------
 
 def tick(executor):
@@ -776,19 +798,31 @@ def tick(executor):
     values, at = settings(executor), now()
     with executor.store.connection() as db:
         policies = [dict(row) for row in db.execute(
-            "SELECT p.* FROM backup_policies p JOIN backup_repositories r ON r.server=p.server AND r.project=p.project "
+            "SELECT p.*, r.created AS since FROM backup_policies p JOIN backup_repositories r ON r.server=p.server AND r.project=p.project "
             "WHERE p.enabled=1 AND r.status='active'")]
     for policy in policies:
         server, project = policy['server'], policy['project']
         if at - policy['last_run'] >= policy['every']:
+            # Whether or not it could be queued (another job may hold the project's slot), the overdue check below still runs.
             enqueue(executor, server, project, 'backup-offsite', {'kind': 'scheduled'}, 'Scheduled backup')
-            continue
-        points = recovery_points(executor, server, project)
-        if points and at - policy['last_verify'] >= policy['verify_every']:
-            enqueue(executor, server, project, 'restore-test', {'snapshot': points[0]['snapshot']}, 'Scheduled restore test')
-        if policy['last_success'] and at - policy['last_success'] > 2 * policy['every'] + 3600:
-            alert(executor, f'overdue:{server}/{project}', 'critical', f'No successful backup of {project} for '
-                  f'{(at - policy["last_success"]) // 3600} hours', 'Check the server, the agent and the backup server.')
+        else:
+            points = recovery_points(executor, server, project)
+            if points and at - policy['last_verify'] >= policy['verify_every']:
+                key = f'restore-test-blocked:{server}/{project}'
+                if enqueue(executor, server, project, 'restore-test', {'snapshot': points[0]['snapshot']}, 'Scheduled restore test'):
+                    notify.clear(executor.store, key)
+                # Warn only when something other than a restore test holds the slot, and has for long enough. A
+                # policy never verified has last_verify 0, so the wait is measured from its oldest recovery point,
+                # the earliest moment a test could have been due.
+                elif (not restore_test_holds_slot(executor, server, project)
+                      and at - (policy['last_verify'] or points[-1]['created']) >= policy['verify_every'] + RESTORE_TEST_GRACE):
+                    alert_quietly(executor, key, 'warning', f'Restore test of {project} could not be queued',
+                          'Another job is active or awaiting review for this project. Finish or cancel it so scheduled tests can run.')
+        # A policy that never succeeded is measured from when its repository was created.
+        since = policy['last_success'] or policy['since']
+        if at - since > 2 * policy['every'] + 3600:
+            alert_quietly(executor, f'overdue:{server}/{project}', 'critical', f'No successful backup of {project} for '
+                  f'{(at - since) // 3600} hours', 'Check the server, the agent and the backup server, and any job awaiting review.')
     control = policy_row(executor, 'controller', CONTROLLER_PROJECT)
     if control is None or at - control['last_run'] >= values['controller_every']:
         enqueue(executor, 'controller', CONTROLLER_PROJECT, 'controller-backup', {}, 'Controller self-backup')
